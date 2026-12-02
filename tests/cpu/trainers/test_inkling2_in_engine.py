@@ -188,6 +188,19 @@ def test_softcapped_linear_ce_forward_and_backward_parity(tiny_loop_fixture: Tin
             cos = F.cosine_similarity(p1.grad.flatten(), p2.grad.flatten(), dim=0).item()
             assert cos > 0.99999, f"Grad mismatch on {n1}: cos={cos}"
 
+    # Verify checkpointed loop-message folding matches uncheckpointed gradients across all 48 visits:
+    m_gc = copy.deepcopy(m_up).train()
+    m_gc.zero_grad(set_to_none=True)
+    m_gc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    m_gc.enable_input_require_grads()
+    out_gc = m_gc(input_ids=ids, labels=lbl, use_cache=False)
+    assert abs(out_gc.loss.item() - out_up.loss.item()) < 1e-5
+    out_gc.loss.backward()
+    for (n_gc, p_gc), (_, p_up) in zip(m_gc.named_parameters(), m_up.named_parameters(), strict=True):
+        if p_gc.grad is not None and p_up.grad is not None and p_up.grad.norm() > 1e-8:
+            cos_gc = F.cosine_similarity(p_gc.grad.flatten(), p_up.grad.flatten(), dim=0).item()
+            assert cos_gc > 0.99999, f"Checkpointed loop-message grad mismatch on {n_gc}: cos={cos_gc}"
+
 
 def test_fused_softcapped_swiglu_forward_and_backward_parity():
     """Verify ``inkling2_softcapped_swiglu`` matches eager FP32-promoted softcapped SwiGLU in forward and backward."""

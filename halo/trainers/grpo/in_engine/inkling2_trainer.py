@@ -297,6 +297,7 @@ class FloodgatesSelfDrafter(nn.Module):
         cache: StaticInkling2Cache,
         k_draft: int,
         temperature: float,
+        rng: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Draft ``k_draft`` future tokens in parallel in ONE 24-visit shallow pass reading pass-(R-1) KV cache."""
         bsz = lead_tokens.shape[0]
@@ -323,7 +324,7 @@ class FloodgatesSelfDrafter(nn.Module):
 
         probs = F.softmax(logits / float(temperature), dim=-1)
         flat_probs = probs.view(-1, probs.shape[-1])
-        draft_ids = torch.multinomial(flat_probs, num_samples=1).view(bsz, k_draft)
+        draft_ids = torch.multinomial(flat_probs, num_samples=1, generator=rng).view(bsz, k_draft)
         return draft_ids, probs
 
 
@@ -437,7 +438,7 @@ class Inkling2InEngineTrainer:
                 continue
 
             draft_ids, draft_probs = self.drafter.draft_block(
-                self, lead_tokens, cache, k_draft=k_spec, temperature=temperature
+                self, lead_tokens, cache, k_draft=k_spec, temperature=temperature, rng=gen_rng
             )
             verify_in = torch.cat([lead_tokens, draft_ids], dim=1)
             hidden_v = self._forward_cached_full_target(verify_in, cache)
