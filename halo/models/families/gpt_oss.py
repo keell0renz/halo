@@ -37,23 +37,27 @@ def apply_gpt_oss_patches() -> None:
 
     original_forward = model_cls.forward
     signature = inspect.signature(original_forward)
-    if "attention_mask" not in signature.parameters:
+    params = list(signature.parameters)
+    if "attention_mask" not in params:
         raise RuntimeError(
-            f"{model_cls.__qualname__}.forward takes {tuple(signature.parameters)}, missing 'attention_mask'."
+            f"{model_cls.__qualname__}.forward takes {tuple(params)}, missing 'attention_mask'."
         )
+    attn_mask_pos = params.index("attention_mask") - 1
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         if gptoss_triton_sink_attn() and getattr(self.config, "_attn_implementation", None) == "flex_attention":
-            bound = signature.bind(self, *args, **kwargs)
-            bound.apply_defaults()
+            bound = signature.bind_partial(self, *args, **kwargs)
             if _can_use_triton_sink_mask(self, bound.arguments):
                 sink_mask = _Sink2DMask(bound.arguments.get("attention_mask"))
-                bound.arguments["attention_mask"] = {
+                new_mask = {
                     "full_attention": sink_mask,
                     "sliding_attention": sink_mask,
                 }
-                return original_forward(*bound.args, **bound.kwargs)
+                if 0 <= attn_mask_pos < len(args):
+                    args = (*args[:attn_mask_pos], new_mask, *args[attn_mask_pos + 1 :])
+                else:
+                    kwargs = {**kwargs, "attention_mask": new_mask}
         return original_forward(self, *args, **kwargs)
 
     setattr(forward, _GPTOSS_SINK_PATCH_ATTR, True)
