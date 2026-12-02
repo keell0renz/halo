@@ -3,6 +3,7 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -20,7 +21,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import env_flag, weight_sync_gather_ahead
+from halo.env import env_flag, fast_weight_sync, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -401,6 +402,11 @@ def reject_unsyncable_model(
     _reject_balancing_state(model)
 
 
+def _raw_storage_ptr(tensor: torch.Tensor) -> int | None:
+    local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
+    return local.untyped_storage().data_ptr() if local.numel() > 0 else None
+
+
 class _HubForwarder:
     """The engine skips an unknown name silently, hence the hub keys. A tensor a reverse ``WeightConverter`` claims is
     held until :meth:`flush`, as a many-to-one revert needs all its sources."""
@@ -424,6 +430,11 @@ class _HubForwarder:
         self._model = base_transformers_model(model)
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
+        self._live_storage_ptrs = {
+            ptr
+            for t in itertools.chain(model.parameters(), model.buffers())
+            if (ptr := _raw_storage_ptr(t.data)) is not None
+        }
 
     def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
@@ -473,7 +484,10 @@ class _HubForwarder:
     def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            if fast_weight_sync() and tensor.is_cuda and _raw_storage_ptr(tensor) not in self._live_storage_ptrs:
+                self._client.update_named_param(hub_name, tensor, owned=True)
+            else:
+                self._client.update_named_param(hub_name, tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
