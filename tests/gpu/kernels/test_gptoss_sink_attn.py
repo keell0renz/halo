@@ -1,24 +1,21 @@
+#!/usr/bin/env python
 """Forward and backward parity tests for fused Triton GptOss sink-carrying FlashAttention."""
 
 from __future__ import annotations
 
-import pytest
 import torch
 from transformers import GptOssConfig, GptOssForCausalLM
 
 from halo.kernels.gptoss_sink_attn import _eager_sink_attention, gptoss_sink_flash_attention
 from halo.models.families.gpt_oss import apply_gpt_oss_patches
+from tests.common.harness import gpu_test_main
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("sliding_window", [None, 128])
-@pytest.mark.parametrize("has_padding", [False, True])
-@pytest.mark.parametrize("train_sinks", [False, True])
-def test_gptoss_sink_flash_attention_fwd_bwd_parity(
+def _check_kernel_cell(
     sliding_window: int | None,
     has_padding: bool,
     train_sinks: bool,
-) -> None:
+) -> dict[str, bool]:
     torch.manual_seed(42)
     device = torch.device("cuda")
     bsz, h_q, h_kv, seq_len, dim = 2, 16, 2, 197, 64
@@ -37,12 +34,11 @@ def test_gptoss_sink_flash_attention_fwd_bwd_parity(
     valid_mask = None
     if has_padding:
         valid_mask = torch.ones((bsz, seq_len), device=device, dtype=torch.int32)
-        valid_mask[0, :19] = 0  # left padding
-        valid_mask[1, 155:] = 0  # right padding
+        valid_mask[0, :19] = 0
+        valid_mask[1, 155:] = 0
 
     out_ref = _eager_sink_attention(q_ref, k_ref, v_ref, s_ref, valid_mask, scale, sliding_window)
     out_tri = gptoss_sink_flash_attention(q_tri, k_tri, v_tri, s_tri, valid_mask, scale, sliding_window)
-
     torch.testing.assert_close(out_tri, out_ref, atol=2e-2, rtol=2e-2)
 
     grad_out = torch.randn_like(out_ref)
@@ -57,9 +53,11 @@ def test_gptoss_sink_flash_attention_fwd_bwd_parity(
     if train_sinks:
         torch.testing.assert_close(s_tri.grad, s_ref.grad, atol=3e-2, rtol=3e-2)
 
+    tag = f"sw{sliding_window or 'full'}_pad{int(has_padding)}_sinkgrad{int(train_sinks)}"
+    return {f"{tag}_fwd_bwd_parity": True}
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_gptoss_model_patch_matches_eager_under_gradient_checkpointing() -> None:
+
+def _check_model_patch_under_gc() -> dict[str, bool]:
     torch.manual_seed(7)
     device = torch.device("cuda")
     cfg_kwargs = {
@@ -107,3 +105,19 @@ def test_gptoss_model_patch_matches_eager_under_gradient_checkpointing() -> None
         atol=5e-2,
         rtol=5e-2,
     )
+    return {"model_patch_gc_fwd_bwd_parity": True}
+
+
+@gpu_test_main(exact_world_size=1, prefix="gptoss_sink_attn")
+def run(_ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for sliding_window in (None, 128):
+        for has_padding in (False, True):
+            for train_sinks in (False, True):
+                checks.update(_check_kernel_cell(sliding_window, has_padding, train_sinks))
+    checks.update(_check_model_patch_under_gc())
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()
