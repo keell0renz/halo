@@ -409,8 +409,8 @@ class StaticInkling2Cache:
             vs_buf = vs_slot[:bsz]
             k_fp8, k_sc = _quantize_kv_fp8_per_token(k_new)
             v_fp8, v_sc = _quantize_kv_fp8_per_token(v_new)
-            k_buf.scatter_(2, idx_4d, k_fp8)
-            v_buf.scatter_(2, idx_4d, v_fp8)
+            k_buf.view(torch.uint8).scatter_(2, idx_4d, k_fp8.view(torch.uint8))
+            v_buf.view(torch.uint8).scatter_(2, idx_4d, v_fp8.view(torch.uint8))
             idx_3d = pos.unsqueeze(1).expand(bsz, h_kv, q_len)
             ks_buf.scatter_(2, idx_3d, k_sc)
             vs_buf.scatter_(2, idx_3d, v_sc)
@@ -1708,8 +1708,8 @@ class _SingleRowCacheView:
             vs_buf = vs_slot[b : b + 1]
             k_fp8, k_sc = _quantize_kv_fp8_per_token(k_new)
             v_fp8, v_sc = _quantize_kv_fp8_per_token(v_new)
-            k_buf.scatter_(2, idx_4d, k_fp8)
-            v_buf.scatter_(2, idx_4d, v_fp8)
+            k_buf.view(torch.uint8).scatter_(2, idx_4d, k_fp8.view(torch.uint8))
+            v_buf.view(torch.uint8).scatter_(2, idx_4d, v_fp8.view(torch.uint8))
             idx_3d = pos.unsqueeze(1).expand(1, h_kv, q_len)
             ks_buf.scatter_(2, idx_3d, k_sc)
             vs_buf.scatter_(2, idx_3d, v_sc)
