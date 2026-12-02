@@ -181,3 +181,23 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def sm120_triton_grouped_mm() -> bool:
+    """Whether SM120+ GPUs dispatch ragged ``grouped_mm`` through the 1-launch persistent Triton kernel."""
+    return env_flag("HALO_SM120_TRITON_GROUPED_MM", True)
+
+
+def fast_weight_sync() -> bool:
+    """Whether weight sync coalesces multi-buffer chunks on >=70 GiB GPUs, skips owned copies, and overlaps declare."""
+    return env_flag("HALO_FAST_WEIGHT_SYNC", True)
+
+
+def online_grpo_auto_fuse_pass() -> bool:
+    """Whether online GRPO automatically fuses TRL's duplicate no-grad old-policy pass into the single loss forward."""
+    return env_flag("HALO_ONLINE_GRPO_AUTO_FUSE_PASS", True)
+
+
+def online_grpo_auto_chunked_logprobs() -> bool:
+    """Whether online GRPO automatically enables chunked vocab log-probs on large-vocab models (>=65536)."""
+    return env_flag("HALO_ONLINE_GRPO_AUTO_CHUNKED_LOGPROBS", True)

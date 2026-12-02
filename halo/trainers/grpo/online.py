@@ -14,6 +14,7 @@ from trl import GRPOTrainer
 
 from halo.configs.grpo import EarlyStopConfig, RLRRConfig
 from halo.diagnostics.phase_timers import Phase
+from halo.env import online_grpo_auto_chunked_logprobs, online_grpo_auto_fuse_pass
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -22,6 +23,7 @@ from halo.trainers.grpo.early_stop import SAMPLING_LOGP_GAP_KEY, build_early_sto
 from halo.trainers.grpo.grpo_rules import (
     reject_conflicting_advantage_hooks,
     reject_tool_calling_loop,
+    reject_unhonored_trl_options,
     reject_unshared_rollout_func,
     require_vllm_server_mode,
 )
@@ -42,7 +44,7 @@ from halo.trainers.grpo.objective.loss_inputs import (
 )
 from halo.trainers.grpo.objective.relative_rewards import rlrr_advantages_grouped
 from halo.trainers.grpo.on_policy import GenerationRoundMixin, OnPolicyGRPOInitMixin
-from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin
+from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin, online_loss_forward_blocker
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
@@ -90,6 +92,7 @@ class DistributedOnlineGRPOTrainer(
     _use_maxrl: bool = False
 
     def __init__(self, *args, **kwargs):
+        explicit_chunked = "use_chunked_grpo_logprobs" in kwargs
         self._use_chunked_grpo_logprobs = kwargs.pop("use_chunked_grpo_logprobs", False)
         self._log_phase_times = kwargs.pop("log_phase_times", False)
         self._packed_microbatch_tokens = kwargs.pop("packed_microbatch_tokens", None)
@@ -132,12 +135,47 @@ class DistributedOnlineGRPOTrainer(
             )
 
         self.pad_token_id = self._tokenizer.pad_token_id
+        if not explicit_chunked and not self._use_chunked_grpo_logprobs:
+            self._maybe_auto_enable_chunked_logprobs(args, kwargs)
         self._finish_on_policy_init()
         self._configure_phase_timers()
         self._configure_row_span_stash()
         self._configure_packed_microbatches()
         self._configure_rank_balance()
         self._configure_loss_forward_weights()
+        if (
+            not self._requests_loss_forward_weights
+            and online_grpo_auto_fuse_pass()
+            and torch.cuda.is_available()
+            and online_loss_forward_blocker(
+                runs_pass=self._is_correction,
+                num_iterations=self.num_iterations,
+                misaligned_accumulation=self._misaligned_accumulation,
+                balance_token_mass=self._balance_token_mass,
+            )
+            is None
+        ):
+            self._adopt_loss_forward_weights(None)
+
+    def _maybe_auto_enable_chunked_logprobs(self, ctor_args: tuple, ctor_kwargs: dict) -> None:
+        if not (online_grpo_auto_chunked_logprobs() and torch.cuda.is_available()):
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        head = unwrapped.get_output_embeddings()
+        if head is None or getattr(head, "weight", None) is None or head.weight.shape[0] < 65536:
+            return
+        try:
+            reject_unhonored_trl_options(
+                self.args,
+                use_chunked_grpo_logprobs=True,
+                needs_custom_dataloader=self._needs_custom_dataloader(),
+                args=ctor_args,
+                kwargs=ctor_kwargs,
+            )
+            self._resolve_output_embedding(unwrapped)
+        except Exception:
+            return
+        self._use_chunked_grpo_logprobs = True
 
     @staticmethod
     def sums_sequence_logratio(grpo_args) -> bool:
