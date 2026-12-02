@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.env import inkling2_fused_glu
+from halo.kernels.grouped_mm import warm_grouped_mm_kernels
 
 try:
     import triton
@@ -136,6 +137,7 @@ def warm_inkling2_ops_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
     snk = torch.zeros((1, 24, 16, 1), device=dev, dtype=dtype, requires_grad=True)
     y6 = inkling2_sink_scale_transpose(o_pk, lse_pk, snk, 1, 16)
     (y3.sum() + y4.sum() + y5.sum() + y6.sum()).backward()
+    warm_grouped_mm_kernels(dev, dtype=dtype)
 
 
 # --- internal ---

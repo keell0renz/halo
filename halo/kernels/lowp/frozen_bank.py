@@ -16,7 +16,7 @@ import torch.nn as nn
 from torch.autograd import Function
 
 from halo.env import sm120_triton_grouped_mm
-from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads, warm_grouped_mm_kernels
+from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -86,6 +86,13 @@ class FrozenExpertBank:
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
                 global_scale = None if self.global_scale is None else self.global_scale[start:end]
                 offs_for_kernel = active_offs if (start == 0 and end == self.num_experts) else None
+                if offs_for_kernel is None:
+                    return dequantize_bank_triton(
+                        self.data[start:end],
+                        self.scales[start:end],
+                        global_scale,
+                        self.quant_format,
+                    )
                 return dequantize_bank_triton(
                     self.data[start:end],
                     self.scales[start:end],
@@ -128,18 +135,11 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
     """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
     compiles it. A bank on the eager path launches nothing."""
     warmed = set()
-    first_cuda_dev: torch.device | None = None
     for bank in banks:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
-            first_cuda_dev = bank.data.device
             bank.dequantize_linear(0, 1)
-            if torch.cuda.get_device_capability(bank.data.device)[0] >= 12:
-                offs_zero = torch.zeros((bank.num_experts,), device=bank.data.device, dtype=torch.int32)
-                bank.dequantize_linear(active_offs=offs_zero)
-    if first_cuda_dev is not None:
-        warm_grouped_mm_kernels(first_cuda_dev)
 
 
 def build_frozen_banks(

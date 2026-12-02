@@ -536,9 +536,9 @@ def test_swa_ring_buffer_lossless_and_fp8_kv_compaction_and_l2_clip(tiny_loop_fi
         loop_layer_index_start = 6
         loop_layer_index_end = 18
         loop_num_passes = 3
-        num_key_value_heads = 2
-        head_dim = 32
-        hidden_size = 64
+        num_key_value_heads = 8
+        head_dim = 128
+        hidden_size = 2304
         sconv_kernel_size = 4
         sliding_window_size = 1024
         layer_types = [
