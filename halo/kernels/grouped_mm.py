@@ -164,6 +164,7 @@ if HAS_TRITON:
         stride_bn,
         stride_om,
         stride_on,
+        B_COL_MAJOR: tl.constexpr,
         EVEN_K: tl.constexpr,
         EVEN_N: tl.constexpr,
         BLOCK_M: tl.constexpr,
@@ -212,23 +213,38 @@ if HAS_TRITON:
                     n_mask = offs_n < N
 
                     a_base = A_ptr + offs_m[:, None].to(tl.int64) * stride_am_i64
-                    b_base = B_ptr + e_i64 * stride_be_i64 + offs_n[None, :].to(tl.int64) * stride_bn_i64
+                    b_base_col = B_ptr + e_i64 * stride_be_i64 + offs_n[:, None].to(tl.int64) * stride_bn_i64
+                    b_base_row = B_ptr + e_i64 * stride_be_i64 + offs_n[None, :].to(tl.int64) * stride_bn_i64
                     acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
 
                     for k0 in range(0, K, BLOCK_K):
                         offs_k = k0 + tl.arange(0, BLOCK_K)
                         a_ptrs = a_base + offs_k[None, :].to(tl.int64) * stride_ak_i64
-                        b_ptrs = b_base + offs_k[:, None].to(tl.int64) * stride_bk_i64
-                        if EVEN_K:
-                            a_tile = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
-                            if EVEN_N:  # noqa: SIM108
-                                b_tile = tl.load(b_ptrs)
+                        if B_COL_MAJOR:
+                            b_ptrs_nk = b_base_col + offs_k[None, :].to(tl.int64)
+                            if EVEN_K:
+                                a_tile = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
+                                if EVEN_N:  # noqa: SIM108
+                                    b_nk = tl.load(b_ptrs_nk)
+                                else:
+                                    b_nk = tl.load(b_ptrs_nk, mask=n_mask[:, None], other=0.0)
                             else:
-                                b_tile = tl.load(b_ptrs, mask=n_mask[None, :], other=0.0)
+                                k_mask = offs_k < K
+                                a_tile = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+                                b_nk = tl.load(b_ptrs_nk, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
+                            b_tile = tl.trans(b_nk)
                         else:
-                            k_mask = offs_k < K
-                            a_tile = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
-                            b_tile = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+                            b_ptrs = b_base_row + offs_k[:, None].to(tl.int64) * stride_bk_i64
+                            if EVEN_K:
+                                a_tile = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
+                                if EVEN_N:  # noqa: SIM108
+                                    b_tile = tl.load(b_ptrs)
+                                else:
+                                    b_tile = tl.load(b_ptrs, mask=n_mask[None, :], other=0.0)
+                            else:
+                                k_mask = offs_k < K
+                                a_tile = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+                                b_tile = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
                         acc = tl.dot(a_tile, b_tile, acc)
 
                     out_ptrs = (
@@ -257,6 +273,7 @@ if HAS_TRITON:
         stride_oe,
         stride_ok,
         stride_on,
+        A_COL_MAJOR: tl.constexpr,
         EVEN_K_OUT: tl.constexpr,
         EVEN_N_OUT: tl.constexpr,
         BLOCK_K_OUT: tl.constexpr,
@@ -294,18 +311,27 @@ if HAS_TRITON:
         stride_on_i64 = tl.zeros([], dtype=tl.int64) + stride_on
 
         acc = tl.zeros([BLOCK_K_OUT, BLOCK_N_OUT], dtype=tl.float32)
-        a_base = A_ptr + offs_k[:, None].to(tl.int64) * stride_ak_i64
+        a_base_row = A_ptr + offs_k[:, None].to(tl.int64) * stride_ak_i64
+        a_base_col = A_ptr + offs_k[None, :].to(tl.int64)
         b_base = B_ptr + offs_n[None, :].to(tl.int64) * stride_bn_i64
 
         for m0 in range(start_m, end_m, BLOCK_M):
             offs_m = m0 + tl.arange(0, BLOCK_M)
             m_mask = offs_m < end_m
-            a_ptrs = a_base + offs_m[None, :].to(tl.int64) * stride_am_i64
-            b_ptrs = b_base + offs_m[:, None].to(tl.int64) * stride_bm_i64
-            if EVEN_K_OUT:
-                a_tile = tl.load(a_ptrs, mask=m_mask[None, :], other=0.0)
+            if A_COL_MAJOR:
+                a_ptrs_mk = a_base_col + offs_m[:, None].to(tl.int64) * stride_am_i64
+                if EVEN_K_OUT:
+                    a_mk = tl.load(a_ptrs_mk, mask=m_mask[:, None], other=0.0)
+                else:
+                    a_mk = tl.load(a_ptrs_mk, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+                a_tile = tl.trans(a_mk)
             else:
-                a_tile = tl.load(a_ptrs, mask=k_mask[:, None] & m_mask[None, :], other=0.0)
+                a_ptrs = a_base_row + offs_m[None, :].to(tl.int64) * stride_am_i64
+                if EVEN_K_OUT:
+                    a_tile = tl.load(a_ptrs, mask=m_mask[None, :], other=0.0)
+                else:
+                    a_tile = tl.load(a_ptrs, mask=k_mask[:, None] & m_mask[None, :], other=0.0)
+            b_ptrs = b_base + offs_m[:, None].to(tl.int64) * stride_bm_i64
             if EVEN_N_OUT:
                 b_tile = tl.load(b_ptrs, mask=m_mask[:, None], other=0.0)
             else:
@@ -362,6 +388,7 @@ def _triton_grouped_mm_2d_3d(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: tor
         mat_b.stride(2),
         out.stride(0),
         out.stride(1),
+        B_COL_MAJOR=(mat_b.stride(1) == 1),
         EVEN_K=(k_dim % block_k == 0),
         EVEN_N=(n_cols % block_n == 0),
         BLOCK_M=block_m,
@@ -402,6 +429,7 @@ def _triton_grouped_mm_2d_2d(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: tor
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        A_COL_MAJOR=(mat_a.stride(0) == 1),
         EVEN_K_OUT=(k_out % block_k_out == 0),
         EVEN_N_OUT=(n_out % block_n_out == 0),
         BLOCK_K_OUT=block_k_out,

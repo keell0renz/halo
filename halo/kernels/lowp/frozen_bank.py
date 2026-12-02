@@ -166,8 +166,8 @@ def _bank_cache_key(bank: FrozenExpertBank, dtype: torch.dtype) -> tuple[int, in
     return (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
 
 
-# Skip holding 1.89 GiB of cached dequantized banks across recompute->backward once total routed pairs reach 16k * 8.
-_RECOMPUTE_CACHE_MAX_ROUTED_TOKENS = 16384 * 8
+# Skip holding 1.89 GiB of cached dequantized banks across recompute->backward once total routed pairs reach 24k * 8.
+_RECOMPUTE_CACHE_MAX_ROUTED_TOKENS = 24576 * 8
 
 
 def _active_offs_if_safe(mat_a: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor | None:
