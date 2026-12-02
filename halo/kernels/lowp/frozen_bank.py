@@ -36,6 +36,13 @@ _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
 # Two-slot pop-on-use cache so a checkpointed layer's recompute forward hands its transposed bf16 expert banks
 # (gate_up_proj and down_proj) straight to the immediate backward without re-dequantizing them, then frees them.
 _recompute_dequant_cache: list[tuple[tuple[int, int, int, tuple[int, ...], torch.dtype], torch.Tensor]] = []
+# Looped-layer cache: banks visited multiple times within one forward pass (Inkling-2-Mini's 12 core layers x 3 passes
+# = 75% of all MoE compute) stay cached in bf16 (+22.8 GiB) while routed tokens < 12k * 8 and free VRAM > 28 GiB, and
+# evict to 0 GiB automatically on large-batch / >=16k-context steps.
+_loop_bank_cache: dict[tuple[int, int, int, tuple[int, ...], torch.dtype], torch.Tensor] = {}
+_seen_in_current_fwd: set[tuple[int, int, int, tuple[int, ...], torch.dtype]] = set()
+_LOOP_CACHE_MAX_ROUTED_TOKENS = 12288 * 8
+_LOOP_CACHE_MIN_FREE_BYTES = 28 * (1024**3)
 
 
 @dataclass(frozen=True)
@@ -187,27 +194,52 @@ class _FrozenBankGroupedMM(Function):
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        active_offs = _active_offs_if_safe(mat_a, offs)
-        weight_ekn = bank.dequantize_linear(active_offs=active_offs).to(mat_a.dtype).transpose(1, 2)
-        if torch.is_grad_enabled() and mat_a.requires_grad:
-            if mat_a.shape[0] < _RECOMPUTE_CACHE_MAX_ROUTED_TOKENS:
-                key = _bank_cache_key(bank, mat_a.dtype)
-                _recompute_dequant_cache.append((key, weight_ekn))
-                if len(_recompute_dequant_cache) > 2:
-                    _recompute_dequant_cache.pop(0)
-            elif _recompute_dequant_cache:
-                _recompute_dequant_cache.clear()
+        grad_on = torch.is_grad_enabled() and mat_a.requires_grad
+        m_rows = mat_a.shape[0]
+        key = _bank_cache_key(bank, mat_a.dtype)
+
+        if m_rows >= _LOOP_CACHE_MAX_ROUTED_TOKENS and _loop_bank_cache:
+            _loop_bank_cache.clear()
+            _seen_in_current_fwd.clear()
+
+        in_seq_band = 512 <= m_rows < _LOOP_CACHE_MAX_ROUTED_TOKENS
+        weight_ekn = _loop_bank_cache.get(key) if in_seq_band else None
+        if weight_ekn is None:
+            is_loop_repeat = (
+                in_seq_band
+                and mat_a.is_cuda
+                and mat_a.device.type == "cuda"
+                and key in _seen_in_current_fwd
+            )
+            if is_loop_repeat and torch.cuda.mem_get_info(mat_a.device)[0] > _LOOP_CACHE_MIN_FREE_BYTES:
+                weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+                _loop_bank_cache[key] = weight_ekn
+            else:
+                if in_seq_band and mat_a.is_cuda and mat_a.device.type == "cuda":
+                    _seen_in_current_fwd.add(key)
+                active_offs = _active_offs_if_safe(mat_a, offs)
+                weight_ekn = bank.dequantize_linear(active_offs=active_offs).to(mat_a.dtype).transpose(1, 2)
+                if grad_on:
+                    if m_rows < _RECOMPUTE_CACHE_MAX_ROUTED_TOKENS:
+                        _recompute_dequant_cache.append((key, weight_ekn))
+                        if len(_recompute_dequant_cache) > 2:
+                            _recompute_dequant_cache.pop(0)
+                    elif _recompute_dequant_cache:
+                        _recompute_dequant_cache.clear()
         return fast_grouped_mm(mat_a, weight_ekn, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
+        if _seen_in_current_fwd:
+            _seen_in_current_fwd.clear()
         (offs,) = ctx.saved_tensors
         key = _bank_cache_key(ctx.bank, grad_output.dtype)
-        weight = None
-        for idx in range(len(_recompute_dequant_cache) - 1, -1, -1):
-            if _recompute_dequant_cache[idx][0] == key:
-                weight = _recompute_dequant_cache.pop(idx)[1]
-                break
+        weight = _loop_bank_cache.get(key)
+        if weight is None:
+            for idx in range(len(_recompute_dequant_cache) - 1, -1, -1):
+                if _recompute_dequant_cache[idx][0] == key:
+                    weight = _recompute_dequant_cache.pop(idx)[1]
+                    break
         if weight is None:
             active_offs = _active_offs_if_safe(grad_output, offs)
             weight = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_output.dtype).transpose(1, 2)
