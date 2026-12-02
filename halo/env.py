@@ -216,3 +216,9 @@ def inkling2_ep1_frozen_banks() -> bool:
 def inkling2_fused_glu() -> bool:
     """Whether Inkling 2's softcapped SwiGLU uses the fused Triton forward/backward kernel on CUDA."""
     return env_flag("HALO_INKLING2_FUSED_GLU", True)
+
+
+def sm120_triton_grouped_mm() -> bool:
+    """Whether SM120+ GPUs dispatch ragged ``grouped_mm`` through the 1-launch persistent Triton kernel."""
+    return env_flag("HALO_SM120_TRITON_GROUPED_MM", True)
+

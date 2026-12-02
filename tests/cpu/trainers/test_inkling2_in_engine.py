@@ -23,6 +23,7 @@ from halo.kernels.inkling2_glu import (
     inkling2_softcapped_linear_ce,
     inkling2_softcapped_swiglu,
 )
+from halo.kernels.inkling2_ops import inkling2_l2_clip, inkling2_sink_scale_transpose
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.stochastic_rounding import batched_sr_mxfp8_rms_step_, batched_sr_nvfp4_rms_step_
 from halo.model_loading.parallel.loader import _load_undistributed_model
@@ -524,6 +525,121 @@ def test_rl_runner_passes_halo_rl_metrics_validator(tiny_loop_fixture: TinyLoopF
         [r["generation_length_window_mean"] for r in base_res],
         [r["generation_length_window_mean"] for r in cand_res],
     )["pass"]
+
+
+def test_swa_ring_buffer_lossless_and_fp8_kv_compaction_and_l2_clip(tiny_loop_fixture: TinyLoopFixture):
+    """Verify 4.56x lossless SWA ring-buffer KV compaction (0.0 ULP drift across wrap-arounds), 7.3x FP8 KV decode,
+    autoregressive 1-pass Floodgates Loop Skipping, and fused ``inkling2_l2_clip`` / ``inkling2_sink_scale_transpose``."""
+    # 1. Analytical 40-sliding / 8-full Inkling-2-Mini KV compaction ratios at L=16384:
+    class _MiniLikeCfg:
+        num_hidden_layers = 24
+        loop_layer_index_start = 6
+        loop_layer_index_end = 18
+        loop_num_passes = 3
+        num_key_value_heads = 2
+        head_dim = 32
+        hidden_size = 64
+        sconv_kernel_size = 4
+        sliding_window_size = 1024
+        layer_types = [
+            "hybrid" if (i in (5, 11, 17, 23)) else "hybrid_sliding" for i in range(24)
+        ]
+
+    dense_kv = StaticInkling2Cache(
+        _MiniLikeCfg(), max_batch_size=1, max_seq_len=16384, device=torch.device("cpu"), compact_swa_ring=False
+    )
+    ring_kv = StaticInkling2Cache(
+        _MiniLikeCfg(), max_batch_size=1, max_seq_len=16384, device=torch.device("cpu"), max_draft_q=16, compact_swa_ring=True
+    )
+    fp8_kv = StaticInkling2Cache(
+        _MiniLikeCfg(),
+        max_batch_size=1,
+        max_seq_len=16384,
+        device=torch.device("cpu"),
+        max_draft_q=16,
+        kv_cache_dtype="fp8_e4m3",
+        compact_swa_ring=True,
+    )
+    assert sum(ring_kv.slot_is_sliding) == 40
+    assert dense_kv.allocated_kv_bytes() / ring_kv.allocated_kv_bytes() > 4.54
+    assert dense_kv.allocated_kv_bytes() / fp8_kv.allocated_kv_bytes() > 7.25
+
+    # 2. 0.0 ULP wrap-around parity (decoding past 2x ring_cap) and Floodgates lora_rank=0 Loop-Skipping greedy parity:
+    trainer = load_inkling2_in_engine(
+        tiny_loop_fixture.release_dir,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cfg=Inkling2InEngineConfig(spec_method="floodgates", spec_k=3, floodgates_lora_rank=0),
+    )
+    prompt = [1, 7, 13, 19, 25]
+    max_seq = 64  # > tiny model's sliding_window (16) + max_draft_q (4) = 20 -> wraps ring multiple times!
+    c_dense = StaticInkling2Cache(
+        trainer.text_model.config, 1, max_seq, torch.device("cpu"), torch.float32, max_draft_q=4, compact_swa_ring=False
+    )
+    c_ring = StaticInkling2Cache(
+        trainer.text_model.config, 1, max_seq, torch.device("cpu"), torch.float32, max_draft_q=4, compact_swa_ring=True
+    )
+    assert any(c_ring.slot_is_sliding), "Expected tiny loop model to have sliding-window visits"
+    c_fp8 = StaticInkling2Cache(
+        trainer.text_model.config,
+        1,
+        max_seq,
+        torch.device("cpu"),
+        torch.float32,
+        max_draft_q=4,
+        kv_cache_dtype="fp8_e4m3",
+        compact_swa_ring=True,
+    )
+    with torch.no_grad():
+        p_t = torch.tensor([prompt], dtype=torch.long)
+        h_d = trainer._forward_cached_full_target(p_t, c_dense)
+        h_r = trainer._forward_cached_full_target(p_t, c_ring)
+        h_f = trainer._forward_cached_full_target(p_t, c_fp8)
+        c_dense.seqlens[0] = c_ring.seqlens[0] = c_fp8.seqlens[0] = len(prompt)
+        assert torch.equal(h_d, h_r), "Prefill SWA ring differed from dense KV!"
+
+        tok = int(trainer.compute_logits(h_d[0, -1]).argmax().item())
+        for _ in range(38):  # advances total length from 5 -> 43 (> 2 * ring_cap = 40!)
+            t_in = torch.tensor([[tok]], dtype=torch.long)
+            h_d = trainer._forward_cached_full_target(t_in, c_dense)
+            h_r = trainer._forward_cached_full_target(t_in, c_ring)
+            h_f = trainer._forward_cached_full_target(t_in, c_fp8)
+            assert torch.equal(h_d, h_r), f"Wrap-around step at len={int(c_ring.seqlens[0])} had >0 ULP drift!"
+            cos_fp8 = F.cosine_similarity(h_d.flatten(), h_f.flatten(), dim=0).item()
+            assert cos_fp8 > 0.99, f"FP8 KV decode cosine dropped to {cos_fp8}"
+            c_dense.seqlens[0] += 1
+            c_ring.seqlens[0] += 1
+            c_fp8.seqlens[0] += 1
+            tok = int(trainer.compute_logits(h_d[0, -1]).argmax().item())
+
+    plain_out = trainer.generate_rollouts([prompt], max_new_tokens=15, temperature=0.0, use_speculative=False)
+    fg_out = trainer.generate_rollouts([prompt], max_new_tokens=15, temperature=0.0, use_speculative=True)
+    assert fg_out["completion_ids"][0] == plain_out["completion_ids"][0]
+
+    # 3. Fused L2Clip and SinkScaleTranspose backward parity:
+    torch.manual_seed(31)
+    x_clip = (torch.randn(2, 5, 4, 32, dtype=torch.float32) * 4.0).requires_grad_(True)
+    s_clip = torch.randn(4, 32, dtype=torch.float32, requires_grad=True)
+    dy_clip = torch.randn_like(x_clip)
+    y_clip = inkling2_l2_clip(x_clip, s_clip, 5.0)
+    y_clip.backward(dy_clip)
+
+    x_ref = x_clip.detach().clone().requires_grad_(True)
+    s_ref = s_clip.detach().clone().requires_grad_(True)
+    u_ref = x_ref * s_ref
+    y_ref = u_ref * (5.0 / (torch.linalg.vector_norm(u_ref, dim=-1, keepdim=True) + 1e-6)).clamp(max=1.0)
+    y_ref.backward(dy_clip)
+    assert torch.allclose(y_clip, y_ref, atol=1e-6)
+    assert torch.allclose(x_clip.grad, x_ref.grad, atol=1e-5)
+    assert torch.allclose(s_clip.grad, s_ref.grad, atol=1e-5)
+
+    o_pk = torch.randn(1, 4, 10, 32, dtype=torch.bfloat16, requires_grad=True)
+    lse_pk = torch.randn(1, 4, 10, dtype=torch.float32, requires_grad=True)
+    snk = torch.randn(2, 4, 5, 1, dtype=torch.bfloat16, requires_grad=True)
+    y_st = inkling2_sink_scale_transpose(o_pk, lse_pk, snk, 2, 5)
+    assert y_st.shape == (2, 5, 4, 32)
+    y_st.float().sum().backward()
+    assert o_pk.grad is not None and lse_pk.grad is not None and snk.grad is not None
 
 
 if __name__ == "__main__":

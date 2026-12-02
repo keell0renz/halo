@@ -37,21 +37,26 @@ def inkling2_flash_attn(
 @torch.no_grad()
 def inkling2_kv_decode_attn(
     query: torch.Tensor,  # [B, Hq, Q, Dh]
-    k_cache: torch.Tensor,  # [B, Hkv, MaxSeq, Dh]
-    v_cache: torch.Tensor,  # [B, Hkv, MaxSeq, Dh]
+    k_cache: torch.Tensor,  # [B, Hkv, BufCap, Dh]
+    v_cache: torch.Tensor,  # [B, Hkv, BufCap, Dh]
     rel_logits: torch.Tensor,  # [B, Hq, Q, rel_extent]
     sinks: torch.Tensor,  # [B, Hq, Q, 1] or [B, Hq, Q]
     cache_seqlens: torch.Tensor,  # [B] int32 total valid KV length INCLUDING the Q new tokens
     scaling: float,
     sliding_window: int | None = None,
     bidirectional_tail: bool = False,
+    ring_cap: int = 0,
+    k_scale: torch.Tensor | None = None,  # [B, Hkv, BufCap] when FP8 KV cache is active
+    v_scale: torch.Tensor | None = None,  # [B, Hkv, BufCap] when FP8 KV cache is active
 ) -> torch.Tensor:
-    """Batched KV-cache attention for ``Q = 1..16`` (decode, Floodgates parallel mask draft, and verification)."""
+    """Batched KV-cache attention for ``Q = 1..16`` supporting SWA ring buffers and fused FP8 KV dequant."""
     sinks_3d = sinks.squeeze(-1) if sinks.ndim == 4 else sinks
     bsz, h_q, q_len, dh = query.shape
     h_kv = k_cache.shape[1]
     rel_ext = rel_logits.shape[-1]
     win = int(sliding_window) if sliding_window is not None else 0
+    rcap = int(ring_cap) if ring_cap and ring_cap > 0 else 0
+    has_kv_scale = k_scale is not None and v_scale is not None
 
     if (
         HAS_TRITON
@@ -64,10 +69,14 @@ def inkling2_kv_decode_attn(
         out = torch.empty_like(query)
         block_n = 64
         grid = (bsz * h_q, q_len)
+        ks_t = k_scale if has_kv_scale else sinks_3d
+        vs_t = v_scale if has_kv_scale else sinks_3d
         _inkling2_kv_decode_kernel[grid](
             query,
             k_cache,
             v_cache,
+            ks_t,
+            vs_t,
             rel_logits,
             sinks_3d,
             cache_seqlens,
@@ -80,14 +89,23 @@ def inkling2_kv_decode_attn(
             v_cache.stride(1),
             v_cache.stride(2),
             v_cache.stride(3),
+            ks_t.stride(0),
+            ks_t.stride(1),
+            ks_t.stride(2),
+            vs_t.stride(0),
+            vs_t.stride(1),
+            vs_t.stride(2),
             float(scaling),
             q_len,
             rel_ext,
             win,
+            rcap,
             N_REP=h_q // h_kv,
             HEAD_DIM=dh,
             BLOCK_N=block_n,
             BIDIR_TAIL=bool(bidirectional_tail),
+            RING_BUFFER=(rcap > 0),
+            HAS_KV_SCALE=has_kv_scale,
         )
         return out
 
@@ -101,6 +119,9 @@ def inkling2_kv_decode_attn(
         scaling,
         win,
         bidirectional_tail,
+        rcap,
+        k_scale,
+        v_scale,
     )
 
 
@@ -139,6 +160,7 @@ def warm_inkling2_flash_attn_kernels(head_dim: int = 128, n_rep: int = 6, rel_ex
             seqlens,
             head_dim**-0.5,
             sliding_window=win or None,
+            ring_cap=64 if win else 0,
         )
 
 
@@ -306,6 +328,8 @@ if HAS_TRITON:
         Q_ptr,
         K_ptr,
         V_ptr,
+        KS_ptr,
+        VS_ptr,
         Rel_ptr,
         Sink_ptr,
         Seqlen_ptr,
@@ -318,14 +342,23 @@ if HAS_TRITON:
         stride_vh,
         stride_vn,
         stride_vd,
+        stride_ksb,
+        stride_ksh,
+        stride_ksn,
+        stride_vsb,
+        stride_vsh,
+        stride_vsn,
         sm_scale,
         q_len,
         rel_ext,
         win_size,
+        ring_cap,
         N_REP: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BIDIR_TAIL: tl.constexpr,
+        RING_BUFFER: tl.constexpr,
+        HAS_KV_SCALE: tl.constexpr,
     ):
         pid_bh = tl.program_id(0)
         q_idx = tl.program_id(1)
@@ -352,21 +385,27 @@ if HAS_TRITON:
         min_kv = 0
         if win_size > 0:
             min_kv = tl.maximum(0, q_abs_pos - win_size + 1)
-            min_kv = (min_kv // BLOCK_N) * BLOCK_N
 
-        k_base = K_ptr + b_idx * stride_kb + kv_h_idx * stride_kh
-        v_base = V_ptr + b_idx * stride_vb + kv_h_idx * stride_vh
+        k_base = K_ptr + b_idx.to(tl.int64) * stride_kb + kv_h_idx.to(tl.int64) * stride_kh
+        v_base = V_ptr + b_idx.to(tl.int64) * stride_vb + kv_h_idx.to(tl.int64) * stride_vh
+        ks_base = KS_ptr + b_idx.to(tl.int64) * stride_ksb + kv_h_idx.to(tl.int64) * stride_ksh
+        vs_base = VS_ptr + b_idx.to(tl.int64) * stride_vsb + kv_h_idx.to(tl.int64) * stride_vsh
         r_base = Rel_ptr + ((b_idx * num_heads + h_idx) * q_len + q_idx) * rel_ext
 
         for start_n in range(min_kv, max_kv, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_mask = offs_n < max_kv
+            phys_n = (offs_n % ring_cap) if RING_BUFFER else offs_n
+            phys_n_i64 = phys_n.to(tl.int64)
 
             k_tile = tl.load(
-                k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd,
+                k_base + phys_n_i64[:, None] * stride_kn + offs_d[None, :] * stride_kd,
                 mask=n_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
+            if HAS_KV_SCALE:
+                ks = tl.load(ks_base + phys_n_i64 * stride_ksn, mask=n_mask, other=1.0).to(tl.float32)
+                k_tile = k_tile * ks[:, None]
             scores = tl.sum(k_tile * q[None, :], axis=1) * sm_scale
 
             dist = q_abs_pos - offs_n
@@ -387,10 +426,13 @@ if HAS_TRITON:
             acc = acc * alpha
 
             v_tile = tl.load(
-                v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd,
+                v_base + phys_n_i64[:, None] * stride_vn + offs_d[None, :] * stride_vd,
                 mask=n_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
+            if HAS_KV_SCALE:
+                vs = tl.load(vs_base + phys_n_i64 * stride_vsn, mask=n_mask, other=1.0).to(tl.float32)
+                v_tile = v_tile * vs[:, None]
             acc += tl.sum(v_tile * p[:, None], axis=0)
             m_i = m_ij
 
@@ -595,6 +637,9 @@ def _kv_decode_eager(
     scaling: float,
     win: int,
     bidirectional_tail: bool,
+    ring_cap: int = 0,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     bsz, h_q, q_len, dh = query.shape
     h_kv = k_cache.shape[1]
@@ -605,16 +650,25 @@ def _kv_decode_eager(
     for b in range(bsz):
         total_len = int(cache_seqlens[b].item())
         prefix_len = total_len - q_len
-        kb = k_cache[b, :, :total_len, :].repeat_interleave(n_rep, dim=0).float()
-        vb = v_cache[b, :, :total_len, :].repeat_interleave(n_rep, dim=0).float()
+        min_kv = max(0, prefix_len - win + 1) if win > 0 else 0
+        k_pos_1d = torch.arange(min_kv, total_len, device=query.device)
+        phys_1d = (k_pos_1d % ring_cap) if ring_cap > 0 else k_pos_1d
+
+        kb_raw = k_cache[b, :, phys_1d, :].float()
+        vb_raw = v_cache[b, :, phys_1d, :].float()
+        if k_scale is not None and v_scale is not None:
+            kb_raw = kb_raw * k_scale[b, :, phys_1d].float().unsqueeze(-1)
+            vb_raw = vb_raw * v_scale[b, :, phys_1d].float().unsqueeze(-1)
+        kb = kb_raw.repeat_interleave(n_rep, dim=0)
+        vb = vb_raw.repeat_interleave(n_rep, dim=0)
         qb = query[b].float()
         scores = torch.matmul(qb, kb.transpose(-2, -1)) * scaling
 
         q_pos = torch.arange(prefix_len, total_len, device=query.device).unsqueeze(1)
-        k_pos = torch.arange(0, total_len, device=query.device).unsqueeze(0)
+        k_pos = k_pos_1d.unsqueeze(0)
         dist = q_pos - k_pos
         in_rel = (dist >= 0) & (dist < rel_ext)
-        g_idx = dist.clamp(0, rel_ext - 1).unsqueeze(0).expand(h_q, q_len, total_len)
+        g_idx = dist.clamp(0, rel_ext - 1).unsqueeze(0).expand(h_q, q_len, k_pos_1d.numel())
         rb = rel_logits[b].float().gather(-1, g_idx).masked_fill(~in_rel.unsqueeze(0), 0.0)
         scores = scores + rb
 

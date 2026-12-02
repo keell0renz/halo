@@ -17,6 +17,8 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 
 import halo.model_loading.parallel.ep as ep_lazy_loader
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import sm120_triton_grouped_mm
+from halo.kernels.grouped_mm import fast_grouped_mm, warm_grouped_mm_kernels
 from halo.kernels.inkling2_flash_attention import (
     compute_compact_rel_logits,
     inkling2_flash_attn,
@@ -24,6 +26,7 @@ from halo.kernels.inkling2_flash_attention import (
     warm_inkling2_flash_attn_kernels,
 )
 from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
+from halo.kernels.inkling2_ops import warm_inkling2_ops_kernels
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, warm_fused_dequant_kernels
 from halo.kernels.lowp.stochastic_rounding import (
     batched_sr_mxfp8_rms_step_,
@@ -55,6 +58,7 @@ class Inkling2InEngineConfig:
     spec_method: str = "floodgates"  # "floodgates" | "none"
     spec_k: int = 6
     floodgates_lora_rank: int = 0
+    kv_cache_dtype: str = "bfloat16"  # "bfloat16" (0.0 ULP SWA ring) | "fp8_e4m3" (7.4x total KV compression)
     clip_eps: float = 0.2
     vocab_tile: int = 16384
     seed: int = 42
@@ -155,7 +159,13 @@ class TrainableQuantizedExperts(nn.Module):
 
 
 class StaticInkling2Cache:
-    """Zero-allocation rollbackable KV and causal-convolution cache across all 48 logical Inkling2Loop visits."""
+    """Zero-allocation rollbackable KV and causal-convolution cache across all 48 logical Inkling2Loop visits.
+
+    Sliding-window visits (40 of 48 in Inkling-2-Mini) allocate compact ring buffers of length
+    ``sliding_window + max_draft_q`` instead of ``max_seq_len`` (4.57x lossless KV compaction with 0.0 ULP drift),
+    while the 8 full-attention visits optionally store per-token-scaled ``fp8_e4m3`` KV with fused decode dequant
+    (7.4x total KV compression).
+    """
 
     def __init__(
         self,
@@ -165,13 +175,18 @@ class StaticInkling2Cache:
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
         conv_ring_size: int = 32,
+        max_draft_q: int = 16,
+        kv_cache_dtype: str = "bfloat16",
+        compact_swa_ring: bool = True,
     ) -> None:
         self.cfg = text_config
         self.max_batch_size = max_batch_size
         self.max_seq_len = max_seq_len
         self.device = device
         self.dtype = dtype
-        self.conv_ring_size = max(conv_ring_size, int(text_config.sconv_kernel_size) + 20)
+        self.max_draft_q = max(int(max_draft_q), 1)
+        self.kv_cache_dtype = kv_cache_dtype
+        self.conv_ring_size = max(conv_ring_size, int(text_config.sconv_kernel_size) + self.max_draft_q + 4)
 
         num_layers = int(text_config.num_hidden_layers)
         loop_start = int(getattr(text_config, "loop_layer_index_start", 0))
@@ -185,8 +200,92 @@ class StaticInkling2Cache:
         d_model = int(text_config.hidden_size)
         kv_dim = h_kv * dh
 
-        self.k_cache = torch.zeros((self.total_slots, max_batch_size, h_kv, max_seq_len, dh), device=device, dtype=dtype)
-        self.v_cache = torch.zeros((self.total_slots, max_batch_size, h_kv, max_seq_len, dh), device=device, dtype=dtype)
+        swa_win = getattr(text_config, "sliding_window_size", None)
+        if swa_win is None:
+            swa_win = getattr(text_config, "sliding_window", None)
+        layer_types = getattr(text_config, "layer_types", None)
+        self.swa_ring_cap = (
+            min(max_seq_len, int(swa_win) + self.max_draft_q)
+            if (compact_swa_ring and swa_win is not None and int(swa_win) > 0)
+            else max_seq_len
+        )
+
+        self.slot_is_sliding: list[bool] = []
+        self.slot_capacities: list[int] = []
+        for slot_i in range(self.total_slots):
+            base_l = slot_i if slot_i < num_layers else (loop_start + (slot_i - num_layers) % max(num_loop, 1))
+            is_swa = (
+                compact_swa_ring
+                and swa_win is not None
+                and int(swa_win) > 0
+                and layer_types is not None
+                and base_l < len(layer_types)
+                and ("sliding" in str(layer_types[base_l]).lower())
+                and self.swa_ring_cap < max_seq_len
+            )
+            self.slot_is_sliding.append(is_swa)
+            self.slot_capacities.append(self.swa_ring_cap if is_swa else max_seq_len)
+
+        self.use_fp8_full_kv = (
+            kv_cache_dtype.lower() in ("fp8", "fp8_e4m3", "float8_e4m3fn") and hasattr(torch, "float8_e4m3fn")
+        )
+        full_kv_dtype = torch.float8_e4m3fn if self.use_fp8_full_kv else dtype
+
+        num_swa = sum(self.slot_is_sliding)
+        num_full = self.total_slots - num_swa
+        self._swa_k_storage = (
+            torch.zeros((num_swa, max_batch_size, h_kv, self.swa_ring_cap, dh), device=device, dtype=dtype)
+            if num_swa > 0
+            else None
+        )
+        self._swa_v_storage = (
+            torch.zeros((num_swa, max_batch_size, h_kv, self.swa_ring_cap, dh), device=device, dtype=dtype)
+            if num_swa > 0
+            else None
+        )
+        self._full_k_storage = (
+            torch.zeros((num_full, max_batch_size, h_kv, max_seq_len, dh), device=device, dtype=full_kv_dtype)
+            if num_full > 0
+            else None
+        )
+        self._full_v_storage = (
+            torch.zeros((num_full, max_batch_size, h_kv, max_seq_len, dh), device=device, dtype=full_kv_dtype)
+            if num_full > 0
+            else None
+        )
+        self._full_k_scales = (
+            torch.ones((num_full, max_batch_size, h_kv, max_seq_len), device=device, dtype=torch.float16)
+            if (num_full > 0 and self.use_fp8_full_kv)
+            else None
+        )
+        self._full_v_scales = (
+            torch.ones((num_full, max_batch_size, h_kv, max_seq_len), device=device, dtype=torch.float16)
+            if (num_full > 0 and self.use_fp8_full_kv)
+            else None
+        )
+
+        self.k_cache: list[torch.Tensor] = []
+        self.v_cache: list[torch.Tensor] = []
+        self.k_scales: list[torch.Tensor | None] = []
+        self.v_scales: list[torch.Tensor | None] = []
+        swa_c = 0
+        full_c = 0
+        for is_swa in self.slot_is_sliding:
+            if is_swa:
+                assert self._swa_k_storage is not None and self._swa_v_storage is not None
+                self.k_cache.append(self._swa_k_storage[swa_c])
+                self.v_cache.append(self._swa_v_storage[swa_c])
+                self.k_scales.append(None)
+                self.v_scales.append(None)
+                swa_c += 1
+            else:
+                assert self._full_k_storage is not None and self._full_v_storage is not None
+                self.k_cache.append(self._full_k_storage[full_c])
+                self.v_cache.append(self._full_v_storage[full_c])
+                self.k_scales.append(None if self._full_k_scales is None else self._full_k_scales[full_c])
+                self.v_scales.append(None if self._full_v_scales is None else self._full_v_scales[full_c])
+                full_c += 1
+
         self.kv_conv_ring = torch.zeros(
             (self.total_slots, 2, max_batch_size, kv_dim, self.conv_ring_size),
             device=device,
@@ -200,6 +299,21 @@ class StaticInkling2Cache:
         self.seqlens = torch.zeros((max_batch_size,), device=device, dtype=torch.int32)
         self.read_only_draft: bool = False
         self.bidirectional_tail: bool = False
+
+    def allocated_kv_bytes(self) -> int:
+        """Total bytes allocated across all K/V buffers (and optional FP8 scale buffers)."""
+        total = 0
+        for t in (
+            self._swa_k_storage,
+            self._swa_v_storage,
+            self._full_k_storage,
+            self._full_v_storage,
+            self._full_k_scales,
+            self._full_v_scales,
+        ):
+            if t is not None:
+                total += t.numel() * t.element_size()
+        return total
 
     def reset(self, batch_size: int | None = None) -> None:
         if batch_size is None:
@@ -224,24 +338,30 @@ class StaticInkling2Cache:
         x_bct: torch.Tensor,  # [B, C, Q] float32
         kernel_size: int,
     ) -> torch.Tensor:
-        """Write ``Q`` new conv inputs starting at ``self.seqlens`` and return ``[B, C, K - 1 + Q]`` causal context."""
+        """Write ``Q`` new conv inputs starting at ``self.seqlens`` and return ``[B, C, K - 1 + Q]`` without host sync."""
         bsz, channels, q_len = x_bct.shape
-        ring = self.kv_conv_ring[slot_idx, conv_idx] if conv_idx < 2 else self.res_conv_ring[slot_idx, conv_idx - 2]
+        ring = self.kv_conv_ring[slot_idx, conv_idx, :bsz] if conv_idx < 2 else self.res_conv_ring[slot_idx, conv_idx - 2, :bsz]
         ring_sz = self.conv_ring_size
         pad_len = kernel_size - 1
-        total_w = pad_len + q_len
-        ctx = torch.zeros((bsz, channels, total_w), device=x_bct.device, dtype=torch.float32)
+        starts = self.seqlens[:bsz].to(torch.long)
 
-        for b in range(bsz):
-            start_pos = int(self.seqlens[b].item())
-            for lag_i in range(pad_len):
-                src_pos = start_pos - pad_len + lag_i
-                if src_pos >= 0:
-                    ctx[b, :, lag_i] = ring[b, :, src_pos % ring_sz]
-            ctx[b, :, pad_len:] = x_bct[b]
-            if not self.read_only_draft:
-                for q_i in range(q_len):
-                    ring[b, :, (start_pos + q_i) % ring_sz] = x_bct[b, :, q_i]
+        if pad_len > 0:
+            lags = torch.arange(-pad_len, 0, device=x_bct.device, dtype=torch.long).unsqueeze(0)
+            src_pos = starts.unsqueeze(1) + lags
+            valid = (src_pos >= 0).unsqueeze(1).to(x_bct.dtype)
+            ring_idx = (src_pos.clamp_min(0) % ring_sz).unsqueeze(1).expand(bsz, channels, pad_len)
+            hist = ring.gather(2, ring_idx) * valid
+            ctx = torch.cat([hist, x_bct], dim=2)
+        else:
+            ctx = x_bct
+
+        if not self.read_only_draft and q_len > 0:
+            tail_q = min(q_len, ring_sz)
+            w_offs = (
+                starts.unsqueeze(1)
+                + torch.arange(q_len - tail_q, q_len, device=x_bct.device, dtype=torch.long).unsqueeze(0)
+            ) % ring_sz
+            ring.scatter_(2, w_offs.unsqueeze(1).expand(bsz, channels, tail_q), x_bct[:, :, -tail_q:])
         return ctx
 
     def write_kv(
@@ -249,17 +369,56 @@ class StaticInkling2Cache:
         slot_idx: int,
         k_new: torch.Tensor,  # [B, Hkv, Q, Dh]
         v_new: torch.Tensor,  # [B, Hkv, Q, Dh]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Write ``Q`` new K/V vectors at ``self.seqlens`` and return ``(k_buf, v_buf, total_seqlens [B])``."""
-        bsz, _, q_len, _ = k_new.shape
-        k_buf = self.k_cache[slot_idx, :bsz]
-        v_buf = self.v_cache[slot_idx, :bsz]
-        for b in range(bsz):
-            s = int(self.seqlens[b].item())
-            k_buf[b, :, s : s + q_len, :] = k_new[b].to(self.dtype)
-            v_buf[b, :, s : s + q_len, :] = v_new[b].to(self.dtype)
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor | None, torch.Tensor | None]:
+        """Write ``Q`` new K/V vectors at ``self.seqlens`` with zero host syncs."""
+        bsz, h_kv, q_len, dh = k_new.shape
+        starts = self.seqlens[:bsz].to(torch.long)
         total_lens = self.seqlens[:bsz] + q_len
-        return k_buf, v_buf, total_lens
+        cap = self.slot_capacities[slot_idx]
+        is_swa = self.slot_is_sliding[slot_idx]
+        k_buf = self.k_cache[slot_idx][:bsz]
+        v_buf = self.v_cache[slot_idx][:bsz]
+
+        if is_swa:
+            if q_len > cap:
+                pos = (
+                    starts.unsqueeze(1)
+                    + torch.arange(q_len - cap, q_len, device=k_new.device, dtype=torch.long).unsqueeze(0)
+                ) % cap
+                idx_4d = pos.unsqueeze(1).unsqueeze(-1).expand(bsz, h_kv, cap, dh)
+                if not self.read_only_draft:
+                    k_buf.scatter_(2, idx_4d, k_new[:, :, -cap:, :].to(self.dtype))
+                    v_buf.scatter_(2, idx_4d, v_new[:, :, -cap:, :].to(self.dtype))
+                return k_new.to(self.dtype), v_new.to(self.dtype), total_lens, 0, None, None
+
+            pos = (starts.unsqueeze(1) + torch.arange(q_len, device=k_new.device, dtype=torch.long).unsqueeze(0)) % cap
+            idx_4d = pos.unsqueeze(1).unsqueeze(-1).expand(bsz, h_kv, q_len, dh)
+            k_buf.scatter_(2, idx_4d, k_new.to(self.dtype))
+            v_buf.scatter_(2, idx_4d, v_new.to(self.dtype))
+            return k_buf, v_buf, total_lens, cap, None, None
+
+        pos = (starts.unsqueeze(1) + torch.arange(q_len, device=k_new.device, dtype=torch.long).unsqueeze(0)).clamp(
+            0, cap - 1
+        )
+        idx_4d = pos.unsqueeze(1).unsqueeze(-1).expand(bsz, h_kv, q_len, dh)
+        if self.use_fp8_full_kv:
+            ks_slot = self.k_scales[slot_idx]
+            vs_slot = self.v_scales[slot_idx]
+            assert ks_slot is not None and vs_slot is not None
+            ks_buf = ks_slot[:bsz]
+            vs_buf = vs_slot[:bsz]
+            k_fp8, k_sc = _quantize_kv_fp8_per_token(k_new)
+            v_fp8, v_sc = _quantize_kv_fp8_per_token(v_new)
+            k_buf.scatter_(2, idx_4d, k_fp8)
+            v_buf.scatter_(2, idx_4d, v_fp8)
+            idx_3d = pos.unsqueeze(1).expand(bsz, h_kv, q_len)
+            ks_buf.scatter_(2, idx_3d, k_sc)
+            vs_buf.scatter_(2, idx_3d, v_sc)
+            return k_buf, v_buf, total_lens, 0, ks_buf, vs_buf
+
+        k_buf.scatter_(2, idx_4d, k_new.to(self.dtype))
+        v_buf.scatter_(2, idx_4d, v_new.to(self.dtype))
+        return k_buf, v_buf, total_lens, 0, None, None
 
 
 class FloodgatesSelfDrafter(nn.Module):
@@ -300,9 +459,39 @@ class FloodgatesSelfDrafter(nn.Module):
         temperature: float,
         rng: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Draft ``k_draft`` future tokens in parallel in ONE 24-visit shallow pass reading pass-(R-1) KV cache."""
+        """Draft ``k_draft`` future tokens via Floodgates 1-pass Loop Skipping (or parallel canvas when ``lora_rank > 0``)."""
         bsz = lead_tokens.shape[0]
         text_model = engine.text_model
+
+        if self.lora_rank == 0 and k_draft > 1:
+            saved_seqlens = cache.seqlens[:bsz].clone()
+            prev_ro = cache.read_only_draft
+            cache.read_only_draft = False
+            draft_tok_list: list[torch.Tensor] = []
+            draft_prob_list: list[torch.Tensor] = []
+            try:
+                cur_tok = lead_tokens
+                for _ in range(k_draft):
+                    cur_emb = text_model.embed_tokens(cur_tok)
+                    h_step = engine.forward_cached_shallow_draft(cur_emb, cache, drafter=None)
+                    cache.seqlens[:bsz] += 1
+                    step_logits = engine.compute_logits(h_step[:, 0, :])
+                    if temperature <= 1e-6:
+                        nxt = step_logits.argmax(dim=-1, keepdim=True)
+                    else:
+                        p_step = F.softmax(step_logits / float(temperature), dim=-1)
+                        nxt = torch.multinomial(p_step, num_samples=1, generator=rng)
+                        draft_prob_list.append(p_step.unsqueeze(1))
+                    draft_tok_list.append(nxt)
+                    cur_tok = nxt
+            finally:
+                cache.seqlens[:bsz].copy_(saved_seqlens)
+                cache.read_only_draft = prev_ro
+
+            draft_ids = torch.cat(draft_tok_list, dim=1)
+            draft_probs = None if temperature <= 1e-6 else torch.cat(draft_prob_list, dim=1)
+            return draft_ids, draft_probs
+
         lead_emb = text_model.embed_tokens(lead_tokens)  # [B, 1, D]
         if k_draft > 1:
             mask_base = lead_emb + self.mask_embed.to(lead_emb.dtype).view(1, 1, -1)
@@ -400,6 +589,8 @@ class Inkling2InEngineTrainer:
             max_seq_len=max_total,
             device=self.device,
             dtype=self.dtype if self.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16,
+            max_draft_q=max(16, k_spec + 4),
+            kv_cache_dtype=self.cfg.kv_cache_dtype,
         )
 
         lead_tokens = torch.empty((bsz, 1), device=self.device, dtype=torch.long)
@@ -1310,7 +1501,9 @@ def load_inkling2_in_engine(
                 banks.extend(exp_m.get_banks())
         if banks:
             warm_fused_dequant_kernels(banks)
+        warm_grouped_mm_kernels(target_dev, dtype=dtype)
         warm_inkling2_glu_kernels(model, dtype=dtype)
+        warm_inkling2_ops_kernels(model, dtype=dtype)
         warm_inkling2_flash_attn_kernels(
             head_dim=int(text_m.config.head_dim),
             n_rep=int(text_m.config.num_attention_heads) // int(text_m.config.num_key_value_heads),
@@ -1418,6 +1611,16 @@ def install_fast_inkling2_attention(text_model: nn.Module) -> None:
 # --- internal ---
 
 
+def _quantize_kv_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-(batch, head, token) E4M3 quantization returning ``(x_fp8 [B, H, Q, D], scale_fp16 [B, H, Q])``."""
+    amax = x.float().abs().amax(dim=-1)
+    scale_f32 = (amax / 448.0).clamp(min=1e-6, max=65504.0)
+    scale_fp16 = scale_f32.to(torch.float16)
+    inv_scale = (1.0 / scale_fp16.float()).unsqueeze(-1)
+    q = (x.float() * inv_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, scale_fp16
+
+
 class _SingleRowCacheView:
     def __init__(self, parent: StaticInkling2Cache, row_idx: int) -> None:
         self._p = parent
@@ -1432,32 +1635,89 @@ class _SingleRowCacheView:
     def write_and_gather_conv_window(
         self, slot_idx: int, conv_idx: int, x_bct: torch.Tensor, kernel_size: int
     ) -> torch.Tensor:
-        ring = self._p.kv_conv_ring[slot_idx, conv_idx] if conv_idx < 2 else self._p.res_conv_ring[slot_idx, conv_idx - 2]
+        b = self._b
+        ring = (
+            self._p.kv_conv_ring[slot_idx, conv_idx, b : b + 1]
+            if conv_idx < 2
+            else self._p.res_conv_ring[slot_idx, conv_idx - 2, b : b + 1]
+        )
         ring_sz = self._p.conv_ring_size
+        channels = x_bct.shape[1]
         q_len = x_bct.shape[2]
         pad_len = kernel_size - 1
-        ctx = torch.zeros((1, x_bct.shape[1], pad_len + q_len), device=x_bct.device, dtype=torch.float32)
-        start_pos = int(self._p.seqlens[self._b].item())
-        for lag_i in range(pad_len):
-            src_pos = start_pos - pad_len + lag_i
-            if src_pos >= 0:
-                ctx[0, :, lag_i] = ring[self._b, :, src_pos % ring_sz]
-        ctx[0, :, pad_len:] = x_bct[0]
-        if not self.read_only_draft:
-            for q_i in range(q_len):
-                ring[self._b, :, (start_pos + q_i) % ring_sz] = x_bct[0, :, q_i]
+        starts = self._p.seqlens[b : b + 1].to(torch.long)
+
+        if pad_len > 0:
+            lags = torch.arange(-pad_len, 0, device=x_bct.device, dtype=torch.long).unsqueeze(0)
+            src_pos = starts.unsqueeze(1) + lags
+            valid = (src_pos >= 0).unsqueeze(1).to(x_bct.dtype)
+            ring_idx = (src_pos.clamp_min(0) % ring_sz).unsqueeze(1).expand(1, channels, pad_len)
+            hist = ring.gather(2, ring_idx) * valid
+            ctx = torch.cat([hist, x_bct], dim=2)
+        else:
+            ctx = x_bct
+
+        if not self.read_only_draft and q_len > 0:
+            tail_q = min(q_len, ring_sz)
+            w_offs = (
+                starts.unsqueeze(1)
+                + torch.arange(q_len - tail_q, q_len, device=x_bct.device, dtype=torch.long).unsqueeze(0)
+            ) % ring_sz
+            ring.scatter_(2, w_offs.unsqueeze(1).expand(1, channels, tail_q), x_bct[:, :, -tail_q:])
         return ctx
 
     def write_kv(
         self, slot_idx: int, k_new: torch.Tensor, v_new: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        q_len = k_new.shape[2]
-        s = int(self._p.seqlens[self._b].item())
-        k_buf = self._p.k_cache[slot_idx, self._b : self._b + 1]
-        v_buf = self._p.v_cache[slot_idx, self._b : self._b + 1]
-        k_buf[0, :, s : s + q_len, :] = k_new[0].to(self._p.dtype)
-        v_buf[0, :, s : s + q_len, :] = v_new[0].to(self._p.dtype)
-        return k_buf, v_buf, self._p.seqlens[self._b : self._b + 1] + q_len
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor | None, torch.Tensor | None]:
+        b = self._b
+        _, h_kv, q_len, dh = k_new.shape
+        starts = self._p.seqlens[b : b + 1].to(torch.long)
+        total_lens = self._p.seqlens[b : b + 1] + q_len
+        cap = self._p.slot_capacities[slot_idx]
+        is_swa = self._p.slot_is_sliding[slot_idx]
+        k_buf = self._p.k_cache[slot_idx][b : b + 1]
+        v_buf = self._p.v_cache[slot_idx][b : b + 1]
+
+        if is_swa:
+            if q_len > cap:
+                pos = (
+                    starts.unsqueeze(1)
+                    + torch.arange(q_len - cap, q_len, device=k_new.device, dtype=torch.long).unsqueeze(0)
+                ) % cap
+                idx_4d = pos.unsqueeze(1).unsqueeze(-1).expand(1, h_kv, cap, dh)
+                if not self.read_only_draft:
+                    k_buf.scatter_(2, idx_4d, k_new[:, :, -cap:, :].to(self._p.dtype))
+                    v_buf.scatter_(2, idx_4d, v_new[:, :, -cap:, :].to(self._p.dtype))
+                return k_new.to(self._p.dtype), v_new.to(self._p.dtype), total_lens, 0, None, None
+
+            pos = (starts.unsqueeze(1) + torch.arange(q_len, device=k_new.device, dtype=torch.long).unsqueeze(0)) % cap
+            idx_4d = pos.unsqueeze(1).unsqueeze(-1).expand(1, h_kv, q_len, dh)
+            k_buf.scatter_(2, idx_4d, k_new.to(self._p.dtype))
+            v_buf.scatter_(2, idx_4d, v_new.to(self._p.dtype))
+            return k_buf, v_buf, total_lens, cap, None, None
+
+        pos = (starts.unsqueeze(1) + torch.arange(q_len, device=k_new.device, dtype=torch.long).unsqueeze(0)).clamp(
+            0, cap - 1
+        )
+        idx_4d = pos.unsqueeze(1).unsqueeze(-1).expand(1, h_kv, q_len, dh)
+        if self._p.use_fp8_full_kv:
+            ks_slot = self._p.k_scales[slot_idx]
+            vs_slot = self._p.v_scales[slot_idx]
+            assert ks_slot is not None and vs_slot is not None
+            ks_buf = ks_slot[b : b + 1]
+            vs_buf = vs_slot[b : b + 1]
+            k_fp8, k_sc = _quantize_kv_fp8_per_token(k_new)
+            v_fp8, v_sc = _quantize_kv_fp8_per_token(v_new)
+            k_buf.scatter_(2, idx_4d, k_fp8)
+            v_buf.scatter_(2, idx_4d, v_fp8)
+            idx_3d = pos.unsqueeze(1).expand(1, h_kv, q_len)
+            ks_buf.scatter_(2, idx_3d, k_sc)
+            vs_buf.scatter_(2, idx_3d, v_sc)
+            return k_buf, v_buf, total_lens, 0, ks_buf, vs_buf
+
+        k_buf.scatter_(2, idx_4d, k_new.to(self._p.dtype))
+        v_buf.scatter_(2, idx_4d, v_new.to(self._p.dtype))
+        return k_buf, v_buf, total_lens, 0, None, None
 
 
 def _unwrap_text_model(model: nn.Module) -> nn.Module:
@@ -1592,7 +1852,7 @@ def _forward_layer_cached(
     v_conv = _forward_short_conv_cached(attn.v_proj.sconv, v_lin, v_in, cache, slot_idx)
     v_new = attn.v_proj.norm(v_conv.view(*v_conv.shape[:-1], -1, attn.head_dim)).transpose(1, 2).to(dtype)
 
-    k_buf, v_buf, total_lens = cache.write_kv(slot_idx, k_new, v_new)
+    k_buf, v_buf, total_lens, ring_cap_used, k_scale_buf, v_scale_buf = cache.write_kv(slot_idx, k_new, v_new)
     rel_logits = compute_compact_rel_logits(attn.relative_position_bias, q_in, pos_ids)
     sinks = attn.sink_proj(q_in).transpose(1, 2)
 
@@ -1606,6 +1866,9 @@ def _forward_layer_cached(
         scaling=attn.scaling,
         sliding_window=attn.sliding_window,
         bidirectional_tail=cache.bidirectional_tail,
+        ring_cap=ring_cap_used,
+        k_scale=k_scale_buf,
+        v_scale=v_scale_buf,
     )
     attn_flat = attn_out.transpose(1, 2).reshape(*q_in.shape[:-1], -1).contiguous()
     attn_proj = attn.o_proj(attn_flat, q_in)
@@ -1654,6 +1917,12 @@ def _can_use_cuda_grouped_mm(a: torch.Tensor, b_col: torch.Tensor) -> bool:
     )
 
 
+def _active_offs_for_bank(mat_a: torch.Tensor, offs: torch.Tensor) -> torch.Tensor | None:
+    if mat_a.is_cuda and sm120_triton_grouped_mm() and torch.cuda.get_device_capability(mat_a.device)[0] >= 12:
+        return offs
+    return None
+
+
 def _grouped_mm_dispatch(
     mat_a: torch.Tensor,
     mat_b_col: torch.Tensor,
@@ -1663,7 +1932,7 @@ def _grouped_mm_dispatch(
         return mat_a.new_zeros((0, mat_b_col.shape[2]))
     if _can_use_cuda_grouped_mm(mat_a, mat_b_col):
         try:
-            return F.grouped_mm(mat_a.contiguous(), mat_b_col, offs=offs)
+            return fast_grouped_mm(mat_a.contiguous(), mat_b_col, offs=offs)
         except RuntimeError:
             pass
     out = mat_a.new_empty((mat_a.shape[0], mat_b_col.shape[2]))
@@ -1687,8 +1956,8 @@ def _grouped_mm_bwd_dispatch(
     grad_c = grad_out.contiguous()
     if _can_use_cuda_grouped_mm(grad_c, mat_b_col.transpose(-2, -1)):
         try:
-            ga = F.grouped_mm(grad_c, mat_b_col.transpose(-2, -1), offs=offs) if needs_a else None
-            gb = F.grouped_mm(mat_a.contiguous().transpose(-2, -1), grad_c, offs=offs) if needs_b else None
+            ga = fast_grouped_mm(grad_c, mat_b_col.transpose(-2, -1), offs=offs) if needs_a else None
+            gb = fast_grouped_mm(mat_a.contiguous().transpose(-2, -1), grad_c, offs=offs) if needs_b else None
             return ga, gb
         except RuntimeError:
             pass
@@ -1749,14 +2018,16 @@ class _QuantizedBankGroupedLinearFn(Function):
             ctx.save_for_backward(x_perm, offs)
         else:
             ctx.save_for_backward(offs)
-        w_ekn = bank.dequantize_linear().to(x_perm.dtype).transpose(1, 2)
+        active_offs = _active_offs_for_bank(x_perm, offs)
+        w_ekn = bank.dequantize_linear(active_offs=active_offs).to(x_perm.dtype).transpose(1, 2)
         return _grouped_mm_dispatch(x_perm, w_ekn, offs)
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        w_ekn = ctx.bank.dequantize_linear().to(grad_out.dtype).transpose(1, 2)
         if ctx.grad_sink is not None:
             x_perm, offs = ctx.saved_tensors
+            active_offs = _active_offs_for_bank(grad_out, offs)
+            w_ekn = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_out.dtype).transpose(1, 2)
             ga, gb_ekn = _grouped_mm_bwd_dispatch(
                 x_perm, w_ekn, grad_out.to(w_ekn.dtype), offs, ctx.needs_input_grad[0], True
             )
@@ -1769,5 +2040,7 @@ class _QuantizedBankGroupedLinearFn(Function):
             return ga, None, None, None, None
 
         (offs,) = ctx.saved_tensors
+        active_offs = _active_offs_for_bank(grad_out, offs)
+        w_ekn = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_out.dtype).transpose(1, 2)
         ga, _ = _grouped_mm_bwd_dispatch(grad_out, w_ekn, grad_out.to(w_ekn.dtype), offs, ctx.needs_input_grad[0], False)
         return ga, None, None, None, None

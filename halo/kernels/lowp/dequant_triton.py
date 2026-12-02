@@ -29,27 +29,56 @@ def _e2m1(code):
 
 # One binary per ``K``: a one-expert slice hands in a 1-row count or a global scale off 16-byte alignment, and
 # neither compiles another.
-@triton.jit(do_not_specialize=["rows_per_expert"], do_not_specialize_on_alignment=["global_ptr"])
+@triton.jit(do_not_specialize=["rows_per_expert"], do_not_specialize_on_alignment=["global_ptr", "offs_ptr"])
 def _nvfp4_bank_kernel(
-    data_ptr, scales_ptr, global_ptr, out_ptr, rows_per_expert, K: tl.constexpr, BLOCK_K: tl.constexpr
+    data_ptr,
+    scales_ptr,
+    global_ptr,
+    offs_ptr,
+    out_ptr,
+    rows_per_expert,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HAS_OFFS: tl.constexpr,
 ):
     """Row ``row`` of ``[E * N, K]``, columns ``[col0, col0 + BLOCK_K)``: low nibble first, a fp8 scale per 16
     elements times the expert's fp32 global scale, as eager multiplies them."""
     row = tl.program_id(0).to(tl.int64)
+    e = row // rows_per_expert
+    if HAS_OFFS:
+        start_m = 0 if e == 0 else tl.load(offs_ptr + e - 1)
+        end_m = tl.load(offs_ptr + e)
+        if end_m <= start_m:
+            return
     col0 = tl.program_id(1) * BLOCK_K
     packed = tl.load(data_ptr + row * (K // 2) + col0 // 2 + tl.arange(0, BLOCK_K // 2)).to(tl.int32)
     elements = tl.reshape(tl.join(_e2m1(packed & 0x0F), _e2m1(packed >> 4)), [BLOCK_K // 16, 16])
     scales = tl.load(scales_ptr + row * (K // 16) + col0 // 16 + tl.arange(0, BLOCK_K // 16)).to(tl.float32)
-    scales = mul_rn(scales, tl.load(global_ptr + row // rows_per_expert))
+    scales = mul_rn(scales, tl.load(global_ptr + e))
     out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_K])
     tl.store(out_ptr + row * K + col0 + tl.arange(0, BLOCK_K), out.to(tl.bfloat16))
 
 
 # A one-expert slice's scales start at a multiple of 8 bytes, off 16-byte alignment at an odd row count.
-@triton.jit(do_not_specialize_on_alignment=["scales_ptr"])
-def _mxfp8_bank_kernel(data_ptr, scales_ptr, out_ptr, K: tl.constexpr, BLOCK_K: tl.constexpr):
+@triton.jit(do_not_specialize=["rows_per_expert"], do_not_specialize_on_alignment=["scales_ptr", "offs_ptr"])
+def _mxfp8_bank_kernel(
+    data_ptr,
+    scales_ptr,
+    offs_ptr,
+    out_ptr,
+    rows_per_expert,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HAS_OFFS: tl.constexpr,
+):
     """Row ``row`` of ``[E * N, K]``: e4m3 elements times an e8m0 power-of-two scale per 32, NaN for code 255."""
     row = tl.program_id(0).to(tl.int64)
+    if HAS_OFFS:
+        e = row // rows_per_expert
+        start_m = 0 if e == 0 else tl.load(offs_ptr + e - 1)
+        end_m = tl.load(offs_ptr + e)
+        if end_m <= start_m:
+            return
     col0 = tl.program_id(1) * BLOCK_K
     elements = tl.load(data_ptr + row * K + col0 + tl.arange(0, BLOCK_K)).to(tl.float32)
     codes = tl.load(scales_ptr + row * (K // 32) + col0 // 32 + tl.arange(0, BLOCK_K // 32)).to(tl.int32)
@@ -65,11 +94,16 @@ def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
 
 
 def dequantize_bank_triton(
-    data: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor | None, quant_format: str
+    data: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    quant_format: str,
+    *,
+    offs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
-    ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. Raises off
-    :func:`supports_fused_dequant`."""
+    ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. When ``offs``
+    (``int32[E]`` cumulative token counts) is provided, experts routed zero tokens skip HBM loads/stores."""
     num_experts, rows_per_expert = data.shape[:2]
     in_features = data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if not supports_fused_dequant(data, in_features):
@@ -80,18 +114,29 @@ def dequantize_bank_triton(
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
     block_k = 256 if in_features % 256 == 0 else FUSED_DEQUANT_BLOCK
     grid = (num_experts * rows_per_expert, in_features // block_k)
+    has_offs = offs is not None and offs.numel() == num_experts
+    offs_arg = offs.contiguous() if has_offs else data
     if quant_format == "nvfp4":
         _nvfp4_bank_kernel[grid](
             data.contiguous(),
             scales.contiguous(),
             global_scale.float().contiguous(),
+            offs_arg,
             out,
             rows_per_expert,
             K=in_features,
             BLOCK_K=block_k,
+            HAS_OFFS=has_offs,
         )
     else:
         _mxfp8_bank_kernel[grid](
-            data.contiguous(), scales.contiguous(), out, K=in_features, BLOCK_K=block_k
+            data.contiguous(),
+            scales.contiguous(),
+            offs_arg,
+            out,
+            rows_per_expert,
+            K=in_features,
+            BLOCK_K=block_k,
+            HAS_OFFS=has_offs,
         )
     return out

@@ -18,6 +18,7 @@ from halo.kernels.inkling2_glu import inkling2_softcapped_linear_ce, inkling2_so
 from halo.kernels.inkling2_ops import (
     inkling2_dynamic_short_conv_k4,
     inkling2_gated_mul,
+    inkling2_l2_clip,
     inkling2_rms_norm,
     inkling2_short_conv_k4,
 )
@@ -84,6 +85,49 @@ def _unweighted_rms_norm_forward(upstream):
         if not inkling2_fused_glu() or self._forward_pre_hooks or self._forward_hooks:
             return upstream(self, hidden_states)
         return inkling2_rms_norm(hidden_states, None, self.eps)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not inkling2_fused_glu() or self._forward_pre_hooks or self._forward_hooks:
+            return upstream(self, hidden_states)
+        return inkling2_l2_clip(hidden_states, None, self.threshold)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if (
+            not inkling2_fused_glu()
+            or self._forward_pre_hooks
+            or self._forward_hooks
+            or hasattr(self.scale, "_local_tensor")
+        ):
+            return upstream(self, hidden_states, position_ids)
+        return inkling2_l2_clip(hidden_states, self.scale, self.threshold)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            not inkling2_fused_glu()
+            or self._forward_pre_hooks
+            or self._forward_hooks
+            or self.l2_clip._forward_pre_hooks
+            or self.l2_clip._forward_hooks
+            or hasattr(self.scale, "_local_tensor")
+        ):
+            return upstream(self, hidden_states, position_ids)
+        clipped = inkling2_l2_clip(hidden_states, self.scale, self.l2_clip.threshold)
+        return self.log_scale(clipped, position_ids)
 
     return forward
 
@@ -546,8 +590,14 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_proj_forward)
     rms_cls = cls("RMSNorm")
     unweighted_rms_cls = cls("UnweightedRMSNorm")
+    l2_clip_cls = cls("L2Clip")
+    scaled_l2_clip_cls = cls("ScaledL2Clip")
+    log_scaled_l2_clip_cls = cls("LogScaledL2Clip")
     patch_layer_forward(rms_cls, _rms_norm_forward(rms_cls.forward))
     patch_layer_forward(unweighted_rms_cls, _unweighted_rms_norm_forward(unweighted_rms_cls.forward))
+    patch_layer_forward(l2_clip_cls, _l2_clip_forward(l2_clip_cls.forward))
+    patch_layer_forward(scaled_l2_clip_cls, _scaled_l2_clip_forward(scaled_l2_clip_cls.forward))
+    patch_layer_forward(log_scaled_l2_clip_cls, _log_scaled_l2_clip_forward(log_scaled_l2_clip_cls.forward))
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(

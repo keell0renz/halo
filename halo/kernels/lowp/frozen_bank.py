@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.env import sm120_triton_grouped_mm
+from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads, warm_grouped_mm_kernels
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -72,15 +72,26 @@ class FrozenExpertBank:
     def in_features(self) -> int:
         return self.data.shape[2] * (2 if self.quant_format == "nvfp4" else 1)
 
-    def dequantize_linear(self, start: int = 0, end: int | None = None) -> torch.Tensor:
+    def dequantize_linear(
+        self,
+        start: int = 0,
+        end: int | None = None,
+        *,
+        active_offs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Experts ``[start, end)`` as bf16 ``[E, N, K]``."""
         end = self.num_experts if end is None else end
         # One fused kernel on CUDA, bit-identical to the eager path below.
         if supports_fused_dequant(self.data, self.in_features):
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
                 global_scale = None if self.global_scale is None else self.global_scale[start:end]
+                offs_for_kernel = active_offs if (start == 0 and end == self.num_experts) else None
                 return dequantize_bank_triton(
-                    self.data[start:end], self.scales[start:end], global_scale, self.quant_format
+                    self.data[start:end],
+                    self.scales[start:end],
+                    global_scale,
+                    self.quant_format,
+                    offs=offs_for_kernel,
                 )
         if self.data.is_cuda:
             warn_once(
@@ -117,11 +128,18 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
     """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
     compiles it. A bank on the eager path launches nothing."""
     warmed = set()
+    first_cuda_dev: torch.device | None = None
     for bank in banks:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
+            first_cuda_dev = bank.data.device
             bank.dequantize_linear(0, 1)
+            if torch.cuda.get_device_capability(bank.data.device)[0] >= 12:
+                offs_zero = torch.zeros((bank.num_experts,), device=bank.data.device, dtype=torch.int32)
+                bank.dequantize_linear(active_offs=offs_zero)
+    if first_cuda_dev is not None:
+        warm_grouped_mm_kernels(first_cuda_dev)
 
 
 def build_frozen_banks(
@@ -148,19 +166,38 @@ def _bank_cache_key(bank: FrozenExpertBank, dtype: torch.dtype) -> tuple[int, in
     return (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
 
 
+# Skip holding 1.89 GiB of cached dequantized banks across recompute->backward once total routed pairs reach 16k * 8.
+_RECOMPUTE_CACHE_MAX_ROUTED_TOKENS = 16384 * 8
+
+
+def _active_offs_if_safe(mat_a: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor | None:
+    if (
+        offs is not None
+        and mat_a.is_cuda
+        and sm120_triton_grouped_mm()
+        and torch.cuda.get_device_capability(mat_a.device)[0] >= 12
+    ):
+        return offs
+    return None
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        active_offs = _active_offs_if_safe(mat_a, offs)
+        weight_ekn = bank.dequantize_linear(active_offs=active_offs).to(mat_a.dtype).transpose(1, 2)
         if torch.is_grad_enabled() and mat_a.requires_grad:
-            key = _bank_cache_key(bank, mat_a.dtype)
-            _recompute_dequant_cache.append((key, weight_ekn))
-            if len(_recompute_dequant_cache) > 2:
-                _recompute_dequant_cache.pop(0)
-        return F.grouped_mm(mat_a, weight_ekn, offs=offs)
+            if mat_a.shape[0] < _RECOMPUTE_CACHE_MAX_ROUTED_TOKENS:
+                key = _bank_cache_key(bank, mat_a.dtype)
+                _recompute_dequant_cache.append((key, weight_ekn))
+                if len(_recompute_dequant_cache) > 2:
+                    _recompute_dequant_cache.pop(0)
+            elif _recompute_dequant_cache:
+                _recompute_dequant_cache.clear()
+        return fast_grouped_mm(mat_a, weight_ekn, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
@@ -172,7 +209,8 @@ class _FrozenBankGroupedMM(Function):
                 weight = _recompute_dequant_cache.pop(idx)[1]
                 break
         if weight is None:
-            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+            active_offs = _active_offs_if_safe(grad_output, offs)
+            weight = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
         return grad_a, None, None
 

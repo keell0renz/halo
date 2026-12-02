@@ -43,6 +43,34 @@ def inkling2_rms_norm(
     return _Inkling2RMSNormFn.apply(hidden_states, weight, float(eps))
 
 
+def inkling2_l2_clip(
+    hidden_states: torch.Tensor,
+    scale: torch.Tensor | None,
+    threshold: float,
+) -> torch.Tensor:
+    """Fused FP32 L2-norm clip ``(u * clamp(threshold / (||u||_2 + 1e-6), max=1.0)).to(dtype)`` where ``u = x * scale``."""
+    if not inkling2_fused_glu() or hidden_states.shape[-1] > 8192:
+        return _eager_l2_clip(hidden_states, scale, float(threshold))
+    return _Inkling2L2ClipFn.apply(hidden_states, scale, float(threshold))
+
+
+def inkling2_sink_scale_transpose(
+    out_packed: torch.Tensor,  # [1, H, B * L, D]
+    lse_packed: torch.Tensor,  # [1, H, B * L] float32
+    sinks: torch.Tensor,  # [B, H, L, 1]
+    batch: int,
+    length: int,
+) -> torch.Tensor:
+    """Fuse ``(out * sigmoid(lse - sink)).to(out.dtype)`` and reshape/transpose to contiguous ``[B, L, H, D]``."""
+    if not inkling2_fused_glu() or out_packed.dtype == torch.float32:
+        _, h_cnt, _, d_dim = out_packed.shape
+        out_bhld = out_packed.view(h_cnt, batch, length, d_dim).permute(1, 0, 2, 3)
+        lse_bhl = lse_packed.view(h_cnt, batch, length).permute(1, 0, 2)
+        sink_share = torch.sigmoid(lse_bhl - sinks.squeeze(-1).float())
+        return (out_bhld.float() * sink_share.unsqueeze(-1)).to(out_packed.dtype).transpose(1, 2).contiguous()
+    return _Inkling2SinkScaleTransposeFn.apply(out_packed, lse_packed, sinks, int(batch), int(length))
+
+
 def inkling2_short_conv_k4(
     hidden_states: torch.Tensor,  # [B, L, D]
     weight_3d: torch.Tensor,  # [D, 1, 4]
@@ -100,7 +128,14 @@ def warm_inkling2_ops_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
     y2 = inkling2_rms_norm(y1, w_norm, 1e-6)
     y3 = inkling2_short_conv_k4(y2, w_conv, None, None, None, scale_output=True)
     y4 = inkling2_dynamic_short_conv_k4(x_kv, dw, sw, 8, None, None)
-    (y3.sum() + y4.sum()).backward()
+    x_qh = torch.zeros((1, 16, 24, 128), device=dev, dtype=dtype, requires_grad=True)
+    s_qh = torch.ones((24, 128), device=dev, dtype=dtype, requires_grad=True)
+    y5 = inkling2_l2_clip(x_qh, s_qh, 10.0)
+    o_pk = torch.zeros((1, 24, 16, 128), device=dev, dtype=dtype, requires_grad=True)
+    lse_pk = torch.zeros((1, 24, 16), device=dev, dtype=torch.float32, requires_grad=True)
+    snk = torch.zeros((1, 24, 16, 1), device=dev, dtype=dtype, requires_grad=True)
+    y6 = inkling2_sink_scale_transpose(o_pk, lse_pk, snk, 1, 16)
+    (y3.sum() + y4.sum() + y5.sum() + y6.sum()).backward()
 
 
 # --- internal ---
@@ -113,6 +148,28 @@ def _eager_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor | None, ep
     if weight is not None:
         normed = weight.float() * normed
     return normed.to(in_dtype)
+
+
+def _eager_l2_clip(hidden_states: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
+    in_dtype = hidden_states.dtype
+    uf = hidden_states.float() * scale.float() if scale is not None else hidden_states.float()
+    norm = torch.linalg.vector_norm(uf, dim=-1, keepdim=True)
+    return (uf * (threshold / (norm + 1e-6)).clamp(max=1.0)).to(in_dtype)
+
+
+def _resolve_l2_scale_layout(x_shape: tuple[int, ...], scale: torch.Tensor) -> tuple[int, int] | None:
+    n_cols = x_shape[-1]
+    if scale.numel() == 1:
+        return (1, 1)
+    if scale.numel() == n_cols and scale.shape[-1] == n_cols:
+        return (1, n_cols)
+    if len(x_shape) >= 2:
+        h = x_shape[-2]
+        if scale.numel() == h and scale.shape[-1] == 1:
+            return (h, 1)
+        if scale.numel() == h * n_cols and scale.shape[-1] == n_cols:
+            return (h, n_cols)
+    return None
 
 
 def _eager_short_conv_k4(
@@ -267,6 +324,171 @@ if HAS_TRITON:
 
         if COMPUTE_DW:
             tl.store(DW_part_ptr + pid.to(tl.int64) * n_cols + cols, dw_acc, mask=m)
+
+    @triton.jit
+    def _l2_clip_fwd_kernel(
+        X_ptr,
+        S_ptr,
+        Y_ptr,
+        Norm_ptr,
+        n_cols,
+        group_rows,
+        threshold,
+        HAS_SCALE: tl.constexpr,
+        SCALE_COLS_ONE: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_N)
+        m = cols < n_cols
+        x = tl.load(X_ptr + row * n_cols + cols, mask=m, other=0.0).to(tl.float32)
+        if HAS_SCALE:
+            g = row % group_rows
+            if SCALE_COLS_ONE:
+                s = tl.load(S_ptr + g).to(tl.float32)
+            else:
+                s = tl.load(S_ptr + g * n_cols + cols, mask=m, other=1.0).to(tl.float32)
+            u = x * s
+        else:
+            u = x
+        norm = tl.sqrt(tl.sum(u * u, axis=0))
+        tl.store(Norm_ptr + row, norm)
+        clip_c = tl.minimum(threshold / (norm + 1e-6), 1.0)
+        y = u * clip_c
+        tl.store(Y_ptr + row * n_cols + cols, y.to(Y_ptr.dtype.element_ty), mask=m)
+
+    @triton.jit
+    def _l2_clip_bwd_kernel(
+        X_ptr,
+        S_ptr,
+        DY_ptr,
+        Norm_ptr,
+        DX_ptr,
+        DS_f32_ptr,
+        n_rows,
+        n_cols,
+        group_rows,
+        threshold,
+        HAS_SCALE: tl.constexpr,
+        SCALE_COLS_ONE: tl.constexpr,
+        COMPUTE_DS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        cols = tl.arange(0, BLOCK_N)
+        m = cols < n_cols
+
+        for row in range(pid, n_rows, num_progs):
+            row_i64 = row.to(tl.int64)
+            x = tl.load(X_ptr + row_i64 * n_cols + cols, mask=m, other=0.0).to(tl.float32)
+            dy = tl.load(DY_ptr + row_i64 * n_cols + cols, mask=m, other=0.0).to(tl.float32)
+            if HAS_SCALE:
+                g = row_i64 % group_rows
+                if SCALE_COLS_ONE:
+                    s = tl.load(S_ptr + g).to(tl.float32)
+                else:
+                    s = tl.load(S_ptr + g * n_cols + cols, mask=m, other=1.0).to(tl.float32)
+                u = x * s
+            else:
+                g = tl.zeros([], dtype=tl.int64)
+                s = 1.0
+                u = x
+
+            norm = tl.load(Norm_ptr + row_i64)
+            denom = norm + 1e-6
+            ratio = threshold / denom
+            if ratio < 1.0:
+                dot_dy_u = tl.sum(dy * u, axis=0)
+                inv_n_d = 1.0 / tl.maximum(norm * denom, 1e-30)
+                du = ratio * (dy - (dot_dy_u * inv_n_d) * u)
+            else:
+                du = dy
+
+            dx = du * s if HAS_SCALE else du
+            tl.store(DX_ptr + row_i64 * n_cols + cols, dx.to(DX_ptr.dtype.element_ty), mask=m)
+            if COMPUTE_DS:
+                if SCALE_COLS_ONE:
+                    tl.atomic_add(DS_f32_ptr + g, tl.sum(du * x, axis=0))
+                else:
+                    tl.atomic_add(DS_f32_ptr + g * n_cols + cols, du * x, mask=m)
+
+    @triton.jit
+    def _sink_scale_transpose_fwd_kernel(
+        Out_ptr,
+        Lse_ptr,
+        Sink_ptr,
+        Y_ptr,
+        stride_oh,
+        stride_om,
+        stride_lh,
+        stride_sb,
+        stride_sh,
+        stride_sl,
+        length,
+        num_heads,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        bth = tl.program_id(0).to(tl.int64)
+        h = bth % num_heads
+        bt = bth // num_heads
+        b = bt // length
+        t = bt % length
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < HEAD_DIM
+        lse_val = tl.load(Lse_ptr + h * stride_lh + bt).to(tl.float32)
+        sink_val = tl.load(Sink_ptr + b * stride_sb + h * stride_sh + t * stride_sl).to(tl.float32)
+        sig = tl.sigmoid(lse_val - sink_val)
+
+        out_val = tl.load(Out_ptr + h * stride_oh + bt * stride_om + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        y_val = out_val * sig
+        tl.store(Y_ptr + (bt * num_heads + h) * HEAD_DIM + d_offs, y_val.to(Y_ptr.dtype.element_ty), mask=d_mask)
+
+    @triton.jit
+    def _sink_scale_transpose_bwd_kernel(
+        Out_ptr,
+        Lse_ptr,
+        Sink_ptr,
+        DY_ptr,
+        DOut_ptr,
+        DLse_ptr,
+        DSink_ptr,
+        stride_oh,
+        stride_om,
+        stride_lh,
+        stride_sb,
+        stride_sh,
+        stride_sl,
+        length,
+        num_heads,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        bth = tl.program_id(0).to(tl.int64)
+        h = bth % num_heads
+        bt = bth // num_heads
+        b = bt // length
+        t = bt % length
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < HEAD_DIM
+        lse_val = tl.load(Lse_ptr + h * stride_lh + bt).to(tl.float32)
+        sink_val = tl.load(Sink_ptr + b * stride_sb + h * stride_sh + t * stride_sl).to(tl.float32)
+        # Note: when lse_val is -inf (query with no reachable key), sig == 0.0 and lse_val - sink_val == -inf.
+        sig = tl.sigmoid(lse_val - sink_val)
+
+        out_val = tl.load(Out_ptr + h * stride_oh + bt * stride_om + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        dy_val = tl.load(DY_ptr + (bt * num_heads + h) * HEAD_DIM + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+        dout_val = dy_val * sig
+        tl.store(DOut_ptr + bt * stride_om + h * stride_oh + d_offs, dout_val.to(DOut_ptr.dtype.element_ty), mask=d_mask)
+
+        dot_dy_out = tl.sum(dy_val * out_val, axis=0)
+        du = dot_dy_out * sig * (1.0 - sig)
+        tl.store(DLse_ptr + h * stride_lh + bt, du)
+        tl.store(DSink_ptr + (b * num_heads + h) * length + t, (-du).to(DSink_ptr.dtype.element_ty))
 
     @triton.jit
     def _short_conv_k4_fwd_kernel(
@@ -867,3 +1089,175 @@ class _Inkling2DynamicShortConvK4Fn(Function):
                 dyc,
             )
         return grads[0], grads[1], (grads[2] if needs_sw else None), None, None, None
+
+
+class _Inkling2L2ClipFn(Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
+        xc = x.contiguous()
+        sc = None if scale is None else scale.contiguous()
+        n_cols = xc.shape[-1]
+        n_rows = xc.numel() // n_cols
+        layout = (1, 1) if sc is None else _resolve_l2_scale_layout(tuple(xc.shape), sc)
+        ctx.threshold = threshold
+        ctx.layout = layout
+        if HAS_TRITON and xc.is_cuda and n_cols <= 8192 and layout is not None:
+            group_rows, scale_cols = layout
+            y = torch.empty_like(xc)
+            norm = torch.empty((n_rows,), device=xc.device, dtype=torch.float32)
+            block_n = triton.next_power_of_2(n_cols)
+            _l2_clip_fwd_kernel[(n_rows,)](
+                xc,
+                sc if sc is not None else xc,
+                y,
+                norm,
+                n_cols,
+                group_rows,
+                threshold,
+                HAS_SCALE=sc is not None,
+                SCALE_COLS_ONE=(scale_cols == 1),
+                BLOCK_N=block_n,
+            )
+            ctx.save_for_backward(xc, sc, norm)
+            ctx.used_triton = True
+            return y
+        ctx.save_for_backward(xc, sc)
+        ctx.used_triton = False
+        return _eager_l2_clip(xc, sc, threshold)
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        dyc = dy.contiguous()
+        needs_s = bool(ctx.needs_input_grad[1])
+        threshold: float = ctx.threshold
+        if ctx.used_triton:
+            xc, sc, norm = ctx.saved_tensors
+            group_rows, scale_cols = ctx.layout
+            n_cols = xc.shape[-1]
+            n_rows = xc.numel() // n_cols
+            dx = torch.empty_like(xc)
+            comp_ds = needs_s and sc is not None
+            ds_f32 = (
+                torch.zeros((group_rows * scale_cols,), device=xc.device, dtype=torch.float32) if comp_ds else xc
+            )
+            num_progs = min(n_rows, 256)
+            block_n = triton.next_power_of_2(n_cols)
+            _l2_clip_bwd_kernel[(num_progs,)](
+                xc,
+                sc if sc is not None else xc,
+                dyc,
+                norm,
+                dx,
+                ds_f32,
+                n_rows,
+                n_cols,
+                group_rows,
+                threshold,
+                HAS_SCALE=sc is not None,
+                SCALE_COLS_ONE=(scale_cols == 1),
+                COMPUTE_DS=comp_ds,
+                BLOCK_N=block_n,
+            )
+            ds = ds_f32.reshape(sc.shape).to(sc.dtype) if comp_ds else None
+            return dx, ds, None
+
+        xc, sc = ctx.saved_tensors
+        with torch.enable_grad():
+            x_leaf = xc.detach().requires_grad_(True)
+            s_leaf = None if sc is None else sc.detach().requires_grad_(needs_s)
+            y_tmp = _eager_l2_clip(x_leaf, s_leaf, threshold)
+            inputs = (x_leaf, s_leaf) if (needs_s and s_leaf is not None) else (x_leaf,)
+            grads = torch.autograd.grad(y_tmp, inputs, dyc)
+        return grads[0], (grads[1] if len(grads) > 1 else None), None
+
+
+class _Inkling2SinkScaleTransposeFn(Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        out_packed: torch.Tensor,
+        lse_packed: torch.Tensor,
+        sinks: torch.Tensor,
+        batch: int,
+        length: int,
+    ) -> torch.Tensor:
+        oc = out_packed.contiguous()
+        lc = lse_packed.contiguous()
+        _, h_cnt, total_len, d_dim = oc.shape
+        ctx.batch = batch
+        ctx.length = length
+        if HAS_TRITON and oc.is_cuda and d_dim <= 256:
+            sc = sinks
+            y = torch.empty((batch, length, h_cnt, d_dim), device=oc.device, dtype=oc.dtype)
+            block_d = triton.next_power_of_2(d_dim)
+            _sink_scale_transpose_fwd_kernel[(total_len * h_cnt,)](
+                oc,
+                lc,
+                sc,
+                y,
+                oc.stride(1),
+                oc.stride(2),
+                lc.stride(1),
+                sc.stride(0),
+                sc.stride(1),
+                sc.stride(2),
+                length,
+                h_cnt,
+                HEAD_DIM=d_dim,
+                BLOCK_D=block_d,
+            )
+            ctx.save_for_backward(oc, lc, sc)
+            ctx.used_triton = True
+            return y
+
+        sc = sinks.contiguous()
+        ctx.save_for_backward(oc, lc, sc)
+        ctx.used_triton = False
+        out_bhld = oc.view(h_cnt, batch, length, d_dim).permute(1, 0, 2, 3)
+        lse_bhl = lc.view(h_cnt, batch, length).permute(1, 0, 2)
+        sink_share = torch.sigmoid(lse_bhl - sc.squeeze(-1).float())
+        return (out_bhld.float() * sink_share.unsqueeze(-1)).to(oc.dtype).transpose(1, 2).contiguous()
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        oc, lc, sc = ctx.saved_tensors
+        batch: int = ctx.batch
+        length: int = ctx.length
+        dyc = dy.contiguous()
+        _, h_cnt, total_len, d_dim = oc.shape
+        if ctx.used_triton:
+            dout = torch.empty_like(oc)
+            dlse = torch.empty_like(lc)
+            dsink = torch.empty((batch, h_cnt, length, 1), device=oc.device, dtype=sc.dtype)
+            block_d = triton.next_power_of_2(d_dim)
+            _sink_scale_transpose_bwd_kernel[(total_len * h_cnt,)](
+                oc,
+                lc,
+                sc,
+                dyc,
+                dout,
+                dlse,
+                dsink,
+                oc.stride(1),
+                oc.stride(2),
+                lc.stride(1),
+                sc.stride(0),
+                sc.stride(1),
+                sc.stride(2),
+                length,
+                h_cnt,
+                HEAD_DIM=d_dim,
+                BLOCK_D=block_d,
+            )
+            return dout, dlse, dsink, None, None
+
+        with torch.enable_grad():
+            o_leaf = oc.detach().requires_grad_(True)
+            l_leaf = lc.detach().requires_grad_(True)
+            s_leaf = sc.detach().requires_grad_(True)
+            out_bhld = o_leaf.view(h_cnt, batch, length, d_dim).permute(1, 0, 2, 3)
+            lse_bhl = l_leaf.view(h_cnt, batch, length).permute(1, 0, 2)
+            sink_share = torch.sigmoid(lse_bhl - s_leaf.squeeze(-1).float())
+            y_tmp = (out_bhld.float() * sink_share.unsqueeze(-1)).to(oc.dtype).transpose(1, 2)
+            go, gl, gs = torch.autograd.grad(y_tmp, (o_leaf, l_leaf, s_leaf), dyc)
+        return go, gl, gs, None, None
