@@ -58,6 +58,8 @@ def _check_kernel_cell(
 
 
 def _check_model_patch_under_gc() -> dict[str, bool]:
+    import os  # noqa: PLC0415
+
     torch.manual_seed(7)
     device = torch.device("cuda")
     cfg_kwargs = {
@@ -68,42 +70,53 @@ def _check_model_patch_under_gc() -> dict[str, bool]:
         "num_key_value_heads": 2,
         "head_dim": 64,
         "num_local_experts": 4,
-        "num_experts_per_tok": 2,
+        "num_experts_per_tok": 4,
         "vocab_size": 256,
         "sliding_window": 64,
         "layer_types": ["sliding_attention", "full_attention"],
     }
     apply_gpt_oss_patches()
 
-    eager_cfg = GptOssConfig(**cfg_kwargs, attn_implementation="eager")
-    flex_cfg = GptOssConfig(**cfg_kwargs, attn_implementation="flex_attention")
+    ref_cfg = GptOssConfig(**cfg_kwargs, attn_implementation="flex_attention")
+    tri_cfg = GptOssConfig(**cfg_kwargs, attn_implementation="flex_attention")
 
-    model_eager = GptOssForCausalLM(eager_cfg).to(device=device, dtype=torch.bfloat16)
+    model_ref = GptOssForCausalLM(ref_cfg).to(device=device, dtype=torch.bfloat16)
     with torch.no_grad():
-        for layer in model_eager.model.layers:
+        for layer in model_ref.model.layers:
             layer.self_attn.sinks.normal_()
-    model_flex = GptOssForCausalLM(flex_cfg).to(device=device, dtype=torch.bfloat16)
-    model_flex.load_state_dict(model_eager.state_dict())
-    model_flex.gradient_checkpointing_enable()
+    model_tri = GptOssForCausalLM(tri_cfg).to(device=device, dtype=torch.bfloat16)
+    model_tri.load_state_dict(model_ref.state_dict())
+    model_ref.gradient_checkpointing_enable()
+    model_tri.gradient_checkpointing_enable()
 
     input_ids = torch.randint(0, 256, (2, 140), device=device)
     attention_mask = torch.ones((2, 140), device=device, dtype=torch.long)
     attention_mask[1, 110:] = 0
-
-    logits_eager = model_eager(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
-    logits_flex = model_flex(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
     valid = attention_mask.bool()
-    torch.testing.assert_close(logits_flex[valid], logits_eager[valid], atol=4e-2, rtol=4e-2)
 
-    loss_eager = logits_eager[valid].float().pow(2).mean()
-    loss_flex = logits_flex[valid].float().pow(2).mean()
-    loss_eager.backward()
-    loss_flex.backward()
+    prev = os.environ.get("HALO_GPTOSS_TRITON_SINK_ATTN")
+    try:
+        os.environ["HALO_GPTOSS_TRITON_SINK_ATTN"] = "0"
+        logits_ref = model_ref(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
+        loss_ref = logits_ref[valid].float().pow(2).mean()
+        loss_ref.backward()
+
+        os.environ["HALO_GPTOSS_TRITON_SINK_ATTN"] = "1"
+        logits_tri = model_tri(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
+        loss_tri = logits_tri[valid].float().pow(2).mean()
+        loss_tri.backward()
+    finally:
+        if prev is None:
+            os.environ.pop("HALO_GPTOSS_TRITON_SINK_ATTN", None)
+        else:
+            os.environ["HALO_GPTOSS_TRITON_SINK_ATTN"] = prev
+
+    torch.testing.assert_close(logits_tri[valid], logits_ref[valid], atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(
-        model_flex.model.embed_tokens.weight.grad,
-        model_eager.model.embed_tokens.weight.grad,
-        atol=5e-2,
-        rtol=5e-2,
+        model_tri.model.embed_tokens.weight.grad,
+        model_ref.model.embed_tokens.weight.grad,
+        atol=4e-2,
+        rtol=4e-2,
     )
     return {"model_patch_gc_fwd_bwd_parity": True}
 
