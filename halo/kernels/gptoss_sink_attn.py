@@ -498,7 +498,6 @@ class _GptOssSinkFlashAttnFn(Function):
         block_m = 64
         block_n = 64
         num_m_blocks = triton.cdiv(seq_len, block_m)
-        num_n_blocks = triton.cdiv(seq_len, block_n)
 
         needs_sink = bool(ctx.needs_input_grad[3])
         delta = torch.empty((bsz, h_q, seq_len), device=qc.device, dtype=torch.float32)
@@ -561,7 +560,10 @@ class _GptOssSinkFlashAttnFn(Function):
             num_stages=2,
         )
 
-        _sink_attn_bwd_dkdv_kernel[(num_n_blocks, bsz * h_kv)](
+        dkdv_block_m = 32
+        dkdv_block_n = 32
+        dkdv_num_n_blocks = triton.cdiv(seq_len, dkdv_block_n)
+        _sink_attn_bwd_dkdv_kernel[(dkdv_num_n_blocks, bsz * h_kv)](
             qc,
             kc,
             vc,
@@ -590,10 +592,10 @@ class _GptOssSinkFlashAttnFn(Function):
             GQA_GROUP=gqa_group,
             WINDOW=window,
             HAS_MASK=mc is not None,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
+            BLOCK_M=dkdv_block_m,
+            BLOCK_N=dkdv_block_n,
             num_warps=4,
-            num_stages=2,
+            num_stages=1,
         )
 
         dsink = dsink_part.sum(dim=0).to(sc.dtype) if needs_sink else None
