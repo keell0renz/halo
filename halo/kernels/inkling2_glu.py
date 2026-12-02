@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.env import inkling2_fused_glu
+from halo.kernels.fused_glu import GluCombine
 
 try:
     import triton
@@ -33,6 +34,8 @@ def inkling2_softcapped_swiglu(
     """Compute ``softcap(gate, c_g) * sigmoid(gate) * softcap(up, c_u)`` without materializing FP32 intermediates."""
     if not inkling2_fused_glu():
         return _eager_softcapped_swiglu(gate, up, gate_softcap, up_softcap)
+    if HAS_TRITON and gate.is_cuda and gate_softcap > 0.0 and up_softcap > 0.0:
+        return GluCombine.softcapped_swiglu(gate_softcap, up_softcap)(gate, up)
     return _Inkling2SoftcappedSwiGLUFn.apply(gate, up, float(gate_softcap), float(up_softcap))
 
 

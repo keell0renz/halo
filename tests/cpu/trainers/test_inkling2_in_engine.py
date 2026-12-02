@@ -17,13 +17,23 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.fused_glu import GluCombine
 from halo.kernels.inkling2_glu import (
     _eager_softcapped_swiglu,
     _Inkling2SoftcappedSwiGLUFn,
     inkling2_softcapped_linear_ce,
     inkling2_softcapped_swiglu,
 )
-from halo.kernels.inkling2_ops import inkling2_l2_clip, inkling2_sink_scale_transpose
+from halo.kernels.inkling2_ops import (
+    _eager_attn_residual,
+    _eager_dual_rms_norm_cat,
+    _eager_message_gate_blend,
+    inkling2_attn_residual,
+    inkling2_dual_rms_norm_cat,
+    inkling2_l2_clip,
+    inkling2_message_gate_blend,
+    inkling2_sink_scale_transpose,
+)
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.stochastic_rounding import batched_sr_mxfp8_rms_step_, batched_sr_nvfp4_rms_step_
 from halo.model_loading.parallel.loader import _load_undistributed_model
@@ -640,6 +650,98 @@ def test_swa_ring_buffer_lossless_and_fp8_kv_compaction_and_l2_clip(tiny_loop_fi
     assert y_st.shape == (2, 5, 4, 32)
     y_st.float().sum().backward()
     assert o_pk.grad is not None and lse_pk.grad is not None and snk.grad is not None
+
+
+def test_packed_softcapped_swiglu_and_attn_residual_parity(tiny_loop_fixture: TinyLoopFixture):
+    """Verify packed ``GluCombine.softcapped_swiglu``, ``inkling2_attn_residual``, and ``MessageGate`` fusions."""
+    source = resolve_model_source(tiny_loop_fixture.release_dir, None, tag="test_ep1_glu")
+    cfg = AutoConfig.from_pretrained(tiny_loop_fixture.release_dir)
+    ep1_model = _load_undistributed_model(
+        source,
+        ParallelismConfig(),
+        Inkling2LoopForConditionalGeneration,
+        {"config": cfg, "dtype": torch.bfloat16, "trust_remote_code": False, "attn_implementation": "eager"},
+        preserve_checkpoint_precision=False,
+        wraps_experts=True,
+        allow_ep1_frozen_banks=True,
+    )
+    moe_layer = next(m for m in ep1_model.modules() if isinstance(m, EPInkling2LoopMoELayer))
+    assert moe_layer._fused_glu_mul == GluCombine.softcapped_swiglu(4.0, 25.0)
+    assert moe_layer._glu_combine_name() == "softcapped_swiglu"
+
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for dev_str in devices:
+        dev = torch.device(dev_str)
+        torch.manual_seed(77)
+        gu = (torch.randn(19, 128, device=dev, dtype=torch.bfloat16) * 3.0).requires_grad_(True)
+        dout_gu = torch.randn(19, 64, device=dev, dtype=torch.bfloat16)
+        comb = GluCombine.softcapped_swiglu(4.0, 25.0)
+        y_pk = comb.packed(gu)
+        y_pk.backward(dout_gu)
+
+        gu_ref = gu.detach().clone().requires_grad_(True)
+        g_r, u_r = gu_ref.chunk(2, dim=-1)
+        y_ref = _eager_softcapped_swiglu(g_r, u_r, 4.0, 25.0)
+        y_ref.backward(dout_gu)
+        torch.testing.assert_close(y_pk, y_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(gu.grad, gu_ref.grad, rtol=1e-2, atol=1e-2)
+
+        for k_prev in (0, 3):
+            for q_cnt in (1, 3, 4):
+                blk_full = torch.randn(2, 5, k_prev + 2, 96, device=dev, dtype=torch.bfloat16)
+                blk = blk_full[..., 2:, :].detach().requires_grad_(True)
+                part = torch.randn(2, 5, 96, device=dev, dtype=torch.float32, requires_grad=True)
+                q = torch.randn(q_cnt, 96, device=dev, dtype=torch.float32, requires_grad=True)
+                dy_r = torch.randn(2, 5, q_cnt, 96, device=dev, dtype=torch.float32)
+
+                yr = inkling2_attn_residual(blk, part, q, 1e-6)
+                yr.backward(dy_r)
+
+                blk2 = blk.detach().clone().requires_grad_(True)
+                part2 = part.detach().clone().requires_grad_(True)
+                q2 = q.detach().clone().requires_grad_(True)
+                yr_ref = _eager_attn_residual(blk2, part2, q2, 1e-6)
+                yr_ref.backward(dy_r)
+
+                torch.testing.assert_close(yr, yr_ref, rtol=1e-4, atol=1e-5)
+                torch.testing.assert_close(blk.grad, blk2.grad, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(part.grad, part2.grad, rtol=1e-4, atol=1e-4)
+                torch.testing.assert_close(q.grad, q2.grad, rtol=1e-4, atol=1e-4)
+
+        msgs_4d = torch.randn(2, 5, 4, 96, device=dev, dtype=torch.float32)
+        m_unb = msgs_4d.unbind(-2)[1].detach().requires_grad_(True)
+        h_in = torch.randn(2, 5, 96, device=dev, dtype=torch.float32, requires_grad=True)
+        dy_cat = torch.randn(2, 5, 192, device=dev, dtype=torch.bfloat16)
+        y_cat = inkling2_dual_rms_norm_cat(h_in, m_unb, 1e-6, torch.bfloat16)
+        y_cat.backward(dy_cat)
+
+        h_r2 = h_in.detach().clone().requires_grad_(True)
+        m_r2 = m_unb.detach().clone().requires_grad_(True)
+        y_cat_ref = _eager_dual_rms_norm_cat(h_r2, m_r2, 1e-6, torch.bfloat16)
+        y_cat_ref.backward(dy_cat)
+        torch.testing.assert_close(y_cat, y_cat_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(h_in.grad, h_r2.grad, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(m_unb.grad, m_r2.grad, rtol=1e-3, atol=1e-3)
+
+        fg_l = torch.randn(2, 5, 96, device=dev, dtype=torch.float32, requires_grad=True)
+        mg_l = torch.randn(2, 5, 96, device=dev, dtype=torch.float32, requires_grad=True)
+        h_b = torch.randn(2, 5, 96, device=dev, dtype=torch.float32, requires_grad=True)
+        m_b = msgs_4d.unbind(-2)[2].detach().requires_grad_(True)
+        dy_b = torch.randn(2, 5, 96, device=dev, dtype=torch.float32)
+        yb = inkling2_message_gate_blend(h_b, m_b, fg_l, mg_l)
+        yb.backward(dy_b)
+
+        h_b2 = h_b.detach().clone().requires_grad_(True)
+        m_b2 = m_b.detach().clone().requires_grad_(True)
+        fg_l2 = fg_l.detach().clone().requires_grad_(True)
+        mg_l2 = mg_l.detach().clone().requires_grad_(True)
+        yb_ref = _eager_message_gate_blend(h_b2, m_b2, fg_l2, mg_l2)
+        yb_ref.backward(dy_b)
+        torch.testing.assert_close(yb, yb_ref, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(h_b.grad, h_b2.grad, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(m_b.grad, m_b2.grad, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(fg_l.grad, fg_l2.grad, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(mg_l.grad, mg_l2.grad, rtol=1e-5, atol=1e-6)
 
 
 if __name__ == "__main__":

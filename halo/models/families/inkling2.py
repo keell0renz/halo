@@ -16,9 +16,12 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import inkling2_fused_glu
 from halo.kernels.inkling2_glu import inkling2_softcapped_linear_ce, inkling2_softcapped_swiglu
 from halo.kernels.inkling2_ops import (
+    inkling2_attn_residual,
+    inkling2_dual_rms_norm_cat,
     inkling2_dynamic_short_conv_k4,
     inkling2_gated_mul,
     inkling2_l2_clip,
+    inkling2_message_gate_blend,
     inkling2_rms_norm,
     inkling2_short_conv_k4,
 )
@@ -278,11 +281,31 @@ def _conditional_generation_forward(upstream, output_cls):
     return forward
 
 
+def _can_use_fused_attn_residual(self, block_states: torch.Tensor, partial_block_states: torch.Tensor) -> bool:
+    norm = self.norm
+    return (
+        inkling2_fused_glu()
+        and partial_block_states.is_cuda
+        and partial_block_states.shape[-1] <= 8192
+        and block_states.shape[-2] <= 15
+        and not self._forward_pre_hooks
+        and not self._forward_hooks
+        and not norm._forward_pre_hooks
+        and not norm._forward_hooks
+        and not norm._parameters
+        and hasattr(norm, "eps")
+        and not hasattr(self.query, "_local_tensor")
+    )
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
+    if _can_use_fused_attn_residual(self, block_states, partial_block_states):
+        queries = self.query.view(-1, partial_block_states.shape[-1])
+        return inkling2_attn_residual(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -302,6 +325,20 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
+    if (
+        inkling2_fused_glu()
+        and hidden_states.is_cuda
+        and hidden_states.shape[-1] <= 8192
+        and not self.norm._forward_pre_hooks
+        and not self.norm._forward_hooks
+        and not self.norm._parameters
+        and hasattr(self.norm, "eps")
+    ):
+        cat_normed = inkling2_dual_rms_norm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        gate_hidden_states = self.down_proj(cat_normed).float()
+        forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
+        msg_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
+        return inkling2_message_gate_blend(hidden_states, message, forget_logits, msg_logits)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -314,6 +351,10 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    if _can_use_fused_attn_residual(self, block_states, partial_block_states):
+        return inkling2_attn_residual(
+            block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]

@@ -412,6 +412,6 @@ class EPExpertComputeMixin:
         if combine is None or not fused_glu_enabled():
             return "eager"
         if isinstance(combine, GluCombine):
-            return combine.name
+            return combine.name if combine._is_enabled() else "eager"
         combine = getattr(combine, "func", combine)
         return getattr(combine, "__name__", type(combine).__name__)

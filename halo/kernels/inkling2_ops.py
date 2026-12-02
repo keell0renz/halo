@@ -16,11 +16,13 @@ from halo.kernels.grouped_mm import warm_grouped_mm_kernels
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.libdevice import tanh as tl_tanh
 
     HAS_TRITON = True
 except ImportError:
     triton: Any = None
     tl: Any = None
+    tl_tanh: Any = None
     HAS_TRITON = False
 
 _warmed_ops_keys: set[tuple[int, torch.dtype]] = set()
@@ -105,8 +107,54 @@ def inkling2_dynamic_short_conv_k4(
     )
 
 
+def inkling2_attn_residual(
+    block_states: torch.Tensor,  # [..., K_prev, D]
+    partial_block_states: torch.Tensor,  # [..., D]
+    queries: torch.Tensor,  # [Q, D]
+    eps: float,
+) -> torch.Tensor:
+    """Fused unweighted-RMSNorm + online-softmax block/message attention residual returning ``[..., Q, D]`` float32."""
+    d_dim = partial_block_states.shape[-1]
+    k_prev = block_states.shape[-2]
+    q_cnt = queries.shape[0]
+    if (
+        not inkling2_fused_glu()
+        or not partial_block_states.is_cuda
+        or d_dim > 8192
+        or k_prev > 15
+        or q_cnt < 1
+        or q_cnt > 8
+    ):
+        return _eager_attn_residual(block_states, partial_block_states, queries, float(eps))
+    return _Inkling2AttnResidualFn.apply(block_states, partial_block_states, queries, float(eps))
+
+
+def inkling2_dual_rms_norm_cat(
+    hidden_states: torch.Tensor,  # [..., D]
+    message: torch.Tensor,  # [..., D]
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fuse ``torch.cat([norm(h.float()), norm(m.float())], dim=-1).to(out_dtype)`` into one ``[..., 2 * D]`` pass."""
+    if not inkling2_fused_glu() or not hidden_states.is_cuda or hidden_states.shape[-1] > 8192:
+        return _eager_dual_rms_norm_cat(hidden_states, message, float(eps), out_dtype)
+    return _Inkling2DualRMSNormCatFn.apply(hidden_states, message, float(eps), out_dtype)
+
+
+def inkling2_message_gate_blend(
+    hidden_states: torch.Tensor,  # [..., D]
+    message: torch.Tensor,  # [..., D]
+    forget_logits: torch.Tensor,  # [..., D]
+    msg_logits: torch.Tensor,  # [..., D]
+) -> torch.Tensor:
+    """Fuse ``(1 - tanh(forget_logits)) * hidden_states.float() + tanh(msg_logits) * message.float()`` in float32."""
+    if not inkling2_fused_glu() or not hidden_states.is_cuda:
+        return _eager_message_gate_blend(hidden_states, message, forget_logits, msg_logits)
+    return _Inkling2MessageGateBlendFn.apply(hidden_states, message, forget_logits, msg_logits)
+
+
 def warm_inkling2_ops_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
-    """Pre-compile Triton gated-mul, RMSNorm, and K=4 short-convolution kernels at model load."""
+    """Pre-compile Triton gated-mul, RMSNorm, residual-attention, message-gate, and K=4 short-convolution kernels."""
     if not (HAS_TRITON and torch.cuda.is_available() and inkling2_fused_glu()):
         return
     model_type = getattr(getattr(model, "config", None), "model_type", "") or ""
@@ -136,7 +184,30 @@ def warm_inkling2_ops_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
     lse_pk = torch.zeros((1, 24, 16), device=dev, dtype=torch.float32, requires_grad=True)
     snk = torch.zeros((1, 24, 16, 1), device=dev, dtype=dtype, requires_grad=True)
     y6 = inkling2_sink_scale_transpose(o_pk, lse_pk, snk, 1, 16)
-    (y3.sum() + y4.sum() + y5.sum() + y6.sum()).backward()
+    blk = torch.zeros((1, 16, 2, 2304), device=dev, dtype=dtype, requires_grad=True)
+    part_f32 = torch.zeros((1, 16, 2304), device=dev, dtype=torch.float32, requires_grad=True)
+    q1 = torch.zeros((1, 2304), device=dev, dtype=torch.float32, requires_grad=True)
+    q3 = torch.zeros((3, 2304), device=dev, dtype=torch.float32, requires_grad=True)
+    q4 = torch.zeros((4, 2304), device=dev, dtype=torch.float32, requires_grad=True)
+    yr1 = inkling2_attn_residual(blk, x, q1, 1e-6)
+    yr1_f = inkling2_attn_residual(blk, part_f32, q1, 1e-6)
+    yr3 = inkling2_attn_residual(blk, x, q3, 1e-6)
+    yr4 = inkling2_attn_residual(blk, x, q4, 1e-6)
+    ycat = inkling2_dual_rms_norm_cat(part_f32, yr1_f.squeeze(-2), 1e-6, dtype)
+    fg_l = torch.zeros((1, 16, 2304), device=dev, dtype=torch.float32, requires_grad=True)
+    mg_l = torch.zeros((1, 16, 2304), device=dev, dtype=torch.float32, requires_grad=True)
+    yblend = inkling2_message_gate_blend(part_f32, yr1_f.squeeze(-2), fg_l, mg_l)
+    (
+        y3.sum()
+        + y4.sum()
+        + y5.sum()
+        + y6.sum()
+        + yr1.sum()
+        + yr3.sum()
+        + yr4.sum()
+        + ycat.float().sum()
+        + yblend.sum()
+    ).backward()
     warm_grouped_mm_kernels(dev, dtype=dtype)
 
 
@@ -150,6 +221,64 @@ def _eager_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor | None, ep
     if weight is not None:
         normed = weight.float() * normed
     return normed.to(in_dtype)
+
+
+def _eager_attn_residual(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    stacked = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+    stacked = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+    d_dim = stacked.shape[-1]
+    q_f = queries.float().view(-1, d_dim)
+    weights = (stacked @ q_f.T * (d_dim**-0.5)).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ stacked
+
+
+def _eager_dual_rms_norm_cat(
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    hf, mf = hidden_states.float(), message.float()
+    hn = hf * torch.rsqrt(hf.square().mean(-1, keepdim=True) + eps)
+    mn = mf * torch.rsqrt(mf.square().mean(-1, keepdim=True) + eps)
+    return torch.cat([hn, mn], dim=-1).to(out_dtype)
+
+
+def _eager_message_gate_blend(
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    msg_logits: torch.Tensor,
+) -> torch.Tensor:
+    hf, mf = hidden_states.float(), message.float()
+    fg = torch.tanh(forget_logits.float())
+    mg = torch.tanh(msg_logits.float())
+    return (1.0 - fg) * hf + mg * mf
+
+
+def _as_3d_blocks(t: torch.Tensor, n_tokens: int, k_prev: int, d_dim: int) -> torch.Tensor:
+    if k_prev == 0:
+        return t
+    if t.stride(-1) != 1:
+        return t.contiguous().view(n_tokens, k_prev, d_dim)
+    try:
+        return t.view(n_tokens, k_prev, d_dim)
+    except RuntimeError:
+        return t.contiguous().view(n_tokens, k_prev, d_dim)
+
+
+def _as_2d_rows(t: torch.Tensor, n_tokens: int, d_dim: int) -> torch.Tensor:
+    if t.stride(-1) != 1:
+        return t.contiguous().view(n_tokens, d_dim)
+    try:
+        return t.view(n_tokens, d_dim)
+    except RuntimeError:
+        return t.contiguous().view(n_tokens, d_dim)
 
 
 def _eager_l2_clip(hidden_states: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
@@ -750,6 +879,341 @@ if HAS_TRITON:
         tl.store(DDW_f32_ptr + dw_t_base + 2, ddw2)
         tl.store(DDW_f32_ptr + dw_t_base + 3, ddw3)
 
+    @triton.jit(do_not_specialize=["n_tokens", "k_prev", "k_total", "stride_b_bt", "stride_b_k", "stride_p_bt"])
+    def _attn_residual_fwd_kernel(
+        Block_ptr,
+        Partial_ptr,
+        Q_ptr,
+        Out_ptr,
+        Lse_ptr,
+        Rrms_ptr,
+        n_tokens,
+        k_prev,
+        k_total,
+        stride_b_bt,
+        stride_b_k,
+        stride_p_bt,
+        eps,
+        inv_d,
+        inv_sqrt_d,
+        Q_COUNT: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        D_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        bt = tl.program_id(0).to(tl.int64)
+        if bt >= n_tokens:
+            return
+        q_offs = tl.arange(0, BLOCK_Q)
+        q_mask = q_offs < Q_COUNT
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D_DIM
+
+        q_mat = (
+            tl.load(
+                Q_ptr + q_offs[:, None] * D_DIM + d_offs[None, :],
+                mask=q_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            * inv_sqrt_d
+        )
+
+        m_i = tl.zeros([BLOCK_Q], dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_Q], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_Q, BLOCK_D], dtype=tl.float32)
+
+        for k in range(k_total):
+            if k < k_prev:
+                x = tl.load(
+                    Block_ptr + bt * stride_b_bt + k * stride_b_k + d_offs,
+                    mask=d_mask,
+                    other=0.0,
+                ).to(tl.float32)
+            else:
+                x = tl.load(
+                    Partial_ptr + bt * stride_p_bt + d_offs,
+                    mask=d_mask,
+                    other=0.0,
+                ).to(tl.float32)
+            rrms = tl.rsqrt(tl.sum(x * x, axis=0) * inv_d + eps)
+            tl.store(Rrms_ptr + bt * k_total + k, rrms)
+            xn = x * rrms
+            logits = tl.sum(q_mat * xn[None, :], axis=1)
+            if k == 0:
+                m_i = logits
+                l_i = tl.full([BLOCK_Q], 1.0, dtype=tl.float32)
+                acc = xn[None, :] + tl.zeros([BLOCK_Q, BLOCK_D], dtype=tl.float32)
+            else:
+                m_new = tl.maximum(m_i, logits)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.exp(logits - m_new)
+                l_i = l_i * alpha + p
+                acc = acc * alpha[:, None] + p[:, None] * xn[None, :]
+                m_i = m_new
+
+        out = acc / l_i[:, None]
+        lse = m_i + tl.log(l_i)
+        tl.store(Lse_ptr + bt * Q_COUNT + q_offs, lse, mask=q_mask)
+        tl.store(
+            Out_ptr + bt * (Q_COUNT * D_DIM) + q_offs[:, None] * D_DIM + d_offs[None, :],
+            out,
+            mask=q_mask[:, None] & d_mask[None, :],
+        )
+
+    @triton.jit(
+        do_not_specialize=[
+            "n_tokens",
+            "k_prev",
+            "k_total",
+            "stride_b_bt",
+            "stride_b_k",
+            "stride_p_bt",
+        ]
+    )
+    def _attn_residual_bwd_kernel(
+        Block_ptr,
+        Partial_ptr,
+        Q_ptr,
+        DOut_ptr,
+        Lse_ptr,
+        Rrms_ptr,
+        DBlock_ptr,
+        DPartial_ptr,
+        DQPart_ptr,
+        n_tokens,
+        k_prev,
+        k_total,
+        stride_b_bt,
+        stride_b_k,
+        stride_p_bt,
+        inv_d,
+        inv_sqrt_d,
+        COMPUTE_DQ: tl.constexpr,
+        Q_COUNT: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        D_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        q_offs = tl.arange(0, BLOCK_Q)
+        q_mask = q_offs < Q_COUNT
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D_DIM
+
+        q_scaled = (
+            tl.load(
+                Q_ptr + q_offs[:, None] * D_DIM + d_offs[None, :],
+                mask=q_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            * inv_sqrt_d
+        )
+        dq_acc = tl.zeros([BLOCK_Q, BLOCK_D], dtype=tl.float32)
+        stride_db_bt = k_prev * D_DIM
+
+        for bt_i in range(pid, n_tokens, num_progs):
+            bt = bt_i.to(tl.int64)
+            dy = tl.load(
+                DOut_ptr + bt * (Q_COUNT * D_DIM) + q_offs[:, None] * D_DIM + d_offs[None, :],
+                mask=q_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            lse = tl.load(Lse_ptr + bt * Q_COUNT + q_offs, mask=q_mask, other=0.0)
+
+            delta = tl.zeros([BLOCK_Q], dtype=tl.float32)
+            for k in range(k_total):
+                if k < k_prev:
+                    x = tl.load(
+                        Block_ptr + bt * stride_b_bt + k * stride_b_k + d_offs,
+                        mask=d_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                else:
+                    x = tl.load(
+                        Partial_ptr + bt * stride_p_bt + d_offs,
+                        mask=d_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                rrms = tl.load(Rrms_ptr + bt * k_total + k)
+                xn = x * rrms
+                logits = tl.sum(q_scaled * xn[None, :], axis=1)
+                w = tl.where(q_mask, tl.exp(logits - lse), 0.0)
+                dp = tl.sum(dy * xn[None, :], axis=1)
+                delta += w * dp
+
+            for k in range(k_total):
+                if k < k_prev:
+                    x = tl.load(
+                        Block_ptr + bt * stride_b_bt + k * stride_b_k + d_offs,
+                        mask=d_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                else:
+                    x = tl.load(
+                        Partial_ptr + bt * stride_p_bt + d_offs,
+                        mask=d_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                rrms = tl.load(Rrms_ptr + bt * k_total + k)
+                xn = x * rrms
+                logits = tl.sum(q_scaled * xn[None, :], axis=1)
+                w = tl.where(q_mask, tl.exp(logits - lse), 0.0)
+                dp = tl.sum(dy * xn[None, :], axis=1)
+                ds = w * (dp - delta)
+                if COMPUTE_DQ:
+                    dq_acc += ds[:, None] * (xn * inv_sqrt_d)[None, :]
+                dxn = tl.sum(w[:, None] * dy + ds[:, None] * q_scaled, axis=0)
+                dot_dxn_xn = tl.sum(dxn * xn, axis=0) * inv_d
+                dx = rrms * (dxn - xn * dot_dxn_xn)
+                if k < k_prev:
+                    tl.store(
+                        DBlock_ptr + bt * stride_db_bt + k * D_DIM + d_offs,
+                        dx.to(DBlock_ptr.dtype.element_ty),
+                        mask=d_mask,
+                    )
+                else:
+                    tl.store(
+                        DPartial_ptr + bt * D_DIM + d_offs,
+                        dx.to(DPartial_ptr.dtype.element_ty),
+                        mask=d_mask,
+                    )
+
+        if COMPUTE_DQ:
+            tl.store(
+                DQPart_ptr + pid * (Q_COUNT * D_DIM) + q_offs[:, None] * D_DIM + d_offs[None, :],
+                dq_acc,
+                mask=q_mask[:, None] & d_mask[None, :],
+            )
+
+    @triton.jit(do_not_specialize=["n_rows", "stride_h", "stride_m"])
+    def _dual_rms_norm_cat_fwd_kernel(
+        H_ptr,
+        M_ptr,
+        Out_ptr,
+        Rstd_ptr,
+        n_rows,
+        stride_h,
+        stride_m,
+        eps,
+        inv_d,
+        D_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D_DIM
+        h = tl.load(H_ptr + row * stride_h + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(M_ptr + row * stride_m + offs, mask=mask, other=0.0).to(tl.float32)
+        rh = tl.rsqrt(tl.sum(h * h, axis=0) * inv_d + eps)
+        rm = tl.rsqrt(tl.sum(m * m, axis=0) * inv_d + eps)
+        tl.store(Rstd_ptr + row * 2 + 0, rh)
+        tl.store(Rstd_ptr + row * 2 + 1, rm)
+        out_base = Out_ptr + row * (2 * D_DIM)
+        tl.store(out_base + offs, (h * rh).to(Out_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_base + D_DIM + offs, (m * rm).to(Out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows", "stride_h", "stride_m"])
+    def _dual_rms_norm_cat_bwd_kernel(
+        H_ptr,
+        M_ptr,
+        DOut_ptr,
+        Rstd_ptr,
+        DH_ptr,
+        DM_ptr,
+        n_rows,
+        stride_h,
+        stride_m,
+        inv_d,
+        D_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D_DIM
+        h = tl.load(H_ptr + row * stride_h + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(M_ptr + row * stride_m + offs, mask=mask, other=0.0).to(tl.float32)
+        rh = tl.load(Rstd_ptr + row * 2 + 0)
+        rm = tl.load(Rstd_ptr + row * 2 + 1)
+        dout_base = DOut_ptr + row * (2 * D_DIM)
+        dyh = tl.load(dout_base + offs, mask=mask, other=0.0).to(tl.float32)
+        dym = tl.load(dout_base + D_DIM + offs, mask=mask, other=0.0).to(tl.float32)
+        hn = h * rh
+        mn = m * rm
+        dh = rh * (dyh - hn * (tl.sum(dyh * hn, axis=0) * inv_d))
+        dm = rm * (dym - mn * (tl.sum(dym * mn, axis=0) * inv_d))
+        tl.store(DH_ptr + row * D_DIM + offs, dh.to(DH_ptr.dtype.element_ty), mask=mask)
+        tl.store(DM_ptr + row * D_DIM + offs, dm.to(DM_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows", "stride_h", "stride_m"])
+    def _message_gate_blend_fwd_kernel(
+        H_ptr,
+        M_ptr,
+        F_ptr,
+        G_ptr,
+        Out_ptr,
+        n_rows,
+        stride_h,
+        stride_m,
+        D_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D_DIM
+        h = tl.load(H_ptr + row * stride_h + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(M_ptr + row * stride_m + offs, mask=mask, other=0.0).to(tl.float32)
+        fl = tl.load(F_ptr + row * D_DIM + offs, mask=mask, other=0.0).to(tl.float32)
+        gl = tl.load(G_ptr + row * D_DIM + offs, mask=mask, other=0.0).to(tl.float32)
+        fg = tl_tanh(fl)
+        mg = tl_tanh(gl)
+        out = (1.0 - fg) * h + mg * m
+        tl.store(Out_ptr + row * D_DIM + offs, out, mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows", "stride_h", "stride_m"])
+    def _message_gate_blend_bwd_kernel(
+        H_ptr,
+        M_ptr,
+        F_ptr,
+        G_ptr,
+        DOut_ptr,
+        DH_ptr,
+        DM_ptr,
+        DF_ptr,
+        DG_ptr,
+        n_rows,
+        stride_h,
+        stride_m,
+        D_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D_DIM
+        h = tl.load(H_ptr + row * stride_h + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(M_ptr + row * stride_m + offs, mask=mask, other=0.0).to(tl.float32)
+        fl = tl.load(F_ptr + row * D_DIM + offs, mask=mask, other=0.0).to(tl.float32)
+        gl = tl.load(G_ptr + row * D_DIM + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DOut_ptr + row * D_DIM + offs, mask=mask, other=0.0).to(tl.float32)
+        fg = tl_tanh(fl)
+        mg = tl_tanh(gl)
+        dh = dy * (1.0 - fg)
+        dm = dy * mg
+        df = dy * (-h) * (1.0 - fg * fg)
+        dg = dy * m * (1.0 - mg * mg)
+        tl.store(DH_ptr + row * D_DIM + offs, dh.to(DH_ptr.dtype.element_ty), mask=mask)
+        tl.store(DM_ptr + row * D_DIM + offs, dm.to(DM_ptr.dtype.element_ty), mask=mask)
+        tl.store(DF_ptr + row * D_DIM + offs, df.to(DF_ptr.dtype.element_ty), mask=mask)
+        tl.store(DG_ptr + row * D_DIM + offs, dg.to(DG_ptr.dtype.element_ty), mask=mask)
+
 
 class _Inkling2GatedMulFn(Function):
     @staticmethod
@@ -1263,3 +1727,283 @@ class _Inkling2SinkScaleTransposeFn(Function):
             y_tmp = (out_bhld.float() * sink_share.unsqueeze(-1)).to(oc.dtype).transpose(1, 2)
             go, gl, gs = torch.autograd.grad(y_tmp, (o_leaf, l_leaf, s_leaf), dyc)
         return go, gl, gs, None, None
+
+
+class _Inkling2AttnResidualFn(Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        prefix = partial_block_states.shape[:-1]
+        d_dim = partial_block_states.shape[-1]
+        k_prev = block_states.shape[-2]
+        n_tokens = partial_block_states.numel() // d_dim
+        qc = queries.contiguous().view(-1, d_dim)
+        q_cnt = qc.shape[0]
+
+        if HAS_TRITON and partial_block_states.is_cuda and n_tokens > 0 and d_dim <= 8192 and k_prev <= 15:
+            b3d = _as_3d_blocks(block_states, n_tokens, k_prev, d_dim)
+            p2d = _as_2d_rows(partial_block_states, n_tokens, d_dim)
+            k_total = k_prev + 1
+            out = torch.empty((n_tokens, q_cnt, d_dim), device=p2d.device, dtype=torch.float32)
+            lse = torch.empty((n_tokens, q_cnt), device=p2d.device, dtype=torch.float32)
+            rrms = torch.empty((n_tokens, k_total), device=p2d.device, dtype=torch.float32)
+            block_q = triton.next_power_of_2(q_cnt)
+            block_d = triton.next_power_of_2(d_dim)
+            num_warps = 16 if block_d >= 2048 else 8
+            stride_b_bt = b3d.stride(0) if k_prev > 0 else 0
+            stride_b_k = b3d.stride(1) if k_prev > 0 else 0
+            _attn_residual_fwd_kernel[(n_tokens,)](
+                b3d if k_prev > 0 else p2d,
+                p2d,
+                qc,
+                out,
+                lse,
+                rrms,
+                n_tokens,
+                k_prev,
+                k_total,
+                stride_b_bt,
+                stride_b_k,
+                p2d.stride(0),
+                eps,
+                1.0 / float(d_dim),
+                d_dim**-0.5,
+                Q_COUNT=q_cnt,
+                BLOCK_Q=block_q,
+                D_DIM=d_dim,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            ctx.save_for_backward(b3d, p2d, qc, lse, rrms)
+            ctx.shapes = (block_states.shape, partial_block_states.shape, queries.shape)
+            ctx.meta = (n_tokens, k_prev, k_total, q_cnt, d_dim, stride_b_bt, stride_b_k, p2d.stride(0))
+            ctx.used_triton = True
+            return out.view(*prefix, q_cnt, d_dim)
+
+        ctx.save_for_backward(block_states, partial_block_states, queries)
+        ctx.eps = eps
+        ctx.used_triton = False
+        return _eager_attn_residual(block_states, partial_block_states, queries, eps)
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        if ctx.used_triton:
+            b3d, p2d, qc, lse, rrms = ctx.saved_tensors
+            b_shape, p_shape, q_shape = ctx.shapes
+            n_tokens, k_prev, k_total, q_cnt, d_dim, stride_b_bt, stride_b_k, stride_p_bt = ctx.meta
+            dy = dout.contiguous().view(n_tokens, q_cnt, d_dim)
+            dblock = torch.empty((n_tokens, k_prev, d_dim), device=p2d.device, dtype=b3d.dtype)
+            dpartial = torch.empty((n_tokens, d_dim), device=p2d.device, dtype=p2d.dtype)
+            needs_q = bool(ctx.needs_input_grad[2])
+            num_progs = min(n_tokens, 256)
+            dq_part = (
+                torch.empty((num_progs, q_cnt, d_dim), device=p2d.device, dtype=torch.float32) if needs_q else p2d
+            )
+            block_q = triton.next_power_of_2(q_cnt)
+            block_d = triton.next_power_of_2(d_dim)
+            num_warps = 16 if block_d >= 2048 else 8
+            _attn_residual_bwd_kernel[(num_progs,)](
+                b3d if k_prev > 0 else p2d,
+                p2d,
+                qc,
+                dy,
+                lse,
+                rrms,
+                dblock if k_prev > 0 else dpartial,
+                dpartial,
+                dq_part,
+                n_tokens,
+                k_prev,
+                k_total,
+                stride_b_bt,
+                stride_b_k,
+                stride_p_bt,
+                1.0 / float(d_dim),
+                d_dim**-0.5,
+                COMPUTE_DQ=needs_q,
+                Q_COUNT=q_cnt,
+                BLOCK_Q=block_q,
+                D_DIM=d_dim,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            dq = dq_part.sum(dim=0).view(q_shape).to(qc.dtype) if needs_q else None
+            return dblock.view(b_shape), dpartial.view(p_shape), dq, None
+
+        b_s, p_s, q_s = ctx.saved_tensors
+        with torch.enable_grad():
+            b_leaf = b_s.detach().requires_grad_(True)
+            p_leaf = p_s.detach().requires_grad_(True)
+            q_leaf = q_s.detach().requires_grad_(True)
+            y_tmp = _eager_attn_residual(b_leaf, p_leaf, q_leaf, ctx.eps)
+            gb, gp, gq = torch.autograd.grad(y_tmp, (b_leaf, p_leaf, q_leaf), dout)
+        return gb, gp, gq, None
+
+
+class _Inkling2DualRMSNormCatFn(Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden_states: torch.Tensor,
+        message: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        shape = hidden_states.shape
+        d_dim = shape[-1]
+        n_rows = hidden_states.numel() // d_dim
+        if HAS_TRITON and hidden_states.is_cuda and n_rows > 0 and d_dim <= 8192:
+            h2d = _as_2d_rows(hidden_states, n_rows, d_dim)
+            m2d = _as_2d_rows(message, n_rows, d_dim)
+            out = torch.empty((n_rows, 2 * d_dim), device=h2d.device, dtype=out_dtype)
+            rstd = torch.empty((n_rows, 2), device=h2d.device, dtype=torch.float32)
+            block_d = triton.next_power_of_2(d_dim)
+            _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
+                h2d,
+                m2d,
+                out,
+                rstd,
+                n_rows,
+                h2d.stride(0),
+                m2d.stride(0),
+                eps,
+                1.0 / float(d_dim),
+                D_DIM=d_dim,
+                BLOCK_D=block_d,
+                num_warps=8,
+            )
+            ctx.save_for_backward(h2d, m2d, rstd)
+            ctx.shape = shape
+            ctx.used_triton = True
+            return out.view(*shape[:-1], 2 * d_dim)
+
+        ctx.save_for_backward(hidden_states, message)
+        ctx.eps = eps
+        ctx.out_dtype = out_dtype
+        ctx.used_triton = False
+        return _eager_dual_rms_norm_cat(hidden_states, message, eps, out_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        if ctx.used_triton:
+            h2d, m2d, rstd = ctx.saved_tensors
+            shape = ctx.shape
+            d_dim = shape[-1]
+            n_rows = h2d.shape[0]
+            dy = dout.contiguous().view(n_rows, 2 * d_dim)
+            dh = torch.empty((n_rows, d_dim), device=h2d.device, dtype=h2d.dtype)
+            dm = torch.empty((n_rows, d_dim), device=m2d.device, dtype=m2d.dtype)
+            block_d = triton.next_power_of_2(d_dim)
+            _dual_rms_norm_cat_bwd_kernel[(n_rows,)](
+                h2d,
+                m2d,
+                dy,
+                rstd,
+                dh,
+                dm,
+                n_rows,
+                h2d.stride(0),
+                m2d.stride(0),
+                1.0 / float(d_dim),
+                D_DIM=d_dim,
+                BLOCK_D=block_d,
+                num_warps=8,
+            )
+            return dh.view(shape), dm.view(shape), None, None
+
+        h_s, m_s = ctx.saved_tensors
+        with torch.enable_grad():
+            h_leaf = h_s.detach().requires_grad_(True)
+            m_leaf = m_s.detach().requires_grad_(True)
+            y_tmp = _eager_dual_rms_norm_cat(h_leaf, m_leaf, ctx.eps, ctx.out_dtype)
+            gh, gm = torch.autograd.grad(y_tmp, (h_leaf, m_leaf), dout)
+        return gh, gm, None, None
+
+
+class _Inkling2MessageGateBlendFn(Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden_states: torch.Tensor,
+        message: torch.Tensor,
+        forget_logits: torch.Tensor,
+        msg_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        shape = hidden_states.shape
+        d_dim = shape[-1]
+        n_rows = hidden_states.numel() // d_dim
+        if HAS_TRITON and hidden_states.is_cuda and n_rows > 0 and d_dim <= 8192:
+            h2d = _as_2d_rows(hidden_states, n_rows, d_dim)
+            m2d = _as_2d_rows(message, n_rows, d_dim)
+            fc = forget_logits.contiguous().view(n_rows, d_dim)
+            gc = msg_logits.contiguous().view(n_rows, d_dim)
+            out = torch.empty((n_rows, d_dim), device=h2d.device, dtype=torch.float32)
+            block_d = triton.next_power_of_2(d_dim)
+            _message_gate_blend_fwd_kernel[(n_rows,)](
+                h2d,
+                m2d,
+                fc,
+                gc,
+                out,
+                n_rows,
+                h2d.stride(0),
+                m2d.stride(0),
+                D_DIM=d_dim,
+                BLOCK_D=block_d,
+                num_warps=8,
+            )
+            ctx.save_for_backward(h2d, m2d, fc, gc)
+            ctx.shape = shape
+            ctx.used_triton = True
+            return out.view(shape)
+
+        ctx.save_for_backward(hidden_states, message, forget_logits, msg_logits)
+        ctx.used_triton = False
+        return _eager_message_gate_blend(hidden_states, message, forget_logits, msg_logits)
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        if ctx.used_triton:
+            h2d, m2d, fc, gc = ctx.saved_tensors
+            shape = ctx.shape
+            d_dim = shape[-1]
+            n_rows = h2d.shape[0]
+            dy = dout.contiguous().view(n_rows, d_dim)
+            dh = torch.empty((n_rows, d_dim), device=h2d.device, dtype=h2d.dtype)
+            dm = torch.empty((n_rows, d_dim), device=m2d.device, dtype=m2d.dtype)
+            df = torch.empty((n_rows, d_dim), device=fc.device, dtype=fc.dtype)
+            dg = torch.empty((n_rows, d_dim), device=gc.device, dtype=gc.dtype)
+            block_d = triton.next_power_of_2(d_dim)
+            _message_gate_blend_bwd_kernel[(n_rows,)](
+                h2d,
+                m2d,
+                fc,
+                gc,
+                dy,
+                dh,
+                dm,
+                df,
+                dg,
+                n_rows,
+                h2d.stride(0),
+                m2d.stride(0),
+                D_DIM=d_dim,
+                BLOCK_D=block_d,
+                num_warps=8,
+            )
+            return dh.view(shape), dm.view(shape), df.view(shape), dg.view(shape)
+
+        h_s, m_s, f_s, g_s = ctx.saved_tensors
+        with torch.enable_grad():
+            h_l = h_s.detach().requires_grad_(True)
+            m_l = m_s.detach().requires_grad_(True)
+            f_l = f_s.detach().requires_grad_(True)
+            g_l = g_s.detach().requires_grad_(True)
+            y_tmp = _eager_message_gate_blend(h_l, m_l, f_l, g_l)
+            gh, gm, gf, gg = torch.autograd.grad(y_tmp, (h_l, m_l, f_l, g_l), dout)
+        return gh, gm, gf, gg
