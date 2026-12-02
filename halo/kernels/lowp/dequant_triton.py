@@ -9,8 +9,8 @@ import triton.language as tl
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 
-# Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
-FUSED_DEQUANT_BLOCK = 256
+# Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 1152, 2304 and 4608.
+FUSED_DEQUANT_BLOCK = 128
 # A kernel reads a module-level value only as a constexpr.
 _E8M0_BIAS = tl.constexpr(E8M0_BIAS)
 _E8M0_NAN = tl.constexpr(E8M0_NAN)
@@ -78,7 +78,8 @@ def dequantize_bank_triton(
             f"{data.device}"
         )
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
-    grid = (num_experts * rows_per_expert, in_features // FUSED_DEQUANT_BLOCK)
+    block_k = 256 if in_features % 256 == 0 else FUSED_DEQUANT_BLOCK
+    grid = (num_experts * rows_per_expert, in_features // block_k)
     if quant_format == "nvfp4":
         _nvfp4_bank_kernel[grid](
             data.contiguous(),
@@ -87,10 +88,10 @@ def dequantize_bank_triton(
             out,
             rows_per_expert,
             K=in_features,
-            BLOCK_K=FUSED_DEQUANT_BLOCK,
+            BLOCK_K=block_k,
         )
     else:
         _mxfp8_bank_kernel[grid](
-            data.contiguous(), scales.contiguous(), out, K=in_features, BLOCK_K=FUSED_DEQUANT_BLOCK
+            data.contiguous(), scales.contiguous(), out, K=in_features, BLOCK_K=block_k
         )
     return out

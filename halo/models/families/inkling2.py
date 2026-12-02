@@ -13,7 +13,8 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels.inkling2_glu import inkling2_softcapped_swiglu
+from halo.env import inkling2_fused_glu
+from halo.kernels.inkling2_glu import inkling2_softcapped_linear_ce, inkling2_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -49,6 +50,152 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 def _softcapped_swiglu_forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Fused softcapped SwiGLU activation eliminating intermediate FP32 ``[N_routed, M]`` tensors."""
     return inkling2_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
+
+
+def _can_use_chunked_softcapped_ce(self, labels, logits_to_keep, kwargs: dict) -> bool:
+    return (
+        labels is not None
+        and inkling2_fused_glu()
+        and isinstance(logits_to_keep, int)
+        and logits_to_keep == 0
+        and kwargs.get("return_dict", True) is not False
+        and not kwargs.get("output_logits", False)
+        and type(self.lm_head) is nn.Linear
+        and not self.lm_head._forward_pre_hooks
+        and not self.lm_head._forward_hooks
+        and not hasattr(self.lm_head.weight, "_local_tensor")
+    )
+
+
+def _causal_lm_forward(upstream, output_cls):
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        **kwargs,
+    ):
+        if not _can_use_chunked_softcapped_ce(self, labels, logits_to_keep, kwargs):
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        loss, token_acc = inkling2_softcapped_linear_ce(
+            outputs.last_hidden_state,
+            self.lm_head,
+            labels,
+            self.logit_softcap.softcap,
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            ignore_index=kwargs.get("ignore_index", -100),
+            shift_labels=kwargs.get("shift_labels"),
+        )
+        res = output_cls(
+            loss=loss,
+            logits=None,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
+        )
+        res.token_accuracy = token_acc
+        return res
+
+    return forward
+
+
+def _conditional_generation_forward(upstream, output_cls):
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids=None,
+        pixel_values=None,
+        image_grid_thw=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        if not _can_use_chunked_softcapped_ce(self, labels, logits_to_keep, kwargs):
+            return upstream(
+                self,
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+        loss, token_acc = inkling2_softcapped_linear_ce(
+            outputs.last_hidden_state,
+            self.lm_head,
+            labels,
+            self.logit_softcap.softcap,
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            ignore_index=kwargs.get("ignore_index", -100),
+            shift_labels=kwargs.get("shift_labels"),
+        )
+        res = output_cls(
+            loss=loss,
+            logits=None,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
+            router_logits=outputs.router_logits,
+        )
+        res.token_accuracy = token_acc
+        return res
+
+    return forward
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
@@ -335,6 +482,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    output_cls = cls("CausalLMOutputWithPast")
+    causal_lm = cls("ForCausalLM")
+    cond_gen = cls("ForConditionalGeneration")
+    patch_layer_forward(causal_lm, _causal_lm_forward(causal_lm.forward, output_cls))
+    patch_layer_forward(cond_gen, _conditional_generation_forward(cond_gen.forward, output_cls))
 
 
 def apply_inkling2_patches() -> None:

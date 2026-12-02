@@ -33,6 +33,10 @@ _DEQUANT_EXPERT_CHUNK = 4
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
 
+# Two-slot pop-on-use cache so a checkpointed layer's recompute forward hands its transposed bf16 expert banks
+# (gate_up_proj and down_proj) straight to the immediate backward without re-dequantizing them, then frees them.
+_recompute_dequant_cache: list[tuple[tuple[int, int, int, tuple[int, ...], torch.dtype], torch.Tensor]] = []
+
 
 @dataclass(frozen=True)
 class FrozenExpertBank:
@@ -140,18 +144,35 @@ def build_frozen_banks(
     return banks
 
 
+def _bank_cache_key(bank: FrozenExpertBank, dtype: torch.dtype) -> tuple[int, int, int, tuple[int, ...], torch.dtype]:
+    return (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        if torch.is_grad_enabled() and mat_a.requires_grad:
+            key = _bank_cache_key(bank, mat_a.dtype)
+            _recompute_dequant_cache.append((key, weight_ekn))
+            if len(_recompute_dequant_cache) > 2:
+                _recompute_dequant_cache.pop(0)
+        return F.grouped_mm(mat_a, weight_ekn, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+        key = _bank_cache_key(ctx.bank, grad_output.dtype)
+        weight = None
+        for idx in range(len(_recompute_dequant_cache) - 1, -1, -1):
+            if _recompute_dequant_cache[idx][0] == key:
+                weight = _recompute_dequant_cache.pop(idx)[1]
+                break
+        if weight is None:
+            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
         return grad_a, None, None
 

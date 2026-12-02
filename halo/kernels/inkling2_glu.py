@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.env import inkling2_fused_glu
@@ -33,6 +34,43 @@ def inkling2_softcapped_swiglu(
     if not inkling2_fused_glu():
         return _eager_softcapped_swiglu(gate, up, gate_softcap, up_softcap)
     return _Inkling2SoftcappedSwiGLUFn.apply(gate, up, float(gate_softcap), float(up_softcap))
+
+
+def inkling2_softcapped_linear_ce(
+    hidden_states: torch.Tensor,  # [B, L, D]
+    lm_head: nn.Linear,
+    labels: torch.Tensor,  # [B, L]
+    softcap: float | None,
+    *,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    ignore_index: int = -100,
+    shift_labels: torch.Tensor | None = None,
+    chunk_tokens: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Masked, chunked ``ForCausalLMLoss(softcap(lm_head(hidden).float()), labels)`` returning ``(loss, token_accuracy)``."""
+    if shift_labels is None:
+        padded = F.pad(labels, (0, 1), value=ignore_index)
+        shift_labels = padded[..., 1:].contiguous()
+    flat_targets = shift_labels.reshape(-1).to(hidden_states.device)
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    valid_idx = torch.nonzero(flat_targets != ignore_index, as_tuple=False).squeeze(-1)
+    if valid_idx.numel() == 0:
+        zero = (flat_hidden.sum() * 0.0).float()
+        return zero, torch.zeros((), device=hidden_states.device, dtype=torch.float32)
+
+    h_valid = flat_hidden.index_select(0, valid_idx)
+    t_valid = flat_targets.index_select(0, valid_idx)
+    cap_val = float(softcap) if softcap is not None and softcap > 0.0 else 0.0
+    nll_sum, correct_sum = _Inkling2SoftcappedLinearCESumFn.apply(
+        h_valid, lm_head.weight, lm_head.bias, t_valid, cap_val, int(chunk_tokens)
+    )
+    if num_items_in_batch is not None:
+        denom = num_items_in_batch.to(nll_sum.device) if torch.is_tensor(num_items_in_batch) else float(num_items_in_batch)
+        loss = nll_sum / denom
+    else:
+        loss = nll_sum / float(valid_idx.numel())
+    token_acc = correct_sum.float() / float(valid_idx.numel())
+    return loss, token_acc
 
 
 def warm_inkling2_glu_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
@@ -217,3 +255,79 @@ class _Inkling2SoftcappedSwiGLUFn(Function):
         dgate = (dof * u_cap * dfg).to(g_c.dtype)
         dup = (dof * fg * du_cap).to(u_c.dtype)
         return dgate, dup, None, None
+
+
+class _Inkling2SoftcappedLinearCESumFn(Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        h_valid: torch.Tensor,  # [M, D]
+        weight: torch.Tensor,  # [V, D]
+        bias: torch.Tensor | None,
+        t_valid: torch.Tensor,  # [M]
+        softcap: float,
+        chunk_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.save_for_backward(h_valid, weight, bias, t_valid)
+        ctx.softcap = softcap
+        ctx.chunk_tokens = chunk_tokens
+        ctx.mark_non_differentiable(t_valid)
+
+        n_tok = h_valid.shape[0]
+        nll_sum = torch.zeros((), device=h_valid.device, dtype=torch.float32)
+        correct_sum = torch.zeros((), device=h_valid.device, dtype=torch.int64)
+        for start in range(0, n_tok, chunk_tokens):
+            end = min(start + chunk_tokens, n_tok)
+            h_c = h_valid[start:end].to(weight.dtype)
+            t_c = t_valid[start:end]
+            raw = F.linear(h_c, weight, bias).float()
+            capped = torch.tanh(raw / softcap) * softcap if softcap > 0.0 else raw
+            nll_sum = nll_sum + F.cross_entropy(capped, t_c, reduction="sum")
+            correct_sum = correct_sum + (capped.argmax(dim=-1) == t_c).sum()
+        ctx.mark_non_differentiable(correct_sum)
+        return nll_sum, correct_sum
+
+    @staticmethod
+    def backward(ctx: Any, grad_nll_sum: torch.Tensor, _grad_correct: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
+        h_valid, weight, bias, t_valid = ctx.saved_tensors
+        softcap: float = ctx.softcap
+        chunk_tokens: int = ctx.chunk_tokens
+        needs_h, needs_w, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+
+        d_h = torch.empty_like(h_valid) if needs_h else None
+        d_w_f32 = torch.zeros_like(weight, dtype=torch.float32) if needs_w else None
+        d_b_f32 = torch.zeros_like(bias, dtype=torch.float32) if (needs_b and bias is not None) else None
+        scale = grad_nll_sum.float()
+
+        n_tok = h_valid.shape[0]
+        for start in range(0, n_tok, chunk_tokens):
+            end = min(start + chunk_tokens, n_tok)
+            h_c = h_valid[start:end]
+            t_c = t_valid[start:end]
+            raw = F.linear(h_c.to(weight.dtype), weight, bias).float()
+            if softcap > 0.0:
+                th = torch.tanh(raw / softcap)
+                capped = th * softcap
+                d_cap = 1.0 - th * th
+            else:
+                capped = raw
+                d_cap = None
+            probs = F.softmax(capped, dim=-1)
+            probs.scatter_add_(
+                1,
+                t_c.unsqueeze(1),
+                torch.full((end - start, 1), -1.0, device=probs.device, dtype=torch.float32),
+            )
+            probs.mul_(scale)
+            if d_cap is not None:
+                probs.mul_(d_cap)
+            if d_h is not None:
+                d_h[start:end] = (probs.to(weight.dtype) @ weight).to(h_valid.dtype)
+            if d_w_f32 is not None:
+                d_w_f32.add_(probs.T @ h_c.float())
+            if d_b_f32 is not None:
+                d_b_f32.add_(probs.sum(dim=0))
+
+        d_w = None if d_w_f32 is None else d_w_f32.to(weight.dtype)
+        d_b = None if (d_b_f32 is None or bias is None) else d_b_f32.to(bias.dtype)
+        return d_h, d_w, d_b, None, None, None
