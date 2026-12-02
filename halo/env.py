@@ -181,3 +181,38 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def in_engine_grpo_enabled() -> bool:
+    """Whether single-copy zero-state in-engine GRPO is active (gated by ``HALO_IN_ENGINE_GRPO``)."""
+    return env_flag("HALO_IN_ENGINE_GRPO", False)
+
+
+def in_engine_top_k_qk() -> int:
+    """Attention QK backward dial for in-engine GRPO: ``-1`` = exact all-layer QKVO (default), ``0`` = OV-only."""
+    return env_int("HALO_TOP_K_QK", -1)
+
+
+def in_engine_spec_method() -> str:
+    """Lossless speculative decoding method for in-engine rollouts: ``auto`` | ``floodgates`` | ``dspark`` | ``none``."""
+    return (env_str("HALO_SPEC_METHOD") or "auto").strip().lower()
+
+
+def in_engine_spec_k() -> int:
+    """Number of parallel draft tokens per speculative step (``0`` disables speculative decoding)."""
+    return env_non_negative_int("HALO_SPEC_K", 8)
+
+
+def in_engine_quant_expert_sr() -> bool:
+    """Whether full-parameter Philox stochastic rounding updates packed NVFP4/MXFP8 expert banks in-place."""
+    return env_flag("HALO_QUANT_EXPERT_SR", True)
+
+
+def inkling2_ep1_frozen_banks() -> bool:
+    """Whether single-rank Inkling 2 PEFT attention-LoRA loads keep experts as packed NVFP4/MXFP8 banks."""
+    return env_flag("HALO_INKLING2_EP1_FROZEN_BANKS", True)
+
+
+def inkling2_fused_glu() -> bool:
+    """Whether Inkling 2's softcapped SwiGLU uses the fused Triton forward/backward kernel on CUDA."""
+    return env_flag("HALO_INKLING2_FUSED_GLU", True)

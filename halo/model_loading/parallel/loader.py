@@ -15,6 +15,7 @@ from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIG
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import inkling2_ep1_frozen_banks
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
@@ -25,7 +26,8 @@ from halo.model_loading.model_preparation import (
     resolve_text_only_config,
 )
 from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
-from halo.model_loading.parallel.ep import load_ep_model
+from halo.model_loading.parallel.ep import load_ep_model, load_ep_model_lazy
+from halo.model_loading.parallel.lazy_plan import agree_lazy_load
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
     reject_random_init_tables,
@@ -58,6 +60,7 @@ from halo.models.attention.selection import (
 from halo.models.introspection.config_access import apply_config_overrides, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
+from halo.runtime.load_coordination import timed_global_load
 from halo.runtime.ranks import get_local_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -158,12 +161,41 @@ def _load_undistributed_model(
     *,
     preserve_checkpoint_precision: bool,
     wraps_experts: bool,
+    allow_ep1_frozen_banks: bool = False,
 ) -> PreTrainedModel:
     """COLLECTIVE: load a whole model for plain DDP/FSDP. ``wraps_experts`` adds the EP layers anyway: at
     ``ep_group_size == 1`` they distribute nothing and exist for the grouped-GEMM compute and the FSDP-managed ep1
     expert shard."""
     # Creating the groups must precede the node-serialized rank-local checkpoint replay.
     ep_config = pc.ep_config() if wraps_experts else None
+    if (
+        pc.world_size == 1
+        and wraps_experts
+        and allow_ep1_frozen_banks
+        and inkling2_ep1_frozen_banks()
+        and pc.ep_lazy_loading
+        and source.random_init_seed is None
+        and "quantization_config" not in from_pretrained_kwargs
+        and not (pc.lowp.enabled and pc.lowp.apply_moe_experts)
+    ):
+        spec = family_specs.find_moe_family_spec_for_config(from_pretrained_kwargs["config"])
+        if spec is not None and spec.frozen_expert_slots and agree_lazy_load(source, frozen_quantized_experts=True):
+            model = timed_global_load(
+                "EP",
+                "lazy_safetensors_ep1_frozen",
+                lambda: load_ep_model_lazy(
+                    source.local_dir,
+                    ep_config,
+                    model_class=model_class,
+                    keep_fp32_params=pc.fp32_non_ep_params,
+                    preserve_checkpoint_precision=preserve_checkpoint_precision,
+                    frozen_quantized_experts=True,
+                    **from_pretrained_kwargs,
+                ),
+            )
+            if is_global_main_process():
+                logger.info("Model loaded with EP=1 frozen quantized expert banks")
+            return model
     # A checkpoint streams straight onto the GPU. A random init is drawn on CPU, then moved.
     placement = (
         {"place_on_device": True}
@@ -201,6 +233,7 @@ def _dispatch_model_loading(
     preserve_checkpoint_precision: bool,
     wraps_experts: bool,
     model_kwargs: dict,
+    allow_ep1_frozen_banks: bool = False,
 ) -> PreTrainedModel:
     """The per-mode loader ``pc`` selects, given the run's ``from_pretrained`` kwargs."""
     from_pretrained_kwargs = dict(
@@ -258,7 +291,10 @@ def _dispatch_model_loading(
             logger.info(f"Model loaded with CP (cp_size={pc.cp_size}, grouped_gemm_experts={wraps_experts})")
         return model
     return _load_undistributed_model(
-        *rung, preserve_checkpoint_precision=preserve_checkpoint_precision, wraps_experts=wraps_experts
+        *rung,
+        preserve_checkpoint_precision=preserve_checkpoint_precision,
+        wraps_experts=wraps_experts,
+        allow_ep1_frozen_banks=allow_ep1_frozen_banks,
     )
 
 
@@ -343,6 +379,7 @@ def load_distributed_model(
     revision: str | None = None,
     text_only_model: bool = False,
     preserve_checkpoint_precision: bool = False,
+    allow_ep1_frozen_banks: bool = False,
     check_tokenizer: Callable[[PreTrainedTokenizer], None] | None = None,
     mtp_head: MtpHeadRequest | None = None,
     **model_kwargs,
@@ -429,6 +466,7 @@ def load_distributed_model(
         quantization_config=quantization_config,
         preserve_checkpoint_precision=preserve_checkpoint_precision,
         wraps_experts=wraps_experts,
+        allow_ep1_frozen_banks=allow_ep1_frozen_banks,
         model_kwargs=model_kwargs,
     )
     if mtp_head is not None:

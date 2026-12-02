@@ -357,6 +357,7 @@ def load_model_and_tokenizer(
         revision=model_config.model_revision,
         text_only_model=args.text_only_model,
         preserve_checkpoint_precision=context.policy_from_checkpoint,
+        allow_ep1_frozen_banks=bool(model_config.use_peft and context.parallelism_config.expert_lora is None),
         check_tokenizer=partial(reject_dropped_chat_template, args),
         mtp_head=mtp_head,
     )

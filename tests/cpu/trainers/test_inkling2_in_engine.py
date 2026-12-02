@@ -1,0 +1,463 @@
+#!/usr/bin/env python
+"""CPU numerical, algorithmic, and ``rl_metrics.py`` parity tests for Inkling 2's EP=1 frozen expert loader, fused
+softcapped SwiGLU, visit-segmented ``--top-k-qk -1`` zero-state GRPO, Floodgates speculative decoding, and unbiased
+NVFP4/MXFP8 stochastic rounding."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import AutoConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
+
+from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.inkling2_glu import _eager_softcapped_swiglu, _Inkling2SoftcappedSwiGLUFn, inkling2_softcapped_swiglu
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.lowp.stochastic_rounding import batched_sr_mxfp8_rms_step_, batched_sr_nvfp4_rms_step_
+from halo.model_loading.parallel.loader import _load_undistributed_model
+from halo.model_loading.parallel.model_source import resolve_model_source
+from halo.trainers.grpo.in_engine.inkling2_trainer import (
+    Inkling2InEngineConfig,
+    Inkling2InEngineTrainer,
+    StaticInkling2Cache,
+    TrainableQuantizedExperts,
+    install_trainable_quantized_experts,
+    load_inkling2_in_engine,
+)
+from halo.trainers.grpo.in_engine.rl_runner import (
+    InEngineRLRunArgs,
+    compute_group_advantages,
+    grade_math_completion,
+    run_inkling2_in_engine_rl,
+)
+from scripts.benchmarks.reference import rl_metrics
+from tests.common.inkling2 import (
+    TINY_INKLING2_LOOP_MXFP8_LAYERS,
+    TINY_INKLING2_LOOP_TEXT,
+    write_tiny_inkling2_release,
+)
+
+
+class TinyLoopFixture(NamedTuple):
+    release_dir: str
+    reference_dir: str
+
+
+@pytest.fixture(scope="module")
+def tiny_loop_fixture(tmp_path_factory) -> TinyLoopFixture:
+    root = tmp_path_factory.mktemp("inkling2_in_engine_suite")
+    release_dir = str(root / "release")
+    reference_dir = str(root / "reference")
+    write_tiny_inkling2_release(release_dir, reference_dir, loop=True)
+    return TinyLoopFixture(release_dir=release_dir, reference_dir=reference_dir)
+
+
+def test_quantized_release_forward_parity_and_ep1_frozen_loader(tiny_loop_fixture: TinyLoopFixture):
+    """Verify (a) FP32 end-to-end forward parity, (b) BF16 NVFP4/MXFP8 bank bit-exact dequantization, and (c) EP=1
+    ``_load_undistributed_model(..., allow_ep1_frozen_banks=True)`` auto-promoting Inkling-2-Mini to frozen banks."""
+    input_ids = torch.tensor([[1, 7, 13, 29, 41, 5, 19, 23], [2, 11, 17, 3, 31, 37, 43, 47]], dtype=torch.long)
+
+    # 1. Exact FP32 end-to-end forward parity (eliminates BF16 1-ULP router tie flips on random tiny weights).
+    ref_fp32 = Inkling2LoopForConditionalGeneration.from_pretrained(
+        tiny_loop_fixture.reference_dir,
+        dtype=torch.float32,
+        attn_implementation="eager",
+    ).eval()
+    trainer_fp32 = load_inkling2_in_engine(
+        tiny_loop_fixture.release_dir,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cfg=Inkling2InEngineConfig(top_k_qk=-1, spec_method="floodgates", spec_k=4),
+    )
+    with torch.no_grad():
+        ref_logits_fp32 = ref_fp32(input_ids=input_ids, use_cache=False).logits
+        our_logits_fp32 = trainer_fp32.causal_lm(input_ids=input_ids, use_cache=False).logits
+
+    cos_fp32 = F.cosine_similarity(ref_logits_fp32.flatten(), our_logits_fp32.flatten(), dim=0).item()
+    max_diff_fp32 = (ref_logits_fp32 - our_logits_fp32).abs().max().item()
+    assert cos_fp32 > 0.999999, f"Expected FP32 cosine > 0.999999, got {cos_fp32}"
+    assert max_diff_fp32 < 1e-4, f"Expected FP32 max diff < 1e-4, got {max_diff_fp32}"
+
+    # 2. BF16 packed NVFP4 + MXFP8 expert banks dequantize bit-identically to the BF16 reference weights.
+    ref_bf16 = Inkling2LoopForConditionalGeneration.from_pretrained(
+        tiny_loop_fixture.reference_dir,
+        dtype=torch.bfloat16,
+        attn_implementation="eager",
+    ).eval()
+    ref_state = ref_bf16.state_dict()
+    trainer_bf16 = load_inkling2_in_engine(
+        tiny_loop_fixture.release_dir,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        cfg=Inkling2InEngineConfig(top_k_qk=-1, spec_method="floodgates", spec_k=4),
+    )
+    for l_idx, layer in enumerate(trainer_bf16.text_model.layers):
+        experts = layer.mlp.experts
+        assert isinstance(experts, TrainableQuantizedExperts)
+        expected_fmt = "mxfp8" if l_idx in TINY_INKLING2_LOOP_MXFP8_LAYERS else "nvfp4"
+        assert experts.quant_format == expected_fmt
+        gu_bank, dn_bank = experts.get_banks()
+        assert torch.equal(
+            gu_bank.dequantize_linear(),
+            ref_state[f"model.language_model.layers.{l_idx}.mlp.experts.gate_up_proj"],
+        )
+        assert torch.equal(
+            dn_bank.dequantize_linear(),
+            ref_state[f"model.language_model.layers.{l_idx}.mlp.experts.down_proj"],
+        )
+
+    # 3. EP=1 undistributed SFT/LoRA loader automatically adopts EPInkling2LoopMoELayer with frozen quantized banks!
+    source = resolve_model_source(tiny_loop_fixture.release_dir, None, tag="test_ep1")
+    pc = ParallelismConfig()
+    cfg = AutoConfig.from_pretrained(tiny_loop_fixture.release_dir)
+    ep1_model = _load_undistributed_model(
+        source,
+        pc,
+        Inkling2LoopForConditionalGeneration,
+        {"config": cfg, "dtype": torch.bfloat16, "trust_remote_code": False, "attn_implementation": "eager"},
+        preserve_checkpoint_precision=False,
+        wraps_experts=True,
+        allow_ep1_frozen_banks=True,
+    )
+    moe_layers = [m for m in ep1_model.modules() if isinstance(m, EPInkling2LoopMoELayer)]
+    assert len(moe_layers) == TINY_INKLING2_LOOP_TEXT["num_hidden_layers"]
+    assert all(m.has_frozen_banks for m in moe_layers)
+    assert not any("mlp.experts." in name for name, _ in ep1_model.named_parameters())
+    with torch.no_grad():
+        ep1_out = ep1_model(input_ids=input_ids, use_cache=False).logits
+    assert ep1_out.shape == ref_logits_fp32.shape
+    assert torch.isfinite(ep1_out).all()
+
+
+def test_fused_softcapped_swiglu_forward_and_backward_parity():
+    """Verify ``inkling2_softcapped_swiglu`` matches eager FP32-promoted softcapped SwiGLU in forward and backward."""
+    torch.manual_seed(123)
+    for dtype, tol in ((torch.float32, 1e-6), (torch.bfloat16, 2e-2)):
+        g_ref = (torch.randn(17, 192, dtype=dtype) * 8.0).detach().requires_grad_(True)
+        u_ref = (torch.randn(17, 192, dtype=dtype) * 30.0).detach().requires_grad_(True)
+        g_our = g_ref.detach().clone().requires_grad_(True)
+        u_our = u_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn_like(g_ref)
+
+        y_ref = _eager_softcapped_swiglu(g_ref, u_ref, 4.0, 25.0)
+        y_ref.backward(grad_out)
+
+        y_our = inkling2_softcapped_swiglu(g_our, u_our, 4.0, 25.0)
+        assert y_our.dtype == dtype
+        y_our.backward(grad_out)
+
+        y_fn = _Inkling2SoftcappedSwiGLUFn.apply(
+            g_our.detach().clone().requires_grad_(True), u_our.detach(), 4.0, 25.0
+        )
+        assert torch.allclose(y_our.float(), y_ref.float(), atol=tol, rtol=1e-2)
+        assert torch.allclose(y_fn.float(), y_ref.float(), atol=tol, rtol=1e-2)
+        assert F.cosine_similarity(g_our.grad.flatten().float(), g_ref.grad.flatten().float(), dim=0).item() > 0.9999
+        assert F.cosine_similarity(u_our.grad.flatten().float(), u_ref.grad.flatten().float(), dim=0).item() > 0.9999
+
+
+def test_segmented_top_k_qk_exact_gradient_parity_vs_autograd(tiny_loop_fixture: TinyLoopFixture):
+    """Verify visit-segmented ``top_k_qk=-1`` backward matches full PyTorch autograd across all 48 visits."""
+    torch.manual_seed(7)
+    base_model = Inkling2LoopForConditionalGeneration.from_pretrained(
+        tiny_loop_fixture.reference_dir,
+        dtype=torch.float32,
+        attn_implementation="eager",
+    )
+    model_auto = copy.deepcopy(base_model).train()
+    model_seg = copy.deepcopy(base_model).train()
+    install_trainable_quantized_experts(model_seg)
+
+    cfg = Inkling2InEngineConfig(
+        learning_rate=1e-4,
+        step_scale=1.0,
+        top_k_qk=-1,
+        update_quantized_experts=True,
+        update_router=True,
+        vocab_tile=64,
+    )
+    trainer_seg = Inkling2InEngineTrainer(model_seg, tokenizer=None, cfg=cfg)
+    trainer_auto = Inkling2InEngineTrainer(model_auto, tokenizer=None, cfg=cfg)
+
+    seq_ids = [3, 9, 14, 21, 27, 33, 41, 12, 18, 25]
+    prompt_len = 4
+    advantage = 1.35
+    seq_t = torch.tensor([seq_ids], dtype=torch.long)
+    targets = seq_t[0, prompt_len:]
+
+    with torch.no_grad():
+        logits_init = trainer_auto.causal_lm(input_ids=seq_t, use_cache=False).logits.float()
+        lp_init = F.log_softmax(logits_init[0, prompt_len - 1 : -1], dim=-1)
+        old_lps = lp_init.gather(-1, targets.unsqueeze(-1)).squeeze(-1).tolist()
+
+    # Ground-truth full PyTorch autograd backward across all looped visits:
+    for p in trainer_auto.causal_lm.parameters():
+        p.requires_grad_(True)
+        p.grad = None
+    logits_auto = trainer_auto.causal_lm(input_ids=seq_t, use_cache=False).logits.float()
+    log_probs_auto = F.log_softmax(logits_auto[0, prompt_len - 1 : -1], dim=-1)
+    token_lp_auto = log_probs_auto.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    old_lp_t = torch.tensor(old_lps, dtype=torch.float32)
+    ratio = torch.exp(token_lp_auto - old_lp_t)
+    surr1 = ratio * advantage
+    surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * advantage
+    loss_auto = -torch.minimum(surr1, surr2).mean()
+    loss_auto.backward()
+    auto_grads = {
+        name.replace("model.language_model.", "model."): p.grad.detach().float().clone()
+        for name, p in trainer_auto.causal_lm.named_parameters()
+        if p.grad is not None
+    }
+
+    # Visit-segmented backward with dry_run_return_grads=True:
+    orig_embed = trainer_seg.text_model.embed_tokens.weight.detach().clone()
+    seg_info = trainer_seg.grpo_step(
+        sequences=[seq_ids],
+        prompt_lens=[prompt_len],
+        advantages=[advantage],
+        old_logprobs=[old_lps],
+        dry_run_return_grads=True,
+    )
+    seg_grads = seg_info["captured_grads"]
+    assert abs(seg_info["loss"] - loss_auto.item()) < 1e-5
+    assert torch.equal(trainer_seg.text_model.embed_tokens.weight, orig_embed)
+
+    checked = 0
+    for name, g_auto in auto_grads.items():
+        if g_auto.norm().item() < 1e-9 or name not in seg_grads:
+            continue
+        g_seg = seg_grads[name]
+        cos = F.cosine_similarity(g_auto.flatten(), g_seg.flatten(), dim=0).item()
+        assert cos > 0.9999, f"Gradient cosine mismatch on {name}: cos={cos:.6f}"
+        checked += 1
+    assert checked >= 20, f"Expected >= 20 parameter gradient checks, got {checked}"
+    assert all(p.grad is None for p in trainer_seg.causal_lm.parameters())
+
+
+def test_floodgates_greedy_and_sampled_lossless_parity(tiny_loop_fixture: TinyLoopFixture):
+    """Verify Floodgates shallow-loop speculative decoding is bit-exact under greedy decoding and distribution-lossless
+    under temperature sampling, with or without an active Floodgates slot-LoRA adapter."""
+    trainer_fp32 = load_inkling2_in_engine(
+        tiny_loop_fixture.release_dir,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        cfg=Inkling2InEngineConfig(spec_method="floodgates", spec_k=4, floodgates_lora_rank=0),
+    )
+    prompt = [1, 8, 15, 22, 29]
+    prompt_t = torch.tensor([prompt], dtype=torch.long)
+
+    # 1. Static KV/conv cache decode matches full uncached forward bit-identically in FP32.
+    cache = StaticInkling2Cache(
+        trainer_fp32.text_model.config,
+        max_batch_size=1,
+        max_seq_len=32,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    with torch.no_grad():
+        h_prefill = trainer_fp32._forward_cached_full_target(prompt_t, cache)
+        cache.seqlens[0] = len(prompt)
+        next_tok = int(trainer_fp32.compute_logits(h_prefill[0, -1]).argmax().item())
+        h_step = trainer_fp32._forward_cached_full_target(torch.tensor([[next_tok]], dtype=torch.long), cache)
+        logits_cached = trainer_fp32.compute_logits(h_step[0, -1])
+
+        full_ids = torch.tensor([prompt + [next_tok]], dtype=torch.long)
+        logits_uncached = trainer_fp32.causal_lm(input_ids=full_ids, use_cache=False).logits[0, -1].float()
+    assert (logits_cached - logits_uncached).abs().max().item() < 1e-5
+
+    # 2. Greedy Floodgates speculative rollout == plain autoregressive greedy token-for-token in BF16 (with active slot-LoRA).
+    trainer = load_inkling2_in_engine(
+        tiny_loop_fixture.release_dir,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        cfg=Inkling2InEngineConfig(spec_method="floodgates", spec_k=4, floodgates_lora_rank=4),
+    )
+    assert trainer.drafter.slot_lora_a is not None and trainer.drafter.slot_lora_b is not None
+    with torch.no_grad():
+        for p in trainer.drafter.parameters():
+            p.normal_(mean=0.0, std=0.05)
+
+    plain_greedy = trainer.generate_rollouts([prompt], max_new_tokens=14, temperature=0.0, use_speculative=False)
+    spec_greedy = trainer.generate_rollouts([prompt], max_new_tokens=14, temperature=0.0, use_speculative=True)
+
+    assert spec_greedy["completion_ids"][0] == plain_greedy["completion_ids"][0]
+    lp_diff = max(
+        abs(a - b) for a, b in zip(spec_greedy["logprobs"][0], plain_greedy["logprobs"][0], strict=True)
+    )
+    assert lp_diff < 1e-5
+
+    # 3. Sampled rollout logprobs match fresh uncached scoring via grpo_step (logprob_gap < 5e-3).
+    sampled = trainer.generate_rollouts([prompt, prompt + [4]], max_new_tokens=12, temperature=1.0, use_speculative=True)
+    step_check = trainer.grpo_step(
+        sequences=sampled["sequences"],
+        prompt_lens=sampled["prompt_lens"],
+        advantages=[1.0, -1.0],
+        old_logprobs=sampled["logprobs"],
+        dry_run_return_grads=True,
+    )
+    assert step_check["logprob_gap"] < 5e-3, f"Sampled rollout logprob_gap too high: {step_check['logprob_gap']}"
+
+
+def test_unbiased_nvfp4_and_mxfp8_stochastic_rounding(tiny_loop_fixture: TinyLoopFixture):
+    """Verify Philox stochastic rounding on packed ``NVFP4`` and ``MXFP8`` expert banks is unbiased on sub-ULP steps."""
+    trainer = load_inkling2_in_engine(
+        tiny_loop_fixture.release_dir,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        cfg=Inkling2InEngineConfig(),
+    )
+    nvfp4_layer = next(i for i in range(len(trainer.text_model.layers)) if i not in TINY_INKLING2_LOOP_MXFP8_LAYERS)
+    mxfp8_layer = next(iter(TINY_INKLING2_LOOP_MXFP8_LAYERS))
+
+    # 1. NVFP4 sub-ULP unbiasedness + zero-grad inactive-expert isolation:
+    nv_experts: TrainableQuantizedExperts = trainer.text_model.layers[nvfp4_layer].mlp.experts
+    gu_bank0, _ = nv_experts.get_banks()
+    w0_nv = gu_bank0.dequantize_linear()[0].float().clone()
+    w1_nv_orig = gu_bank0.dequantize_linear()[1].clone()
+    grad_all_nv = torch.zeros((gu_bank0.num_experts, gu_bank0.out_features, gu_bank0.in_features), dtype=torch.float32)
+    grad_all_nv[0] = 1.0
+    lr_nv = 0.02
+    n_trials = 64
+    acc_nv = torch.zeros_like(w0_nv)
+    def _clone_bank(bank: FrozenExpertBank) -> FrozenExpertBank:
+        return FrozenExpertBank(
+            bank.quant_format,
+            bank.data.clone(),
+            bank.scales.clone(),
+            None if bank.global_scale is None else bank.global_scale.clone(),
+        )
+
+    for trial in range(n_trials):
+        bank_trial = _clone_bank(gu_bank0)
+        batched_sr_nvfp4_rms_step_(
+            bank_trial.data,
+            bank_trial.scales,
+            bank_trial.global_scale,
+            grad_all_nv,
+            lr_step=lr_nv,
+            seed=10_000 + trial,
+        )
+        deq_all = bank_trial.dequantize_linear()
+        assert torch.equal(deq_all[1], w1_nv_orig), "Inactive NVFP4 expert 1 was mutated!"
+        acc_nv += deq_all[0].float()
+    mean_delta_nv = (acc_nv / n_trials - w0_nv).mean().item()
+    assert abs(mean_delta_nv - (-lr_nv)) < 0.006, f"NVFP4 SR biased: got {mean_delta_nv:.5f}, expected {-lr_nv:.5f}"
+
+    # 2. MXFP8 sub-ULP unbiasedness + zero-grad inactive-expert isolation:
+    mx_experts: TrainableQuantizedExperts = trainer.text_model.layers[mxfp8_layer].mlp.experts
+    mx_bank0, _ = mx_experts.get_banks()
+    w0_mx = mx_bank0.dequantize_linear()[0].float().clone()
+    w1_mx_orig = mx_bank0.dequantize_linear()[1].clone()
+    grad_all_mx = torch.zeros((mx_bank0.num_experts, mx_bank0.out_features, mx_bank0.in_features), dtype=torch.float32)
+    grad_all_mx[0] = 1.0
+    lr_mx = 0.008
+    acc_mx = torch.zeros_like(w0_mx)
+    for trial in range(n_trials):
+        bank_trial = _clone_bank(mx_bank0)
+        batched_sr_mxfp8_rms_step_(
+            bank_trial.data,
+            bank_trial.scales,
+            grad_all_mx,
+            lr_step=lr_mx,
+            seed=20_000 + trial,
+        )
+        deq_all = bank_trial.dequantize_linear()
+        assert torch.equal(deq_all[1], w1_mx_orig), "Inactive MXFP8 expert 1 was mutated!"
+        acc_mx += deq_all[0].float()
+    mean_delta_mx = (acc_mx / n_trials - w0_mx).mean().item()
+    assert abs(mean_delta_mx - (-lr_mx)) < 0.003, f"MXFP8 SR biased: got {mean_delta_mx:.5f}, expected {-lr_mx:.5f}"
+
+
+def test_rl_runner_passes_halo_rl_metrics_validator(tiny_loop_fixture: TinyLoopFixture, tmp_path: Path):
+    """Verify ``run_inkling2_in_engine_rl`` emits TensorBoard events passing ``scripts/benchmarks/reference/rl_metrics.py``."""
+    assert grade_math_completion("Step 1: 6*7=42. \\boxed{42}", "#### 42") == 1.0
+    assert grade_math_completion("The answer is 19.", "42") == 0.0
+    advs = compute_group_advantages([1.0, 0.0, 1.0, 0.0], group_size=4)
+    assert abs(sum(advs)) < 1e-6 and advs[0] > 0.9 and advs[1] < -0.9
+
+    problems = [
+        ("Compute 2 + 2.", "4"),
+        ("Compute 3 + 5.", "8"),
+        ("Compute 10 - 3.", "7"),
+        ("Compute 6 * 7.", "42"),
+    ]
+    engine_cfg = Inkling2InEngineConfig(
+        learning_rate=1e-5,
+        step_scale=0.05,
+        top_k_qk=-1,
+        spec_method="floodgates",
+        spec_k=3,
+        vocab_tile=64,
+    )
+
+    base_logs = []
+    cand_logs = []
+    for rep in range(2):
+        trainer_b = load_inkling2_in_engine(tiny_loop_fixture.release_dir, device=torch.device("cpu"), cfg=engine_cfg)
+        out_b = tmp_path / f"base_rep{rep}"
+        run_inkling2_in_engine_rl(
+            InEngineRLRunArgs(
+                model_name_or_path=tiny_loop_fixture.release_dir,
+                output_dir=str(out_b),
+                max_steps=4,
+                per_device_train_batch_size=2,
+                gradient_accumulation_steps=1,
+                num_generations=2,
+                max_prompt_length=32,
+                max_completion_length=8,
+                seed=42,
+            ),
+            engine_cfg,
+            problems,
+            trainer=trainer_b,
+        )
+        base_logs.append(rl_metrics.read_run_log(rl_metrics.require_event_file(out_b)))
+
+        trainer_c = load_inkling2_in_engine(tiny_loop_fixture.release_dir, device=torch.device("cpu"), cfg=engine_cfg)
+        out_c = tmp_path / f"cand_rep{rep}"
+        run_inkling2_in_engine_rl(
+            InEngineRLRunArgs(
+                model_name_or_path=tiny_loop_fixture.release_dir,
+                output_dir=str(out_c),
+                max_steps=4,
+                per_device_train_batch_size=2,
+                gradient_accumulation_steps=1,
+                num_generations=2,
+                max_prompt_length=32,
+                max_completion_length=8,
+                seed=42,
+            ),
+            engine_cfg,
+            problems,
+            trainer=trainer_c,
+        )
+        cand_logs.append(rl_metrics.read_run_log(rl_metrics.require_event_file(out_c)))
+
+    base_res = [
+        {**rl_metrics.build_result(log, "grpo-online", gpus=1, measured_from_step=2, sync=True), "config_sha256": "test"}
+        for log in base_logs
+    ]
+    cand_res = [
+        {**rl_metrics.build_result(log, "grpo-online", gpus=1, measured_from_step=2, sync=True), "config_sha256": "test"}
+        for log in cand_logs
+    ]
+    assert rl_metrics.check_workload(base_res, cand_res)["pass"]
+    assert rl_metrics.check_reward(
+        [r["reward_window_mean"] for r in base_res], [r["reward_window_mean"] for r in cand_res]
+    )["pass"]
+    assert rl_metrics.check_logprob_gap(
+        [r["logprob_gap_window_mean"] for r in base_res], [r["logprob_gap_window_mean"] for r in cand_res]
+    )["pass"]
+    assert rl_metrics.check_generation_length(
+        [r["generation_length_window_mean"] for r in base_res],
+        [r["generation_length_window_mean"] for r in cand_res],
+    )["pass"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
