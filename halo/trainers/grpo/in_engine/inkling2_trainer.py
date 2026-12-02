@@ -33,6 +33,7 @@ from halo.kernels.lowp.stochastic_rounding import (
     warm_stochastic_rounding_kernels,
 )
 from halo.model_loading.parallel.ep import load_ep_model_lazy
+from halo.model_loading.parallel.model_source import resolve_model_source
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.moe.family_specs import INKLING2
 
@@ -1270,10 +1271,13 @@ def load_inkling2_in_engine(
     device: torch.device | str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     cfg: Inkling2InEngineConfig | None = None,
+    revision: str | None = None,
 ) -> Inkling2InEngineTrainer:
     """Load an Inkling 2 / Inkling-2-Mini checkpoint in its native ``NVFP4/MXFP8`` 17.64 GiB layout at ``EP=1``."""
     apply_inkling2_patches()
-    hf_cfg = AutoConfig.from_pretrained(model_path)
+    source = resolve_model_source(model_path, revision, tag="in_engine")
+    local_dir = source.local_dir
+    hf_cfg = AutoConfig.from_pretrained(local_dir)
     model_type = getattr(hf_cfg, "model_type", "")
     model_cls = Inkling2LoopForConditionalGeneration if "loop" in model_type else Inkling2ForConditionalGeneration
 
@@ -1281,7 +1285,7 @@ def load_inkling2_in_engine(
     ep_lazy_loader.apply_ep_layers = lambda m, *a, **k: m
     try:
         model = load_ep_model_lazy(
-            model_path,
+            local_dir,
             EPConfig(ep_size=1, stage_world_size=1, nvlink_domain_size=1, experts_fsdp_managed=False),
             hf_cfg,
             dtype=dtype,
@@ -1315,7 +1319,7 @@ def load_inkling2_in_engine(
         warm_stochastic_rounding_kernels()
 
     try:
-        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        tokenizer = AutoTokenizer.from_pretrained(local_dir)
     except Exception:
         tokenizer = None
 
