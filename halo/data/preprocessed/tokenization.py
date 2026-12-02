@@ -2,11 +2,16 @@
 
 import functools
 import logging
+import math
+import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, DatasetInfo, Features, Sequence, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -21,7 +26,12 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    in_scratch_maps,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -34,6 +44,7 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
+from halo.env import fast_text_preparation
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
@@ -42,6 +53,7 @@ from halo.model_loading.tokenizer_setup import (
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import get_global_rank, get_local_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +243,18 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if (
+        fast_text_preparation()
+        and config.mode == "text"
+        and not config.train_on_completions_only
+        and in_scratch_maps()
+        and get_local_world_size() <= 1
+        and config.text_field in dataset.column_names
+        and backend is not None
+        and hasattr(backend, "encode_batch_fast")
+    ):
+        return _tokenize_raw_text_fast(dataset, tokenizer, backend, config, split_name)
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
@@ -445,3 +469,92 @@ def tokenize_vlm_dataset(
     )
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def _tokenize_raw_text_fast(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    backend: Any,
+    config: PreprocessingConfig,
+    split_name: str,
+) -> Dataset:
+    """Single-process scratch raw-text tokenization via multithreaded Rust ``encode_batch_fast`` + Arrow tables."""
+    rank = get_global_rank()
+    op_label = f"map operation (tokenizing {split_name})"
+    logger.info(f"[{op_label}] Main (rank {rank})...")
+    original_len = len(dataset)
+    features = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
+    if original_len == 0:
+        empty = pa.table(
+            {
+                "input_ids": pa.array([], type=pa.list_(pa.int32())),
+                "attention_mask": pa.array([], type=pa.list_(pa.int8())),
+            }
+        )
+        logger.info(f"[{op_label}] Main (rank {rank}) completed")
+        return Dataset(empty, info=DatasetInfo(features=features))
+
+    texts = dataset.data.column(config.text_field).to_pylist()
+    eos_id = tokenizer.eos_token_id
+    add_eos = bool(config.append_eos and eos_id is not None)
+    truncate = not config.pack_sequences
+    cap = config.max_length - 1 if add_eos else config.max_length
+    num_proc = resolve_map_num_proc(config.num_proc)
+    chunk_size = max(256, math.ceil(original_len / max(1, num_proc * 4)))
+    chunks = [texts[i : i + chunk_size] for i in range(0, original_len, chunk_size)]
+    workers = max(1, min(num_proc, len(chunks)))
+
+    def _encode_chunk(sub: list[Any]) -> pa.Table | None:
+        valid = [t for t in sub if isinstance(t, str) and t]
+        if not valid:
+            return None
+        encs = backend.encode_batch_fast(valid, add_special_tokens=False)
+        rows: list[list[int]] = []
+        for enc in encs:
+            ids = enc.ids
+            if truncate and len(ids) > cap:
+                ids = ids[:cap]
+            if add_eos:
+                ids.append(eos_id)
+            if ids:
+                rows.append(ids)
+        if not rows:
+            return None
+        arr = pa.array(rows, type=pa.list_(pa.int32()))
+        ones = pa.array(np.ones(len(arr.values), dtype=np.int8), type=pa.int8())
+        mask = pa.ListArray.from_arrays(arr.offsets, ones)
+        return pa.table({"input_ids": arr, "attention_mask": mask})
+
+    prev_tok_par = os.environ.get("TOKENIZERS_PARALLELISM")
+    if prev_tok_par is None:
+        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    try:
+        if workers <= 1:
+            tables = [_encode_chunk(c) for c in chunks]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                tables = list(pool.map(_encode_chunk, chunks))
+    finally:
+        if prev_tok_par is None:
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
+
+    logger.info(f"[{op_label}] Main (rank {rank}) completed")
+    non_empty = [t for t in tables if t is not None]
+    if not non_empty:
+        cause = (
+            "a wrong field name (check conversation_field / text_field) or an "
+            "assistant_message_template that does not match the rendered assistant turn"
+        )
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during tokenization "
+            f"({original_len} → 0). The usual cause is {cause}, not max_length={config.max_length}. "
+            f"Inspect one raw example against the config."
+        )
+    merged = pa.concat_tables(non_empty)
+    result = Dataset(merged, info=DatasetInfo(features=features))
+    report_rejected_rows(
+        original_len,
+        len(result),
+        f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+    )
+    return result
