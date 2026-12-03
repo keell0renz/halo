@@ -8,9 +8,9 @@
   "revision": "cc89b3e7fd423253264883a80a4fa5abc619649f"
  },
  "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "ab4395a3683994000a2d01965b676c1086a25555",
+ "head_commit": "c93760a31d51b911ff08f49a4ee7c04f8bffee01",
  "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
- "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention '--unfreeze_layers_patterns=*layers.2[0-3]*' --max_completion_length=512 --output_dir=/tmp/halo_rl_out",
+ "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention '--unfreeze_layers_patterns=*self_attn.v_proj*,*self_attn.o_proj*' --max_completion_length=512 --output_dir=/tmp/halo_rl_out",
  "kit": {
   "scripts/benchmarks/reference/canonical.py": {
    "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
@@ -304,98 +304,98 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 0.2890571712721681,
+   "base_rate": 0.290868691134826,
    "base_repeats": [
-    0.2849663698039252,
-    0.2931468147374016,
-    0.2890571712721681
+    0.2853159691249365,
+    0.290868691134826,
+    0.29266899000517244
    ],
    "base_launches": [
     {
-     "reward_window_mean": 0.7916666666666666,
-     "logprob_gap_window_mean": 0.018499707233988576,
-     "generation_length_window_mean": 288.7361111111111,
-     "seconds_per_sync": 1.994367241859436,
-     "rate": 0.2849663698039252,
-     "file": "/opt/dlami/nvme/rl_results/opt-gpt-oss/base-1_rl.json"
+     "reward_window_mean": 0.7777777777777778,
+     "logprob_gap_window_mean": 0.01866710429183311,
+     "generation_length_window_mean": 288.1388888888889,
+     "seconds_per_sync": 1.997579276561737,
+     "rate": 0.2853159691249365,
+     "file": "/opt/dlami/nvme/rl_out/base-1/result.json"
     },
     {
-     "reward_window_mean": 0.8194444444444444,
-     "logprob_gap_window_mean": 0.018750597050206527,
-     "generation_length_window_mean": 283.43055555555554,
-     "seconds_per_sync": 1.9655378460884094,
-     "rate": 0.2931468147374016,
-     "file": "/opt/dlami/nvme/rl_results/opt-gpt-oss/base-2_rl.json"
+     "reward_window_mean": 0.7916666666666666,
+     "logprob_gap_window_mean": 0.020030670954535406,
+     "generation_length_window_mean": 281.65277777777777,
+     "seconds_per_sync": 1.9836626052856445,
+     "rate": 0.290868691134826,
+     "file": "/opt/dlami/nvme/rl_out/base-2/result.json"
     },
     {
      "reward_window_mean": 0.8055555555555556,
-     "logprob_gap_window_mean": 0.018819501778731745,
-     "generation_length_window_mean": 280.5416666666667,
-     "seconds_per_sync": 1.981517255306244,
-     "rate": 0.2890571712721681,
-     "file": "/opt/dlami/nvme/rl_results/opt-gpt-oss/base-3_rl.json"
+     "logprob_gap_window_mean": 0.01904181603135334,
+     "generation_length_window_mean": 270.375,
+     "seconds_per_sync": 2.0063562393188477,
+     "rate": 0.29266899000517244,
+     "file": "/opt/dlami/nvme/rl_out/base-3/result.json"
     }
    ],
-   "head_rate": 0.3429944171291732,
+   "head_rate": 0.4925890368675179,
    "head_repeats": [
-    0.3375296076467832,
-    0.3429944171291732,
-    0.3533631483215142
+    0.4925890368675179,
+    0.5189215279731937,
+    0.4558042116862103
    ],
    "head_launches": [
     {
-     "reward_window_mean": 0.8194444444444444,
-     "logprob_gap_window_mean": 0.017463015754603677,
-     "generation_length_window_mean": 276.7361111111111,
-     "seconds_per_sync": 1.755851686000824,
-     "rate": 0.3375296076467832,
-     "file": "/opt/dlami/nvme/rl_results/opt-gpt-oss/head-1_rl.json"
+     "reward_window_mean": 0.75,
+     "logprob_gap_window_mean": 0.01632758400713404,
+     "generation_length_window_mean": 293.6111111111111,
+     "seconds_per_sync": 0.1208302341401577,
+     "rate": 0.4925890368675179,
+     "file": "/opt/dlami/nvme/rl_out/head-1/result.json"
     },
     {
-     "reward_window_mean": 0.8194444444444444,
-     "logprob_gap_window_mean": 0.017632465188701946,
-     "generation_length_window_mean": 274.94444444444446,
-     "seconds_per_sync": 1.7281391024589539,
-     "rate": 0.3429944171291732,
-     "file": "/opt/dlami/nvme/rl_results/opt-gpt-oss/head-2_rl.json"
+     "reward_window_mean": 0.8472222222222222,
+     "logprob_gap_window_mean": 0.015742222416318126,
+     "generation_length_window_mean": 268.06944444444446,
+     "seconds_per_sync": 0.11893073841929436,
+     "rate": 0.5189215279731937,
+     "file": "/opt/dlami/nvme/rl_out/head-2/result.json"
     },
     {
-     "reward_window_mean": 0.8333333333333334,
-     "logprob_gap_window_mean": 0.017368047756867275,
-     "generation_length_window_mean": 272.43055555555554,
-     "seconds_per_sync": 1.7150064706802368,
-     "rate": 0.3533631483215142,
-     "file": "/opt/dlami/nvme/rl_results/opt-gpt-oss/head-3_rl.json"
+     "reward_window_mean": 0.7916666666666666,
+     "logprob_gap_window_mean": 0.016738695558160543,
+     "generation_length_window_mean": 308.0,
+     "seconds_per_sync": 0.11803045123815536,
+     "rate": 0.4558042116862103,
+     "file": "/opt/dlami/nvme/rl_out/head-3/result.json"
     }
    ],
-   "noise_margin": 0.06016974243236427,
+   "noise_margin": 0.1281338226452628,
    "within_noise": false,
-   "speedup": 1.1865971552258059,
+   "speedup": 1.6935099991191171,
    "checks": {
     "workload": {
      "pass": true,
      "repeats": {}
     },
     "reward": {
-     "head_median": 0.8194444444444444,
-     "lowest_allowed": 0.7638888888888888,
+     "head_median": 0.7916666666666666,
+     "lowest_allowed": 0.75,
      "pass": true
     },
     "logprob_gap": {
-     "head_median": 0.017463015754603677,
-     "highest_allowed": 0.020694561483752396,
+     "head_median": 0.01632758400713404,
+     "highest_allowed": 0.02193485255767074,
      "pass": true
     },
     "generation_length": {
-     "head_median": 274.94444444444446,
-     "lowest_allowed": 266.3701388888889,
+     "head_median": 293.6111111111111,
+     "lowest_allowed": 252.6111111111111,
      "pass": true
     }
    }
   }
  ],
  "verdict": {
-  "gain": 1.1865971552258059,
+  "gain": 1.6935099991191171,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
