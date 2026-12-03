@@ -5,16 +5,26 @@ import contextlib
 import logging
 import types
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import trl.generation.vllm_client as _trl_vllm_client
 import trl.generation.vllm_generation as _trl_vllm_generation
+from accelerate.utils import gather_object, is_peft_model
 from trl import GRPOTrainer
 
+from halo.callbacks.phase_timer_callback import MICRO_STEP_END
 from halo.configs.grpo import EarlyStopConfig, RLRRConfig
 from halo.diagnostics.phase_timers import Phase
-from halo.env import online_grpo_auto_chunked_logprobs, online_grpo_auto_fuse_pass
+from halo.env import (
+    co_inference_rollout,
+    env_int,
+    online_grpo_auto_chunked_logprobs,
+    online_grpo_auto_fuse_pass,
+    ov_grpo_inference_mode,
+)
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -143,6 +153,12 @@ class DistributedOnlineGRPOTrainer(
         self._configure_packed_microbatches()
         self._configure_rank_balance()
         self._configure_loss_forward_weights()
+        self._gptoss_weight_view: Any = None
+        self._gptoss_generator: Any = None
+        self._gptoss_ov_grpo: Any = None
+        self._co_inf_pool: ThreadPoolExecutor | None = None
+        self._co_inf_last_synced_step: int = -1
+
         if (
             not self._requests_loss_forward_weights
             and online_grpo_auto_fuse_pass()
@@ -264,9 +280,260 @@ class DistributedOnlineGRPOTrainer(
     def _generate_single_turn(self, *args, **kwargs):
         """TRL slices the result by ``process_index``, so TP ranks land on different completions and deadlock at the
         first all-reduce in ``model.forward``; broadcast from the TP leader."""
+        prompt_ids = args[0] if args else kwargs.get("prompt_ids")
+        images = args[1] if len(args) > 1 else kwargs.get("images")
+        has_images = images is not None and any(img is not None for img in images)
+        if (
+            co_inference_rollout()
+            and self.use_vllm
+            and self.model.training
+            and not has_images
+            and self._can_use_gptoss_in_engine()
+            and isinstance(prompt_ids, list)
+            and prompt_ids
+            and isinstance(prompt_ids[0], (list, tuple))
+        ):
+            with self._phase_timers.span(Phase.ROLLOUT, "host"):
+                result = self._co_inference_generate_single_turn(prompt_ids)
+            return self._broadcast_object_from_tp_leader(result)
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
         return self._broadcast_object_from_tp_leader(result)
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        """Run ``GptOssOVGRPOEngine`` in ``100% torch.inference_mode()`` when eligible, else standard TRL step."""
+        if (
+            ov_grpo_inference_mode()
+            and model.training
+            and isinstance(inputs, dict)
+            and "completion_ids" in inputs
+            and self._can_use_gptoss_ov_grpo()
+        ):
+            with self._phase_timers.span(Phase.MICRO_STEP):
+                self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+                self._accumulate_attention_flops(inputs)
+                self._ensure_gptoss_engines()
+                self._gptoss_ov_grpo.refresh_trainability()
+                lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) * 10.0
+                with self._phase_timers.span(Phase.LOSS_FORWARD):
+                    ov_out = self._gptoss_ov_grpo.run_microbatch(
+                        prompt_ids=inputs["prompt_ids"],
+                        prompt_mask=inputs["prompt_mask"],
+                        completion_ids=inputs["completion_ids"],
+                        completion_mask=inputs["completion_mask"],
+                        advantages=inputs["advantages"],
+                        sampling_per_token_logps=inputs.get("sampling_per_token_logps"),
+                        temperature=float(self.temperature),
+                        loss_type=str(getattr(self, "loss_type", "grpo")),
+                        is_mode=str(getattr(self, "vllm_importance_sampling_mode", "token_truncate")),
+                        is_clip_min=getattr(self, "vllm_importance_sampling_clip_min", None),
+                        is_clip_max=getattr(self, "vllm_importance_sampling_clip_max", None),
+                        num_items_in_batch=inputs.get("num_items_in_batch", num_items_in_batch),
+                        grad_accum_steps=int(getattr(self.args, "gradient_accumulation_steps", 1)),
+                        sync_grads=bool(self.accelerator.sync_gradients),
+                        lr_zero_state=lr_zero,
+                    )
+                if self._skips_logprob_pass and self._is_correction:
+                    sampling = inputs.get("sampling_per_token_logps")
+                    if sampling is not None:
+                        loss_mask = effective_loss_mask(inputs)
+                        mode = str(getattr(self, "vllm_importance_sampling_mode", "token_truncate"))
+                        self._record_loss_forward_metrics(
+                            inputs,
+                            ov_out["logps_2d"],
+                            sampling,
+                            loss_mask.bool(),
+                            ov_out["ratio_2d"],
+                            mode.startswith("sequence"),
+                        )
+            self._phase_timers.checkpoint(MICRO_STEP_END)
+            if self._skips_logprob_pass and self._step % self.args.steps_per_generation == 0:
+                self._flush_loss_forward_metrics()
+            return ov_out["loss"]
+        return super().training_step(model, inputs, num_items_in_batch)
+
+    def _can_use_gptoss_in_engine(self) -> bool:
+        if not torch.cuda.is_available():
+            return False
+        pc = self.parallelism_config
+        if pc.has_ep_group or pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
+            return False
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if getattr(getattr(unwrapped, "config", None), "model_type", None) != "gpt_oss":
+            return False
+        if is_peft_model(unwrapped):
+            return False
+        return hasattr(unwrapped, "model") and hasattr(unwrapped, "lm_head")
+
+    def _can_use_gptoss_ov_grpo(self) -> bool:
+        if not self._can_use_gptoss_in_engine():
+            return False
+        if self.beta != 0.0 or self.num_iterations != 1:
+            return False
+        if self._packs_microbatches or self._balance_token_mass:
+            return False
+        return True
+
+    def _ensure_gptoss_engines(self) -> None:
+        if self._gptoss_weight_view is not None:
+            return
+        from halo.trainers.grpo.in_engine.gptoss_generator import GptOssInEngineGenerator  # noqa: PLC0415
+        from halo.trainers.grpo.in_engine.gptoss_ov_grpo import (  # noqa: PLC0415
+            GptOssLiveWeightView,
+            GptOssOVGRPOEngine,
+        )
+
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        self._gptoss_weight_view = GptOssLiveWeightView(unwrapped)
+        max_prompt = int(getattr(self, "max_prompt_length", 512) or 512)
+        max_comp = int(getattr(self, "max_completion_length", 1024) or 1024)
+        max_bsz = max(int(getattr(self.args, "per_device_train_batch_size", 4)), 4)
+        self._gptoss_generator = GptOssInEngineGenerator(
+            unwrapped,
+            weight_view=self._gptoss_weight_view,
+            max_batch_size=max_bsz,
+            max_seq_len=max_prompt + max_comp + 32,
+        )
+        self._gptoss_ov_grpo = GptOssOVGRPOEngine(unwrapped, weight_view=self._gptoss_weight_view)
+        if is_global_main_process():
+            logger.info(
+                "Installed GptOss in-engine CUDA-Graph generator + OV-GRPO engine "
+                f"(first_trainable_layer={self._gptoss_ov_grpo.first_trainable_layer})"
+            )
+
+    def _co_inference_generate_single_turn(self, local_prompt_ids: list[list[int]]):
+        """Concurrent ``(1 + W)``-GPU split-batch rollout across ``GPU 0`` (vLLM) + all ``W`` trainer GPUs."""
+        # 1. Sync weights to vLLM on the exact same step boundary as TRL's GRPOTrainer._generate_single_turn
+        cur_step = int(self.state.global_step)
+        if cur_step != getattr(self, "_last_loaded_step", -1):
+            self.vllm_generation.sync_weights()
+            self._last_loaded_step = cur_step
+
+        self._ensure_gptoss_engines()
+        # COLLECTIVE: refresh dirty FSDP2 DTensor slices into static-data_ptr() mirror (<1 ms on NVLink)
+        self._gptoss_weight_view.sync_dirty_dtensors()
+
+        world_size = self.accelerator.num_processes
+        rank = self.accelerator.process_index
+        local_n = len(local_prompt_ids)
+
+        # Gather all tokenized prompts across W trainer ranks so we can balance across GPU 0 (vLLM) + GPU 1..W
+        all_prompt_ids = gather_object(local_prompt_ids) if world_size > 1 else list(local_prompt_ids)
+        all_prompt_ids = [list(p) for p in all_prompt_ids]
+        total_n = len(all_prompt_ids)
+
+        # Compute split: GPU 0 (vLLM) gets n_vllm seqs, remaining (total_n - n_vllm) split evenly across W ranks
+        vllm_override = env_int("HALO_CO_INFERENCE_VLLM_SEQS", -1)
+        if vllm_override is not None and vllm_override >= 0:
+            n_vllm = min(total_n, vllm_override)
+        elif world_size == 1:
+            # B=3 on GptOssInEngineGenerator matches B=2 step latency (7.18ms), while B=1 on vLLM stays fastest
+            n_vllm = max(1, total_n // 4)
+        else:
+            # e.g. 3 GPUs (W=2, total_n=8) -> n_vllm=2 on GPU 0, 3 on GPU 1, 3 on GPU 2
+            n_vllm = max(1, total_n // (world_size + 2))
+
+        vllm_indices = list(range(0, n_vllm))
+        rem_indices = list(range(n_vllm, total_n))
+        # Partition rem_indices evenly across W trainer ranks
+        rank_slices: list[list[int]] = [[] for _ in range(world_size)]
+        for pos, g_idx in enumerate(rem_indices):
+            rank_slices[pos % world_size].append(g_idx)
+        my_indices = rank_slices[rank]
+
+        vgen = self.vllm_generation
+        temperature = float(getattr(vgen, "temperature", getattr(self, "temperature", 1.0)))
+        top_p = float(getattr(vgen, "top_p", getattr(self, "top_p", 1.0)))
+        raw_top_k = getattr(vgen, "top_k", getattr(self, "top_k", -1))
+        vllm_top_k = -1 if raw_top_k is None else int(raw_top_k)
+        local_top_k = vllm_top_k if vllm_top_k > 0 else 0
+        raw_min_p = getattr(vgen, "min_p", getattr(self, "min_p", 0.0))
+        min_p = 0.0 if raw_min_p is None else float(raw_min_p)
+        rep_pen = float(getattr(vgen, "repetition_penalty", getattr(self, "repetition_penalty", 1.0)) or 1.0)
+        max_tokens = int(getattr(vgen, "max_completion_length", getattr(self, "max_completion_length", 512)) or 512)
+        gen_kwargs = dict(getattr(vgen, "generation_kwargs", getattr(self, "generation_kwargs", None)) or {})
+
+        # Launch vLLM HTTP request asynchronously on rank 0 while all W trainer GPUs generate concurrently!
+        vllm_future = None
+        if rank == 0 and n_vllm > 0:
+            if self._co_inf_pool is None:
+                self._co_inf_pool = ThreadPoolExecutor(max_workers=1)
+            vllm_prompts = [all_prompt_ids[i] for i in vllm_indices]
+            vllm_future = self._co_inf_pool.submit(
+                self.vllm_generation.vllm_client.generate,
+                prompts=vllm_prompts,
+                n=1,
+                repetition_penalty=rep_pen,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=vllm_top_k,
+                min_p=min_p,
+                max_tokens=max_tokens,
+                logprobs=getattr(vgen, "logprobs", 0),
+                structured_outputs_regex=getattr(vgen, "structured_outputs_regex", None),
+                generation_kwargs=gen_kwargs,
+            )
+
+        # Run in-engine CUDA-Graphed generation on this trainer GPU concurrently with vLLM!
+        local_results: list[tuple[int, list[int], list[float]]] = []
+        if my_indices:
+            my_p_ids = [all_prompt_ids[i] for i in my_indices]
+            eos_ids = getattr(self._tokenizer, "eos_token_id", None)
+            trl_eos = getattr(self, "eos_token_ids", None)
+            cfg_eos = getattr(self.accelerator.unwrap_model(self.model).config, "eos_token_id", None)
+            gen_cfg = getattr(self, "generation_config", None)
+            gcfg_eos = getattr(gen_cfg, "eos_token_id", None) if gen_cfg is not None else None
+            stop_ids: set[int] = set()
+            for raw_eos in (eos_ids, trl_eos, cfg_eos, gcfg_eos):
+                if isinstance(raw_eos, int):
+                    stop_ids.add(raw_eos)
+                elif isinstance(raw_eos, (list, tuple, set)):
+                    stop_ids.update(int(x) for x in raw_eos)
+
+            gen_out = self._gptoss_generator.generate(
+                my_p_ids,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=local_top_k,
+                min_p=min_p,
+                repetition_penalty=rep_pen,
+                eos_token_ids=stop_ids,
+                seed=None,
+            )
+            for g_idx, c_ids, lps in zip(my_indices, gen_out["completion_ids"], gen_out["logprobs"], strict=True):
+                local_results.append((g_idx, c_ids, lps))
+
+        # Collect vLLM HTTP result on rank 0
+        if vllm_future is not None:
+            v_out = vllm_future.result()
+            for g_idx, c_ids, lps in zip(
+                vllm_indices,
+                v_out["completion_ids"],
+                v_out["logprobs"],
+                strict=True,
+            ):
+                flat_lps = [float(tok_lp[0]) if isinstance(tok_lp, (list, tuple)) else float(tok_lp) for tok_lp in lps]
+                local_results.append((g_idx, list(c_ids), flat_lps))
+
+        # Gather all global results back across W trainer ranks and slice each rank's local portion
+        if world_size > 1:
+            gathered_all: list[list[tuple[int, list[int], list[float]]]] = [None] * world_size  # type: ignore[list-item]
+            dist.all_gather_object(gathered_all, local_results)
+            merged = [item for sub in gathered_all for item in sub]
+        else:
+            merged = local_results
+
+        by_idx = {g_idx: (c_ids, lps) for g_idx, c_ids, lps in merged}
+        start = rank * local_n
+        rank_comp_ids: list[list[int]] = []
+        rank_logprobs: list[list[float]] = []
+        for g_idx in range(start, start + local_n):
+            c_ids, lps = by_idx[g_idx]
+            rank_comp_ids.append(c_ids)
+            rank_logprobs.append(lps)
+
+        return rank_comp_ids, rank_logprobs
 
     def _calculate_rewards(self, *args, **kwargs):
         """Stash TRL's gathered per-function rewards, so the advantage hooks see the full group set."""

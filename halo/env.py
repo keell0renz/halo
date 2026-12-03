@@ -206,3 +206,33 @@ def online_grpo_auto_chunked_logprobs() -> bool:
 def gptoss_triton_sink_attn() -> bool:
     """Whether GptOss attention under ``flex_attention`` dispatches to the fused Triton sink-FlashAttention kernel."""
     return env_flag("HALO_GPTOSS_TRITON_SINK_ATTN", True)
+
+
+def incremental_weight_sync() -> bool:
+    """Whether persistent ``WeightSyncClientBase`` pushes skip clean EP layers and clean dense co-load groups."""
+    return env_flag("HALO_INCREMENTAL_WEIGHT_SYNC", True)
+
+
+def co_inference_rollout() -> bool:
+    """Whether online GRPO splits rollout batches concurrently across vLLM and live trainer GPUs."""
+    return env_flag("HALO_CO_INFERENCE_ROLLOUT", True)
+
+
+def ov_grpo_inference_mode() -> bool:
+    """Whether GptOss online GRPO runs its policy forward/backward in ``torch.inference_mode()`` via OV-GRPO."""
+    return env_flag("HALO_OV_GRPO_INFERENCE_MODE", True)
+
+
+def speculative_decode() -> bool:
+    """Whether the in-engine GptOss generator uses 2-tier lossless speculative decoding (suffix + top-1 expert)."""
+    return env_flag("HALO_SPECULATIVE_DECODE", True)
+
+
+def ov_grpo_top_k_qk() -> int | None:
+    """Optional QK backward depth dial for OV-GRPO (``0`` = OV-only, ``>0`` = top-K layers, ``-1`` = all layers)."""
+    return env_int("HALO_OV_GRPO_TOP_K_QK", None)
+
+
+def ov_grpo_zero_state() -> bool:
+    """Whether OV-GRPO applies stateless BF16 Philox stochastic-rounding RMS updates instead of the trainer optimizer."""
+    return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
