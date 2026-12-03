@@ -89,6 +89,23 @@ def inkling2_short_conv_k4(
     return _Inkling2ShortConvK4Fn.apply(hidden_states, weight_3d, bias, conv_mask, doc_positions, inv_scale)
 
 
+@torch.no_grad()
+def inkling2_short_conv_k4_bwd_dx(
+    grad_out: torch.Tensor,  # [B, L, D]
+    weight_3d: torch.Tensor,  # [D, 1, 4]
+    conv_mask: torch.Tensor | None,  # [B, L] or None
+    doc_positions: torch.Tensor | None,  # [L] when B == 1 packed row, else None
+    scale_output: bool = True,
+) -> torch.Tensor:
+    """Exact ``dX`` for a frozen ``K=4`` depthwise short convolution without needing forward input ``X``."""
+    inv_scale = (1.0 / math.sqrt(5.0)) if scale_output else 1.0
+    dyc = grad_out.contiguous()
+    wc = weight_3d.contiguous()
+    mc = None if conv_mask is None else conv_mask.contiguous()
+    pc = None if doc_positions is None else doc_positions.contiguous()
+    return _short_conv_k4_bwd_dx_impl(dyc, wc, mc, pc, inv_scale)
+
+
 def inkling2_dynamic_short_conv_k4(
     hidden_states: torch.Tensor,  # [B, L, H * Dh]
     dyn_weights: torch.Tensor,  # [B, L, H * 4]
@@ -1320,6 +1337,50 @@ class _Inkling2RMSNormFn(Function):
         return dx, dw, None
 
 
+def _short_conv_k4_bwd_dx_impl(
+    dyc: torch.Tensor,
+    wc: torch.Tensor,
+    mc: torch.Tensor | None,
+    pc: torch.Tensor | None,
+    inv_scale: float,
+) -> torch.Tensor:
+    bsz, seq_len, dim = dyc.shape
+    if HAS_TRITON and dyc.is_cuda:
+        dx = torch.empty_like(dyc)
+        block_d = 128
+        _short_conv_k4_bwd_dx_kernel[(bsz * seq_len, triton.cdiv(dim, block_d))](
+            dyc,
+            wc,
+            mc if mc is not None else dyc,
+            pc if pc is not None else dyc,
+            dx,
+            seq_len,
+            dim,
+            inv_scale,
+            HAS_MASK=mc is not None,
+            HAS_POS=pc is not None,
+            BLOCK_D=block_d,
+        )
+        return dx
+    g = dyc.float() * inv_scale
+    wf = wc.squeeze(1).float()
+    conv_dx = torch.zeros_like(g)
+    for lag in range(4):
+        if lag == 0:
+            g_shift = g
+        elif seq_len > lag:
+            g_shift = F.pad(g[:, lag:, :], (0, 0, 0, lag))
+        else:
+            continue
+        if pc is not None and lag > 0:
+            reach_next = F.pad((pc[lag:] >= lag).to(g.dtype), (0, lag)).view(1, seq_len, 1)
+            g_shift = g_shift * reach_next
+        conv_dx = conv_dx + g_shift * wf[:, 3 - lag].view(1, 1, dim)
+    if mc is not None:
+        conv_dx = conv_dx * mc.to(g.dtype).unsqueeze(-1)
+    return (g + conv_dx).to(dyc.dtype)
+
+
 class _Inkling2ShortConvK4Fn(Function):
     @staticmethod
     def forward(
@@ -1336,7 +1397,8 @@ class _Inkling2ShortConvK4Fn(Function):
         bc = None if bias is None else bias.contiguous()
         mc = None if conv_mask is None else conv_mask.contiguous()
         pc = None if doc_positions is None else doc_positions.contiguous()
-        ctx.save_for_backward(xc, wc, bc, mc, pc)
+        save_x = bool(ctx.needs_input_grad[1])
+        ctx.save_for_backward(xc if save_x else None, wc, bc, mc, pc)
         ctx.inv_scale = inv_scale
 
         if HAS_TRITON and xc.is_cuda:
@@ -1368,44 +1430,7 @@ class _Inkling2ShortConvK4Fn(Function):
         dyc = dy.contiguous()
         needs_x, needs_w, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
 
-        dx = None
-        if needs_x:
-            if HAS_TRITON and xc.is_cuda:
-                bsz, seq_len, dim = xc.shape
-                dx = torch.empty_like(xc)
-                block_d = 128
-                _short_conv_k4_bwd_dx_kernel[(bsz * seq_len, triton.cdiv(dim, block_d))](
-                    dyc,
-                    wc,
-                    mc if mc is not None else dyc,
-                    pc if pc is not None else dyc,
-                    dx,
-                    seq_len,
-                    dim,
-                    inv_scale,
-                    HAS_MASK=mc is not None,
-                    HAS_POS=pc is not None,
-                    BLOCK_D=block_d,
-                )
-            else:
-                bsz, seq_len, dim = xc.shape
-                g = dyc.float() * inv_scale
-                wf = wc.squeeze(1).float()
-                conv_dx = torch.zeros_like(g)
-                for lag in range(4):
-                    if lag == 0:
-                        g_shift = g
-                    elif seq_len > lag:
-                        g_shift = F.pad(g[:, lag:, :], (0, 0, 0, lag))
-                    else:
-                        continue
-                    if pc is not None and lag > 0:
-                        reach_next = F.pad((pc[lag:] >= lag).to(g.dtype), (0, lag)).view(1, seq_len, 1)
-                        g_shift = g_shift * reach_next
-                    conv_dx = conv_dx + g_shift * wf[:, 3 - lag].view(1, 1, dim)
-                if mc is not None:
-                    conv_dx = conv_dx * mc.to(g.dtype).unsqueeze(-1)
-                dx = (g + conv_dx).to(xc.dtype)
+        dx = _short_conv_k4_bwd_dx_impl(dyc, wc, mc, pc, inv_scale) if needs_x else None
 
         dw = None
         if needs_w:

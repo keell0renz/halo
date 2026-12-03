@@ -16,7 +16,11 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import inkling2_fused_glu
+from halo.env import inkling2_flash_attn_sft, inkling2_fused_glu
+from halo.kernels.inkling2_flash_attention import (
+    HAS_TRITON as _HAS_FLASH_TRITON,
+    inkling2_flash_attn,
+)
 from halo.kernels.inkling2_ops import inkling2_sink_scale_transpose
 
 logger = logging.getLogger(__name__)
@@ -70,6 +74,46 @@ def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, leng
     if window is not None:
         first = torch.maximum(first, index - (window - 1))
     return first
+
+
+def _last_queries(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
+    """``[batch, seq]`` int32, the last query each key reaches (inclusive): the end of its document, or the upper edge
+    of the sliding window where that is earlier."""
+    pos = position_ids.expand(batch, -1)
+    index = torch.arange(length, device=position_ids.device, dtype=torch.int32)
+    is_doc_end = torch.empty((batch, length), device=position_ids.device, dtype=torch.bool)
+    if length > 1:
+        is_doc_end[:, :-1] = pos[:, 1:] == 0
+    is_doc_end[:, -1] = True
+    last = torch.where(is_doc_end, index, length - 1).flip(-1).cummin(dim=-1).values.flip(-1)
+    if window is not None:
+        last = torch.minimum(last, index + (window - 1))
+    return last
+
+
+def doc_window_bounds(
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    window: int | None,
+    batch: int,
+    length: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Cached ``(first_key_idx, last_query_idx, valid_kv_mask)`` per ``(window, batch, length, padding_mask)``."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("flash_bounds", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+
+    first = _first_keys(position_ids, window, batch, length).contiguous()
+    last = _last_queries(position_ids, window, batch, length).contiguous()
+    valid = None if padding_mask is None else padding_mask.bool().to(torch.int32).contiguous()
+    bounds = (first, last, valid)
+    cache[key] = (padding_mask, bounds)
+    return bounds
 
 
 def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
@@ -220,8 +264,36 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
 
-    # On CUDA with fused ops enabled, pack all B rows into a single [1, H, B * L, D] FlexAttention launch + fused sink
-    # scaling/transpose so batch > 1 eliminates B Python-loop launches and 32k avoids [B, H, L, D] FP32 temporaries.
+    # Route all 48 visits (40 sliding + 8 full, B >= 1) directly through 4D document-aware Triton FlashAttention on
+    # CUDA: zero FlexAttention compile, zero .transpose().contiguous() copies, and fused sink normalization.
+    if (
+        _HAS_FLASH_TRITON
+        and query.is_cuda
+        and inkling2_fused_glu()
+        and inkling2_flash_attn_sft()
+        and query.shape[-1] in (32, 64, 128)
+        and query.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        first_key_idx, last_query_idx, valid_kv_mask = doc_window_bounds(
+            position_ids, attention_mask, sliding_window, batch, length
+        )
+        out = inkling2_flash_attn(
+            query,
+            key,
+            value,
+            position_bias,
+            sinks,
+            scaling,
+            sliding_window=sliding_window,
+            first_key_idx=first_key_idx,
+            last_query_idx=last_query_idx,
+            valid_kv_mask=valid_kv_mask,
+            return_bhld=False,
+        )
+        return out, None
+
+    # On CUDA with fused ops enabled (when Triton FlashAttention is disabled), pack all B rows into a single
+    # [1, H, B * L, D] FlexAttention launch + fused sink scaling/transpose.
     if query.is_cuda and inkling2_fused_glu():
         total_len = batch * length
         padding = max(_MIN_ROW_LENGTH - total_len, 0)
@@ -339,6 +411,31 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if (
+        _HAS_FLASH_TRITON
+        and device.type == "cuda"
+        and inkling2_fused_glu()
+        and inkling2_flash_attn_sft()
+        and dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        for call in sorted(calls, key=str):
+            if call.head_dim not in (32, 64, 128):
+                continue
+            seq = 64
+            position_ids = torch.arange(seq, device=device).unsqueeze(0)
+            pad_mask = torch.ones((1, seq), device=device, dtype=torch.int32)
+            for attn_m in (None, pad_mask):
+                q = torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
+                k = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
+                v = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
+                pb = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
+                snk = torch.zeros((1, seq, call.heads), device=device, dtype=dtype).transpose(1, 2).unsqueeze(-1).detach().requires_grad_(True)
+                out, _ = inkling2_relative_flex_attention(
+                    None, q, k, v, attn_m, call.scaling, position_bias=pb, sinks=snk, position_ids=position_ids
+                )
+                out.sum().backward()
+        logger.info(f"Warmed {INKLING2_RELATIVE_FLEX} Triton FlashAttention kernels for {len(calls)} signature(s)")
+        return
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents

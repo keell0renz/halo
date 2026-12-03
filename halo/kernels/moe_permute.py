@@ -127,6 +127,43 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
     return padded_gather_reduce(src, inv_map, weight)
 
 
+@torch.no_grad()
+def weighted_unpermute_bwd(
+    grad_out: torch.Tensor,  # [N_tok, H]
+    expert_out: torch.Tensor,  # [N_sorted, H]
+    weights: torch.Tensor,  # [N_sorted]
+    sorted_token_idx: torch.Tensor,  # [N_sorted]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Direct backward of weighted unpermute returning ``(grad_expert, grad_weights_f32)``."""
+    weights = weights.contiguous()
+    sorted_token_idx = sorted_token_idx.contiguous()
+    if not grad_out.is_cuda:
+        gathered = grad_out.index_select(0, sorted_token_idx)
+        grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
+        grad_weights = (gathered.float() * expert_out.float()).sum(-1)
+        return grad_expert, grad_weights
+    expert_out = expert_out.contiguous()
+    n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
+    if grad_out.stride(-1) != 1:
+        grad_out = grad_out.contiguous()
+    grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
+    grad_weights = torch.empty(n_sorted, device=grad_out.device, dtype=torch.float32)
+    if n_sorted:
+        _weighted_unpermute_bwd_kernel[(n_sorted,)](
+            grad_out,
+            expert_out,
+            weights,
+            sorted_token_idx,
+            grad_expert,
+            grad_weights,
+            hidden,
+            grad_out.stride(0),
+            1,
+            BLOCK_H=_BLOCK_H,
+        )
+    return grad_expert, grad_weights
+
+
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 

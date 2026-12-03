@@ -15,9 +15,16 @@ import torch
 import torch.nn as nn
 from torch.autograd import Function
 
-from halo.env import sm120_triton_grouped_mm
+from halo.env import fused_lowp_grouped_mm, fused_lowp_max_routed_tokens, sm120_triton_grouped_mm
 from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads
-from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
+from halo.kernels.lowp.dequant_triton import (
+    FUSED_DEQUANT_BLOCK,
+    dequantize_bank_triton,
+    fused_lowp_grouped_mm_bwd_dx,
+    fused_lowp_grouped_mm_fwd,
+    supports_fused_dequant,
+    supports_fused_lowp_grouped_mm,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
@@ -139,14 +146,39 @@ class FrozenExpertBank:
 
 
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
-    """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
-    compiles it. A bank on the eager path launches nothing."""
+    """Launch the fused dequant (and SM120+ on-chip lowp grouped_mm) on one expert of each format and ``K`` among
+    ``banks``, so first use never JITs mid-step."""
     warmed = set()
+    warmed_lowp = set()
     for bank in banks:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
             bank.dequantize_linear(0, 1)
+        lowp_var = (bank.quant_format, bank.in_features, bank.out_features)
+        if (
+            fused_lowp_grouped_mm()
+            and lowp_var not in warmed_lowp
+            and supports_fused_lowp_grouped_mm(bank.data, bank.in_features, bank.out_features)
+        ):
+            warmed_lowp.add(lowp_var)
+            dev = bank.data.device
+            d1 = bank.data[:1]
+            s1 = bank.scales[:1]
+            g1 = None if bank.global_scale is None else bank.global_scale[:1]
+            for rows in (16, 64, 160):
+                offs = torch.tensor([rows], device=dev, dtype=torch.int32)
+                a = torch.zeros((rows, bank.in_features), device=dev, dtype=torch.bfloat16)
+                dy = torch.zeros((rows, bank.out_features), device=dev, dtype=torch.bfloat16)
+                _ = fused_lowp_grouped_mm_fwd(a, d1, s1, g1, bank.quant_format, offs)
+                _ = fused_lowp_grouped_mm_bwd_dx(dy, d1, s1, g1, bank.quant_format, offs)
+
+
+def evict_frozen_bank_caches() -> None:
+    """Release all cached BF16 dequantized expert banks to reclaim VRAM on long-context steps."""
+    _loop_bank_cache.clear()
+    _recompute_dequant_cache.clear()
+    _seen_in_current_fwd.clear()
 
 
 def build_frozen_banks(
@@ -188,62 +220,155 @@ def _active_offs_if_safe(mat_a: torch.Tensor, offs: torch.Tensor | None) -> torc
     return None
 
 
+# Empirically measured RTX 6000 PRO crossover where fused on-chip lowp beats uncached dequant+bf16.
+_UNCACHED_FUSED_MAX_ROUTED = {"nvfp4": 2560 * 8, "mxfp8": 5120 * 8}
+
+
+def _can_use_fused_lowp_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, offs: torch.Tensor | None) -> bool:
+    return (
+        fused_lowp_grouped_mm()
+        and offs is not None
+        and mat_a.is_cuda
+        and mat_a.dtype == torch.bfloat16
+        and supports_fused_lowp_grouped_mm(bank.data, bank.in_features, bank.out_features)
+    )
+
+
+def _prefer_fused_uncached(m_rows: int, bank: FrozenExpertBank) -> bool:
+    return m_rows <= _UNCACHED_FUSED_MAX_ROUTED.get(bank.quant_format, 2048 * 8)
+
+
+def _available_vram(device: torch.device) -> int:
+    free_driver, _ = torch.cuda.mem_get_info(device)
+    reserved = torch.cuda.memory_reserved(device)
+    allocated = torch.cuda.memory_allocated(device)
+    return int(free_driver + max(0, reserved - allocated))
+
+
+@torch.no_grad()
+def frozen_bank_mm_fwd(
+    mat_a: torch.Tensor,
+    bank: FrozenExpertBank,
+    offs: torch.Tensor | None,
+    *,
+    allow_cache: bool = True,
+    record_recompute: bool = False,
+) -> torch.Tensor:
+    """Arithmetic-intensity dispatched forward ``mat_a @ W^T`` over a frozen NVFP4/MXFP8 bank."""
+    offs_i32 = None if offs is None else offs.to(torch.int32)
+    m_rows = mat_a.shape[0]
+    key = _bank_cache_key(bank, mat_a.dtype)
+
+    if (not allow_cache or m_rows >= _LOOP_CACHE_MAX_ROUTED_TOKENS) and _loop_bank_cache:
+        _loop_bank_cache.clear()
+        _seen_in_current_fwd.clear()
+
+    can_fused = _can_use_fused_lowp_mm(mat_a, bank, offs_i32)
+    lowp_cutoff = fused_lowp_max_routed_tokens()
+    if can_fused and m_rows <= lowp_cutoff:
+        assert offs_i32 is not None
+        return fused_lowp_grouped_mm_fwd(mat_a, bank.data, bank.scales, bank.global_scale, bank.quant_format, offs_i32)
+
+    in_seq_band = allow_cache and 512 <= m_rows < _LOOP_CACHE_MAX_ROUTED_TOKENS
+    weight_ekn = _loop_bank_cache.get(key) if in_seq_band else None
+    if weight_ekn is not None:
+        return fast_grouped_mm(mat_a, weight_ekn, offs=offs_i32)
+
+    is_cuda = in_seq_band and mat_a.is_cuda and mat_a.device.type == "cuda"
+    is_loop_repeat = is_cuda and key in _seen_in_current_fwd
+    if is_cuda:
+        avail = _available_vram(mat_a.device)
+        # Cache all 12 looped core layers (3x/step) when >=20 GiB free; also cache non-looped layers on <=4k steps
+        # when >=28 GiB free so 2k×1 and 4k×1 run zero dequants after step 1.
+        should_cache = (is_loop_repeat and avail > 20 * (1024**3)) or (
+            m_rows <= 4096 * 8 and avail > 28 * (1024**3)
+        )
+        if should_cache:
+            weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+            _loop_bank_cache[key] = weight_ekn
+            return fast_grouped_mm(mat_a, weight_ekn, offs=offs_i32)
+        _seen_in_current_fwd.add(key)
+
+    if can_fused and _prefer_fused_uncached(m_rows, bank):
+        assert offs_i32 is not None
+        return fused_lowp_grouped_mm_fwd(mat_a, bank.data, bank.scales, bank.global_scale, bank.quant_format, offs_i32)
+
+    active_offs = _active_offs_if_safe(mat_a, offs_i32)
+    weight_ekn = bank.dequantize_linear(active_offs=active_offs).to(mat_a.dtype).transpose(1, 2)
+    if record_recompute:
+        if m_rows < _RECOMPUTE_CACHE_MAX_ROUTED_TOKENS:
+            _recompute_dequant_cache.append((key, weight_ekn))
+            if len(_recompute_dequant_cache) > 2:
+                _recompute_dequant_cache.pop(0)
+        elif _recompute_dequant_cache:
+            _recompute_dequant_cache.clear()
+    return fast_grouped_mm(mat_a, weight_ekn, offs=offs_i32)
+
+
+@torch.no_grad()
+def frozen_bank_mm_bwd_dx(
+    grad_output: torch.Tensor,
+    bank: FrozenExpertBank,
+    offs: torch.Tensor | None,
+) -> torch.Tensor:
+    """Arithmetic-intensity dispatched backward ``grad_output @ W`` over a frozen NVFP4/MXFP8 bank."""
+    if _seen_in_current_fwd:
+        _seen_in_current_fwd.clear()
+    offs_i32 = None if offs is None else offs.to(torch.int32)
+    if any(s == 0 for s in grad_output.stride()):
+        if grad_output.numel() == 0:
+            grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
+        else:
+            grad_output = grad_output.contiguous()
+
+    can_fused = _can_use_fused_lowp_mm(grad_output, bank, offs_i32)
+    lowp_cutoff = fused_lowp_max_routed_tokens()
+    if can_fused and grad_output.shape[0] <= lowp_cutoff:
+        assert offs_i32 is not None
+        return fused_lowp_grouped_mm_bwd_dx(
+            grad_output, bank.data, bank.scales, bank.global_scale, bank.quant_format, offs_i32
+        )
+
+    key = _bank_cache_key(bank, grad_output.dtype)
+    weight = _loop_bank_cache.get(key)
+    if weight is None:
+        for idx in range(len(_recompute_dequant_cache) - 1, -1, -1):
+            if _recompute_dequant_cache[idx][0] == key:
+                weight = _recompute_dequant_cache.pop(idx)[1]
+                break
+    if weight is not None:
+        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs_i32, needs_a=True, needs_b=False)
+        assert grad_a is not None
+        return grad_a
+
+    if can_fused and _prefer_fused_uncached(grad_output.shape[0], bank):
+        assert offs_i32 is not None
+        return fused_lowp_grouped_mm_bwd_dx(
+            grad_output, bank.data, bank.scales, bank.global_scale, bank.quant_format, offs_i32
+        )
+
+    active_offs = _active_offs_if_safe(grad_output, offs_i32)
+    weight = bank.dequantize_linear(active_offs=active_offs).to(grad_output.dtype).transpose(1, 2)
+    grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs_i32, needs_a=True, needs_b=False)
+    assert grad_a is not None
+    return grad_a
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
-        offs = None if offs is None else offs.to(torch.int32)
+        offs_i32 = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
-        ctx.save_for_backward(offs)
+        ctx.save_for_backward(offs_i32)
         grad_on = torch.is_grad_enabled() and mat_a.requires_grad
-        m_rows = mat_a.shape[0]
-        key = _bank_cache_key(bank, mat_a.dtype)
-
-        if m_rows >= _LOOP_CACHE_MAX_ROUTED_TOKENS and _loop_bank_cache:
-            _loop_bank_cache.clear()
-            _seen_in_current_fwd.clear()
-
-        in_seq_band = 512 <= m_rows < _LOOP_CACHE_MAX_ROUTED_TOKENS
-        weight_ekn = _loop_bank_cache.get(key) if in_seq_band else None
-        if weight_ekn is None:
-            is_loop_repeat = (
-                in_seq_band
-                and mat_a.is_cuda
-                and mat_a.device.type == "cuda"
-                and key in _seen_in_current_fwd
-            )
-            if is_loop_repeat and torch.cuda.mem_get_info(mat_a.device)[0] > _LOOP_CACHE_MIN_FREE_BYTES:
-                weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
-                _loop_bank_cache[key] = weight_ekn
-            else:
-                if in_seq_band and mat_a.is_cuda and mat_a.device.type == "cuda":
-                    _seen_in_current_fwd.add(key)
-                active_offs = _active_offs_if_safe(mat_a, offs)
-                weight_ekn = bank.dequantize_linear(active_offs=active_offs).to(mat_a.dtype).transpose(1, 2)
-                if grad_on:
-                    if m_rows < _RECOMPUTE_CACHE_MAX_ROUTED_TOKENS:
-                        _recompute_dequant_cache.append((key, weight_ekn))
-                        if len(_recompute_dequant_cache) > 2:
-                            _recompute_dequant_cache.pop(0)
-                    elif _recompute_dequant_cache:
-                        _recompute_dequant_cache.clear()
-        return fast_grouped_mm(mat_a, weight_ekn, offs=offs)
+        return frozen_bank_mm_fwd(mat_a, bank, offs_i32, allow_cache=True, record_recompute=grad_on)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        if _seen_in_current_fwd:
-            _seen_in_current_fwd.clear()
         (offs,) = ctx.saved_tensors
-        key = _bank_cache_key(ctx.bank, grad_output.dtype)
-        weight = _loop_bank_cache.get(key)
-        if weight is None:
-            for idx in range(len(_recompute_dequant_cache) - 1, -1, -1):
-                if _recompute_dequant_cache[idx][0] == key:
-                    weight = _recompute_dequant_cache.pop(idx)[1]
-                    break
-        if weight is None:
-            active_offs = _active_offs_if_safe(grad_output, offs)
-            weight = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        grad_a = frozen_bank_mm_bwd_dx(grad_output, ctx.bank, offs)
         return grad_a, None, None
 
 

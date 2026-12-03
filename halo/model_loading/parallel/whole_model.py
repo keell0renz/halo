@@ -200,6 +200,8 @@ def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> Non
     banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
     join and raises on every rank."""
     if get_global_world_size() <= 1:
+        if torch.cuda.is_available():
+            warm_inkling2_relative_flex_kernels(model, dtype=dtype)
         warm_inkling2_glu_kernels(model, dtype=dtype)
         warm_inkling2_ops_kernels(model, dtype=dtype)
         _warm_frozen_bank_kernels(model)

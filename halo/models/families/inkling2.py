@@ -26,6 +26,7 @@ from halo.kernels.inkling2_ops import (
     inkling2_short_conv_k4,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_lora_spine import can_use_exact_lora_spine, run_exact_lora_spine
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -718,6 +719,38 @@ def _loop_text_model_forward(upstream):
                 "sliding_attention": inkling2_loop_modeling.create_sliding_window_causal_mask(**mask_kwargs),
                 "linear_attention": inkling2_loop_modeling.create_recurrent_attention_mask(**mask_kwargs),
             }
+        if can_use_exact_lora_spine(self, cache, use_cache, kwargs):
+            doc_pos = None
+            if position_ids is not None and position_ids.dim() == 2:
+                if position_ids.shape[0] != 1:
+                    if _has_restart(position_ids):
+                        raise ValueError(
+                            f"position_ids of shape {tuple(position_ids.shape)} restart inside a row: the short "
+                            "convolutions stop their taps at document starts on one [1, N] row only; packed documents "
+                            "run as one [1, N] row."
+                        )
+                else:
+                    taps = crossing_taps(position_ids, 4)
+                    if taps and inputs_embeds.shape[0] != 1:
+                        raise ValueError(
+                            f"A batch of {inputs_embeds.shape[0]} rows shares one position_ids row that restarts; "
+                            "packed documents run as one [1, N] row."
+                        )
+                    if taps:
+                        doc_pos = position_ids[0]
+            last_hidden = run_exact_lora_spine(
+                self,
+                inputs_embeds,
+                causal_mask_mapping,
+                position_ids,
+                causal_mask_mapping["linear_attention"],
+                doc_pos,
+            )
+            return inkling2_loop_modeling.MoeModelOutputWithPast(
+                last_hidden_state=last_hidden,
+                cache=None,
+            )
+
         relative_distance_mapping = {
             "full_attention": inkling2_loop_modeling.get_relative_distance(inputs_embeds, None, is_sliding=False),
             "sliding_attention": inkling2_loop_modeling.get_relative_distance(inputs_embeds, None, is_sliding=True),

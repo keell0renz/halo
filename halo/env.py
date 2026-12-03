@@ -218,6 +218,27 @@ def inkling2_fused_glu() -> bool:
     return env_flag("HALO_INKLING2_FUSED_GLU", True)
 
 
+def inkling2_exact_loop_spine() -> bool:
+    """Whether Inkling-2-Mini attention-LoRA SFT uses the VRAM-adaptive zero-recompute 48-visit spine."""
+    return env_flag("HALO_INKLING2_EXACT_LOOP_SPINE", True)
+
+
+def inkling2_flash_attn_sft() -> bool:
+    """Whether Inkling 2's CUDA attention routes all sliding and full visits through Triton RPB FlashAttention."""
+    return env_flag("HALO_INKLING2_FLASH_ATTN", True)
+
+
+def fused_lowp_grouped_mm() -> bool:
+    """Whether SM120+ frozen NVFP4/MXFP8 expert GEMMs dispatch small/uncached calls through fused on-chip Triton."""
+    return env_flag("HALO_FUSED_LOWP_GROUPED_MM", True)
+
+
+def fused_lowp_max_routed_tokens() -> int:
+    """Maximum total routed tokens (``N_tok * top_k``) for which looped layers prefer fused on-chip lowp GEMM over
+    cached BF16 ``grouped_mm``."""
+    return env_non_negative_int("HALO_FUSED_LOWP_MAX_ROUTED_TOKENS", 1024 * 8)
+
+
 def sm120_triton_grouped_mm() -> bool:
     """Whether SM120+ GPUs dispatch ragged ``grouped_mm`` through the 1-launch persistent Triton kernel."""
     return env_flag("HALO_SM120_TRITON_GROUPED_MM", True)
