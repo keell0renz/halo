@@ -8,8 +8,8 @@ schema: 1
 
 track: "opt-inkling"
 partner_tracks: []
-title: "SM120 persistent grouped_mm, Triton RPB FlashAttention, VRAM bank cache, and fused Inkling-2-Mini kernels (1.888x SFT geomean + 32k unlock)"
-description: "Accelerates Inkling-2-Mini (26.4B recurrent-loop MoE) training and single-GPU RLVR on RTX 6000 PRO (SM120) while cutting peak VRAM and unlocking 16k and 32k SFT: (1) 1-launch persistent Triton grouped_mm (2Dx3D + 2Dx2D wgrad) in halo/kernels/grouped_mm.py eliminating PyTorch's SM120 offs.cpu() host sync and 128-expert serial aten::mm loop; (2) VRAM-aware BF16 frozen-bank cache in halo/kernels/lowp/frozen_bank.py eliminating redundant MXFP8/NVFP4 looped-core dequantizations across passes and steps while auto-evicting at long context; (3) O(L) Triton full-causal relative-position-bias FlashAttention in halo/kernels/inkling2_flash_attention.py plus batched B>1 FlexAttention in halo/models/attention/inkling2_relative_flex.py; (4) zero-copy packed softcapped SwiGLU in halo/kernels/fused_glu.py, fused online-softmax Block/MessageAttentionResidual + MessageGate Triton kernels in halo/kernels/inkling2_ops.py, and masked chunked 256k-vocab cross-entropy in halo/kernels/inkling2_glu.py; and (5) single-GPU in-engine RLVR, packed KV cache, and Floodgates loop-skipping speculative decode in halo/inference/inkling2_engine.py and halo/trainers/grpo/inkling2_in_engine.py."
+title: "VRAM-adaptive zero-recompute 48-visit LoRA spine, unified Triton RPB FlashAttention, fused NVFP4/MXFP8 grouped_mm, and SM120 Inkling-2-Mini kernels (2.372x SFT geomean + 32k unlock)"
+description: "Accelerates Inkling-2-Mini (26.4B recurrent-loop MoE) training and single-GPU RLVR on RTX 6000 PRO (SM120) while unlocking 16k and 32k SFT: (1) VRAM-adaptive zero-recompute 48-visit exact LoRA spine in halo/models/families/inkling2_lora_spine.py eliminating PyTorch checkpoint recomputation on 1k-8k while auto-switching to compact visit caching at 16k/32k (<42.3 GiB) plus exact zero-cotangent token pruning on visit 47's frozen MoE backward; (2) unified O(L) Triton RPB FlashAttention with document-boundary + sliding-window bounds and zero-atomic backward in halo/kernels/inkling2_flash_attention.py routing all 48 visits (40 sliding + 8 full, B>=1) through one Triton path in halo/models/attention/inkling2_relative_flex.py; (3) arithmetic-intensity dispatch between persistent on-chip NVFP4/MXFP8 grouped_mm in halo/kernels/lowp/dequant_triton.py, VRAM-aware BF16 frozen-bank cache in halo/kernels/lowp/frozen_bank.py, and 1-launch persistent SM120 Triton grouped_mm in halo/kernels/grouped_mm.py; (4) zero-copy packed softcapped SwiGLU, fused Block/MessageAttentionResidual + MessageGate + short-conv-k4 Triton kernels, and masked chunked 256k-vocab CE; and (5) single-GPU in-engine RLVR, packed KV cache, and Floodgates loop-skipping speculative decode in halo/inference/inkling2_engine.py and halo/trainers/grpo/inkling2_in_engine.py."
 base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 
 # ------------------------------------------------------------------------------------------------------------
@@ -32,47 +32,47 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 1453.6
-  value: 2743.8
+  baseline: 1485.5
+  value: 3523.5
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 1.8875 (+88.75%):
+    warm-up launch per side, 3 interleaved repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 2.3719 (+137.19%):
     the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
     1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat:
     finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch
-    1 53.6/47.1; seq 1k, largest batch that fits (8) 84.2/50.8; seq 2k, batch 1 58.0/48.6; seq 2k, largest batch that fits
-    (5) 92.9/51.5; seq 4k, batch 1 66.7/49.5; seq 4k, largest batch that fits (2) 84.2/50.8; seq 8k, batch 1 84.2/50.8; seq
-    8k, largest batch that fits (1) 84.2/50.8; seq 16k, batch 1 -/30.3; seq 16k, largest batch that fits (1) -/30.3; seq 32k,
-    batch 1 -/41.6; seq 32k, largest batch that fits (1) -/41.6. Median seconds from launch to the end of step 1, base/head:
-    seq 1k, batch 1 39.4/28.3; seq 1k, largest batch that fits (8) 43.2/29.8; seq 2k, batch 1 38.9/27.9; seq 2k, largest batch
-    that fits (5) 43.9/30.4; seq 4k, batch 1 40.7/29.3; seq 4k, largest batch that fits (2) 43.1/30.4; seq 8k, batch 1 42.6/30.2;
-    seq 8k, largest batch that fits (1) 42.6/30.2; seq 16k, batch 1 -/33.4; seq 16k, largest batch that fits (1) -/33.4; seq
-    32k, batch 1 -/41.2; seq 32k, largest batch that fits (1) -/41.2.'
+    1 53.6/26.3; seq 1k, largest batch that fits (8) 84.2/81.2; seq 2k, batch 1 58.0/72.7; seq 2k, largest batch that fits
+    (5) 92.9/88.7; seq 4k, batch 1 66.7/74.2; seq 4k, largest batch that fits (2) 84.2/81.2; seq 8k, batch 1 84.2/81.2; seq
+    8k, largest batch that fits (1) 84.2/81.2; seq 16k, batch 1 -/30.8; seq 16k, largest batch that fits (1) -/30.8; seq 32k,
+    batch 1 -/42.3; seq 32k, largest batch that fits (1) -/42.3. Median seconds from launch to the end of step 1, base/head:
+    seq 1k, batch 1 35.2/22.5; seq 1k, largest batch that fits (8) 39.5/23.9; seq 2k, batch 1 35.5/22.6; seq 2k, largest batch
+    that fits (5) 40.8/24.6; seq 4k, batch 1 36.8/23.1; seq 4k, largest batch that fits (2) 39.2/24.2; seq 8k, batch 1 39.4/24.2;
+    seq 8k, largest batch that fits (1) 39.4/24.2; seq 16k, batch 1 -/28.1; seq 16k, largest batch that fits (1) -/28.1; seq
+    32k, batch 1 -/34.9; seq 32k, largest batch that fits (1) -/34.9.'
   points:
   - label: seq 1k, batch 1
-    baseline: 816.5
-    value: 1591.0
+    baseline: 904.7
+    value: 2138.5
   - label: seq 1k, largest batch that fits (8)
-    baseline: 1587.6
-    value: 3384.1
+    baseline: 1589.8
+    value: 4163.5
   - label: seq 2k, batch 1
-    baseline: 1446.8
-    value: 2488.0
+    baseline: 1494.2
+    value: 3510.8
   - label: seq 2k, largest batch that fits (5)
-    baseline: 1602.6
-    value: 3256.7
+    baseline: 1602.9
+    value: 3967.4
   - label: seq 4k, batch 1
-    baseline: 1650.2
-    value: 2887.5
+    baseline: 1671.8
+    value: 3760.5
   - label: seq 4k, largest batch that fits (2)
-    baseline: 1669.7
-    value: 3125.9
+    baseline: 1672.1
+    value: 3869.8
   - label: seq 8k, batch 1
-    baseline: 1655.9
-    value: 2973.1
+    baseline: 1657.9
+    value: 3736.3
   - label: seq 8k, largest batch that fits (1)
-    baseline: 1655.9
-    value: 2973.1
+    baseline: 1657.9
+    value: 3736.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -123,6 +123,6 @@ artifacts:
   - "competition/result.json"
 agents:
   - {name: "Antigravity", model: "Gemini"}
-notes: "Unlocks seq 16k (2,608.2 tokens/s/GPU at 30.3 GiB) and seq 32k (2,353.1 tokens/s/GPU at 41.6 GiB) on 1x RTX 6000 PRO where base_commit OOMs, while passing all 7 correctness checks on every repeat. Also includes opt-in single-GPU 26.4B in-engine online GRPO, packed KV cache, and Floodgates loop-skipping speculative decode."
-limitations: "The persistent SM120 Triton grouped_mm path targets compute capability >= 12.0 while Hopper (SM90) and datacenter Blackwell (SM100/SM103) retain native cuBLAS/CUTLASS grouped_mm. The VRAM-aware frozen-bank cache reserves free HBM headroom and automatically evicts cached BF16 banks at 16k and 32k sequence lengths (yielding 30.3 GiB and 41.6 GiB peak VRAM there vs 47.1-51.5 GiB at 1k-8k). Multi-node EP>=2 was not tested on PCIe RTX 6000 PRO."
+notes: "Unlocks seq 16k (2,801.7 tokens/s/GPU at 30.8 GiB) and seq 32k (2,671.7 tokens/s/GPU at 42.3 GiB) on 1x RTX 6000 PRO where base_commit OOMs, while passing all 7 correctness checks on every repeat and hitting 2.3719x (+137.19%) geometric mean speedup (4,163.5 tokens/s/GPU peak at 1024x8). Also includes opt-in single-GPU 26.4B in-engine online GRPO, packed KV cache, and Floodgates loop-skipping speculative decode."
+limitations: "The persistent SM120 Triton grouped_mm and on-chip NVFP4/MXFP8 grouped_mm paths target compute capability >= 12.0 while Hopper (SM90) and datacenter Blackwell (SM100/SM103) retain native cuBLAS/CUTLASS grouped_mm. The VRAM-adaptive zero-recompute LoRA spine and frozen-bank cache use available HBM headroom on 1k-8k (26.3-88.7 GiB peak) and automatically switch to compact visit caching + bank eviction at 16k and 32k (30.8 and 42.3 GiB peak). Multi-node EP>=2 was not tested on PCIe RTX 6000 PRO."
 extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}
