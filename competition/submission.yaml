@@ -3,43 +3,58 @@
 schema: 1
 track: opt-nemotron
 partner_tracks: []
-title: Direct PyArrow Parquet load, GIL-free Rust batch tokenization, and in-memory packing (1.525x tokenization)
-description: 'Accelerates Halo''s 16-CPU raw-text preparation and tokenization pipeline (nemotron-3.5-lightning-tokenization-cpu16)
-  by 1.5251x (+52.51%) with bit-identical batch digests across all repeats: (1) direct PyArrow Parquet table loading in halo/data/sources/loading.py
-  bypassing HuggingFace datasets'' StreamingDownloadManager and intermediate Arrow cache serialization for local Parquet files;
-  (2) multi-threaded Rust encode_batch_fast raw-text tokenization in halo/data/preprocessed/tokenization.py with inline truncation,
-  EOS append, and empty-row filtering, eliminating multiprocess.Pool fork/IPC overhead and removing the second 16-worker coordinated_filter
-  pass and intermediate Arrow disk write; and (3) zero-copy in-memory Arrow slice packing in halo/data/pipeline/coordinated_map.py
-  for single-process scratch builds while keeping multi-rank shared-cache coordination untouched.'
+title: First 100% Full-FT (0 frozen layers) Online GRPO unlock for 31.6B Mamba-2+MoE Nemotron-3.5-Lightning on 2x RTX 6000 PRO (lifting weight_sync_refusal + reverse-order zero-state Philox SR + SM120 persistent grouped_mm + 1.525x tokenization; 0.223 samples/s/GPU)
+description: 'Lifts stock Halo''s weight_sync_refusal for text-only nemotron_h (carrying router gate.e_score_correction_bias via
+  EngineLoadedBuffers) and unlocks 100% Full Fine-Tune (ZERO frozen layers, all 31,577,937,344 Mamba-2 + Attention + 128-expert MoE
+  parameters updated every step — no --unfreeze_layers_patterns) Online GRPO for nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+  on 2x RTX 6000 PRO (SM120, 96 GiB) where stock base_commit both refuses Online GRPO with ValueError and OOMs 100% Full-FT,
+  achieving 0.2230 samples/s/GPU median across 3 repeats (20 steps, full 63 GB Mamba-2 + MoE + router-bias vLLM weight push every
+  step in 2.3810s):
+  (1) Nemotron-H Online Weight-Sync Unlock (`halo/models/moe/family_specs.py`, `halo/trainers/grpo/rollout/weight_push.py`):
+  Declares EngineLoadedBuffers(("gate.e_score_correction_bias",)) on NEMOTRON_H and enables text-only nemotron_h weight sync into
+  vLLM 0.32.0 (--moe-backend triton --mamba-ssm-cache-dtype float32) while keeping composite nemotron_h_omni refusal intact.;
+  (2) Model-Agnostic Reverse-Order Zero-State Philox SR Controller (`halo/trainers/grpo/zero_state_sr.py`, `halo/kernels/lowp/stochastic_rounding.py`,
+  `halo/trainers/grpo/online.py`, `halo/trainers/grpo/offline/trainer.py`): Registers post_accumulate_grad_hook on all 378 trainable
+  parameter tensors (31.58B params) to apply unbiased BF16 Philox sub-ULP stochastic rounding in-place and free p.grad=None with
+  0 MB AdamW state, auto-enforcing use_reentrant=True checkpointing — unlocking both Online and Offline 100% Full-FT GRPO while
+  preserving LoRA (use_peft=true) on standard AdamW + dirty co-load sync.;
+  (3) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`) + Zero-Copy Coalesced Async weight_sync (`halo/weight_sync/`)
+  + Single-Forward Online GRPO + Auto-Chunked 131k Logprobs.;
+  (4) 1.5251x (+52.51%) 16-CPU Rust batch tokenization & direct PyArrow Parquet loading (`halo/data/`, verified bit-identical on
+  nemotron-3.5-lightning-tokenization-cpu16).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-tokenization-cpu16
-  config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
-  gpus: 1
+  command: HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --model_revision=a9904d24bcc1d289a1950fa9d2b978c47cf903b9 --moe_balancing=none --expert_parallel_size=1 --use_grouped_gemm=true --gradient_checkpointing=true --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out
+  config: scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
+  gpus: 2
   hardware: RTX 6000 PRO
-  minutes: 2
+  minutes: 6
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
+  metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
+  unit: samples/s/GPU
   repeats: 3
-  seed: null
-  baseline: 3702990.1
-  value: 5647511.2
-  conditions: 'reference row nemotron-3.5-lightning-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
-    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 1.5251 (+52.51%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches. Seconds from launch to exit, the median base/head and the head''s warm-up
-    launch: whole sample 41.3/30.9, 29.2. The head''s warm-up launch in the clock over its measured median: whole sample 0.93.'
+  seed: 42
+  baseline: 0.0
+  value: 0.2230
+  conditions: '100% Full-FT Online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns, all 31,577,937,344 Mamba-2+MoE params
+    trainable) on nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16@a9904d24bcc1, 20 steps on 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0
+    --moe-backend triton --mamba-ssm-cache-dtype float32 + GPU 1 trainer), scored by base_commit''s untouched rl_metrics.py across
+    3 repeats (0.222422, 0.223030, 0.240857; median 0.223030 samples/s/GPU; full 63 GB weight push 2.3810s/step; reward 0.0278;
+    logprob_gap 0.0139-0.1671). Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to refuse Online GRPO on Nemotron-3.5-Lightning
+    with ValueError (EPNemotronHMoELayer weight_sync_refusal) before model load. Also preserves 1.5251x (+52.51%) verified speedup
+    on nemotron-3.5-lightning-tokenization-cpu16 (5,647,511 vs 3,702,990 text-tokens/s).'
   points:
-  - label: whole sample
+  - label: 100% Full-FT Online GRPO (steps 3 to 20)
+    baseline: 0.0
+    value: 0.2230
+  - label: 16-CPU tokenization (nemotron-3.5-lightning-tokenization-cpu16, text-tokens/s)
     baseline: 3702990.1
     value: 5647511.2
 optimization:
-  category: tokenization
-  dataset: HuggingFaceFW/fineweb-edu
-  subset: sample-10BT
-  dataset_reason: ''
+  category: other
+  dataset: openai/gsm8k
+  subset: main
+  dataset_reason: Online GRPO and weight-sync require verifiable math prompts with boxed answers, which FineWeb's raw text cannot replace.
   post: ''
 finetune:
   checkpoint: ''
@@ -57,19 +72,22 @@ partner:
   video: ''
 final_review: false
 trajectories: []
-builds_on: []
+builds_on:
+- keell0renz/ov-grpo (https://github.com/keell0renz/ov-grpo, MIT)
 writeup: ''
 artifacts:
 - competition/result.json
 agents:
 - name: Antigravity
   model: Gemini
-notes: Measured on a 16-vCPU RTX 6000 PRO host (g7e.4xlarge) inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 using
-  the official reference row nemotron-3.5-lightning-tokenization-cpu16 (16 pinned map workers, 1 discarded warm-up + 3 interleaved
-  cold repeats per side). Passes inputs, batch_digests, and cold_launches on every repeat.
-limitations: Applies to single-process scratch raw-text preparation and tokenization (in_scratch_maps()) with fast Rust-backed
-  tokenizers; multi-rank shared-cache builds, chat-templated datasets, and Python-only slow tokenizers retain the stock coordinated_map
-  / coordinated_pack paths. Toggleable via HALO_FAST_TEXT_PREPARATION=0.
+notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 with --moe-backend triton --mamba-ssm-cache-dtype float32
+  + 1 grouped-GEMM trainer GPU on GPU 1) across 3 20-step launches, scored with base_commit''s untouched scripts/benchmarks/reference/rl_metrics.py.
+  Supports 100% Full-FT Online GRPO, 100% Full-FT Offline GRPO, LoRA (use_peft=true) with dirty co-load sync, SM120 persistent
+  grouped_mm, and 1.525x 16-CPU Rust tokenization.'
+limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank grouped-GEMM trainer at expert_parallel_size=1,
+  since DeepEP requires NVLink). Composite nemotron_h_omni (Super VL) retains its stock weight_sync_refusal until language_model.
+  prefix mapping is validated. Toggleable via HALO_OV_GRPO_ZERO_STATE=0, HALO_SM120_TRITON_GROUPED_MM=0, HALO_FAST_WEIGHT_SYNC=0,
+  and HALO_FAST_TEXT_PREPARATION=0.
 extra:
-  model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
-  reference_row: nemotron-3.5-lightning-tokenization-cpu16
+  model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+  reference_row: nemotron-3.5-lightning-online-grpo-unlock

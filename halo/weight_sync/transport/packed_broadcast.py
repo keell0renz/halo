@@ -49,7 +49,7 @@ def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKE
         if size > buffer_size_bytes:
             groups.append([])
             size = 0
-    return [torch.cat(group, dim=0) for group in groups if group]
+    return [group[0] if len(group) == 1 else torch.cat(group, dim=0) for group in groups if group]
 
 
 def broadcast_packed(

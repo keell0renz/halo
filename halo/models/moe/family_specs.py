@@ -62,7 +62,7 @@ class EngineLoadedBuffers:
     without it."""
 
     attrs: tuple[str, ...]
-    config_flag: str
+    config_flag: str | None = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +386,7 @@ NEMOTRON_H = MoEFamilySpec(
     model_types=("nemotron_h", "nemotron_h_omni"),
     expert_layout=ExpertLayout(ExpertLayoutKind.SEPARATE_MLP),
     balancing_slot=_E_SCORE_CORRECTION_BIAS,
+    engine_loaded_buffers=EngineLoadedBuffers(("gate.e_score_correction_bias",)),
     exports_source_config_schema=True,
     shared_expert_attrs=("shared_experts",),
     text_only_layout=CompositeTextLayout(

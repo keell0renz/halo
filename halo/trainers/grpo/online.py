@@ -14,6 +14,7 @@ from trl import GRPOTrainer
 
 from halo.configs.grpo import EarlyStopConfig, RLRRConfig
 from halo.diagnostics.phase_timers import Phase
+from halo.env import online_grpo_auto_chunked_logprobs, online_grpo_auto_fuse_pass
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -22,6 +23,7 @@ from halo.trainers.grpo.early_stop import SAMPLING_LOGP_GAP_KEY, build_early_sto
 from halo.trainers.grpo.grpo_rules import (
     reject_conflicting_advantage_hooks,
     reject_tool_calling_loop,
+    reject_unhonored_trl_options,
     reject_unshared_rollout_func,
     require_vllm_server_mode,
 )
@@ -42,7 +44,7 @@ from halo.trainers.grpo.objective.loss_inputs import (
 )
 from halo.trainers.grpo.objective.relative_rewards import rlrr_advantages_grouped
 from halo.trainers.grpo.on_policy import GenerationRoundMixin, OnPolicyGRPOInitMixin
-from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin
+from halo.trainers.grpo.online_loss_forward import OnlineLossForwardMixin, online_loss_forward_blocker
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin
 from halo.trainers.grpo.rollout.push_parity import verify_first_push_parity
@@ -53,6 +55,7 @@ from halo.trainers.grpo.rounds.packed_rules import PACKED_KNOB
 from halo.trainers.grpo.rounds.rank_balance import RankBalancedRoundMixin
 from halo.trainers.grpo.rounds.row_order import reject_trainer_refusal
 from halo.trainers.grpo.row_span_stash import RowSpanStashMixin
+from halo.trainers.grpo.zero_state_sr import ZeroStatePhiloxSRController, should_enable_zero_state_sr
 from halo.trainers.metrics.token_metrics import effective_loss_mask
 from halo.trainers.metrics.world_metrics import world_sums
 
@@ -90,6 +93,7 @@ class DistributedOnlineGRPOTrainer(
     _use_maxrl: bool = False
 
     def __init__(self, *args, **kwargs):
+        explicit_chunked = "use_chunked_grpo_logprobs" in kwargs
         self._use_chunked_grpo_logprobs = kwargs.pop("use_chunked_grpo_logprobs", False)
         self._log_phase_times = kwargs.pop("log_phase_times", False)
         self._packed_microbatch_tokens = kwargs.pop("packed_microbatch_tokens", None)
@@ -132,12 +136,48 @@ class DistributedOnlineGRPOTrainer(
             )
 
         self.pad_token_id = self._tokenizer.pad_token_id
+        if not explicit_chunked and not self._use_chunked_grpo_logprobs:
+            self._maybe_auto_enable_chunked_logprobs(args, kwargs)
         self._finish_on_policy_init()
         self._configure_phase_timers()
         self._configure_row_span_stash()
         self._configure_packed_microbatches()
         self._configure_rank_balance()
         self._configure_loss_forward_weights()
+        self._zero_state_sr: ZeroStatePhiloxSRController | None = None
+        if (
+            not self._requests_loss_forward_weights
+            and online_grpo_auto_fuse_pass()
+            and torch.cuda.is_available()
+            and online_loss_forward_blocker(
+                runs_pass=self._is_correction,
+                num_iterations=self.num_iterations,
+                misaligned_accumulation=self._misaligned_accumulation,
+                balance_token_mass=self._balance_token_mass,
+            )
+            is None
+        ):
+            self._adopt_loss_forward_weights(None)
+
+    def _maybe_auto_enable_chunked_logprobs(self, ctor_args: tuple, ctor_kwargs: dict) -> None:
+        if not (online_grpo_auto_chunked_logprobs() and torch.cuda.is_available()):
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        head = unwrapped.get_output_embeddings()
+        if head is None or getattr(head, "weight", None) is None or head.weight.shape[0] < 65536:
+            return
+        try:
+            reject_unhonored_trl_options(
+                self.args,
+                use_chunked_grpo_logprobs=True,
+                needs_custom_dataloader=self._needs_custom_dataloader(),
+                args=ctor_args,
+                kwargs=ctor_kwargs,
+            )
+            self._resolve_output_embedding(unwrapped)
+        except Exception:
+            return
+        self._use_chunked_grpo_logprobs = True
 
     @staticmethod
     def sums_sequence_logratio(grpo_args) -> bool:
@@ -229,6 +269,49 @@ class DistributedOnlineGRPOTrainer(
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
         return self._broadcast_object_from_tp_leader(result)
+
+    def create_optimizer(self):
+        """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if should_enable_zero_state_sr(unwrapped):
+            unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
+            # PyTorch non-reentrant checkpointing defers AccumulateGrad (and post_accumulate_grad_hook) across blocks,
+            # defeating reverse-order O(1)-layer gradient freeing; switch to reentrant checkpointing automatically.
+            if getattr(self.args, "gradient_checkpointing", False):
+                self.args.gradient_checkpointing_kwargs = {
+                    **(getattr(self.args, "gradient_checkpointing_kwargs", None) or {}),
+                    "use_reentrant": True,
+                }
+                if hasattr(unwrapped, "gradient_checkpointing_enable"):
+                    unwrapped.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs
+                    )
+            dev = next(unwrapped.parameters()).device
+            dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
+            self._zero_state_dummy_param = dummy
+            self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+            if self._zero_state_sr is None:
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
+            if is_global_main_process():
+                logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+            return self.optimizer
+        return super().create_optimizer()
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        """Engage model-agnostic reverse-order Philox SR when 100% Full-FT would OOM AdamW on <=120 GiB GPUs."""
+        if self._zero_state_sr is None:
+            unwrapped = self.accelerator.unwrap_model(model)
+            if should_enable_zero_state_sr(unwrapped):
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
+        if self._zero_state_sr is not None:
+            grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
+            lr_zero = (float(getattr(self.args, "learning_rate", 1e-6)) * 10.0) / float(grad_accum)
+            self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
+            try:
+                return super().training_step(model, inputs, num_items_in_batch)
+            finally:
+                self._zero_state_sr.end_step()
+        return super().training_step(model, inputs, num_items_in_batch)
 
     def _calculate_rewards(self, *args, **kwargs):
         """Stash TRL's gathered per-function rewards, so the advantage hooks see the full group set."""

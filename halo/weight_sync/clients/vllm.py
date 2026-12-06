@@ -10,9 +10,9 @@ from typing import NoReturn
 import requests
 import torch
 
-from halo.env import parse_flag
+from halo.env import fast_weight_sync, parse_flag
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
-from halo.weight_sync.chunking import describe_chunk
+from halo.weight_sync.chunking import describe_chunk, effective_weight_sync_chunk_bytes
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
     GENERATION_PROBE_TIMEOUT_S,
@@ -320,6 +320,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         return partial(PyNcclCommunicator, self._unique_id_store, device=self._sync_device)
 
     def _release_transport(self, *, at_exit: bool, peer_gone: bool = False) -> None:
+        self._pending_declared = None
         if self._transport is not None:
             # With no __del__, a dropped communicator's ncclComm and pinned memory outlive every retired client.
             self._transport.abort()
@@ -333,6 +334,51 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._unique_id_store: UniqueIdStore | None = None
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
+        self._pending_declared: AsyncCall | None = None
+
+    def _chunk_budget_bytes(self) -> int:
+        if isinstance(self._transport, PyNcclCommunicator):
+            return effective_weight_sync_chunk_bytes(self.sync_device)
+        return super()._chunk_budget_bytes()
+
+    def _drain_pending_declared(self) -> None:
+        declared = self._pending_declared
+        if declared is None:
+            return
+        self._pending_declared = None
+        try:
+            declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+        except Exception as e:
+            self._fail_chunk(e, declared)
+
+    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
+        if not (fast_weight_sync() and isinstance(self._transport, PyNcclCommunicator)):
+            super()._broadcast_chunk(chunk, final)
+            return
+        self._drain_pending_declared()
+        self.prepare_chunk_send(chunk)
+        declared = self.declare_chunk(chunk, final)
+        try:
+            self.send_chunk(chunk)
+            if final:
+                declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+            else:
+                self._pending_declared = declared
+        except Exception as e:
+            self._pending_declared = None
+            self._fail_chunk(e, declared)
+
+    def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
+        try:
+            if not tail:
+                self._drain_pending_declared()
+            super()._finish_engine_update(tail)
+        finally:
+            self._pending_declared = None
+
+    def abort_weight_update(self):
+        self._pending_declared = None
+        return super().abort_weight_update()
 
     def verify_transport(self) -> None:
         self._require_communicator()
