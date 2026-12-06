@@ -3,17 +3,18 @@
   "model": {
     "id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
     "revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
-    "architecture": "NemotronHForCausalLM (23 Mamba-2 + 23 MoE 128-expert top-6 + 6 Attention)",
+    "architecture": "NemotronHForCausalLM (23 Mamba-2 + 23 MoE 128-expert top-6 + 6 Attention = 52 layers)",
     "params_total": 31577937344,
     "params_trainable": 31577937344,
     "trainable_pct": 100.0,
     "frozen_layers": 0
   },
   "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
+  "head_commit": "78f181973189d54774efd45a668d0a133f12718d",
   "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
   "config_sha256": "7b970cedeb9eef4e5b120f45f44fa06d4126a58253d0799c4539e66423d8f84a",
   "hardware": "2x NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GiB, g7e.12xlarge, GPU 0 vLLM 0.32.0 + GPU 1 trainer)",
-  "command": "HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --model_revision=a9904d24bcc1d289a1950fa9d2b978c47cf903b9 --moe_balancing=none --expert_parallel_size=1 --use_grouped_gemm=true --gradient_checkpointing=true --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out",
+  "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --model_revision=a9904d24bcc1d289a1950fa9d2b978c47cf903b9 --moe_balancing=none --expert_parallel_size=1 --use_grouped_gemm=true --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out",
   "base_refusal_proof": {
     "exit_code": 1,
     "error": "ValueError: EPNemotronHMoELayer (at 'model_type registry for nemotron_h') does not support weight sync, which feeds vLLM 0.32.0's model.load_weights directly: both pinned rollout engines serve the release, and no online update into either has been validated end to end (agent-docs/models/nemotron-h.md#rl-weight-sync says what lifts this). Online and environmental GRPO cannot train this model otherwise."
@@ -21,41 +22,50 @@
   "head_fullft_repeats": [
     {
       "repeat": 1,
-      "samples_per_second_per_gpu": 0.22242211913382692,
-      "seconds_per_sync": 2.3777072429656982,
-      "first_sync_s": 2.4045352935791016,
-      "reward_window_mean": 0.027777777777777776,
-      "logprob_gap_window_mean": 0.013902092507729927,
-      "generation_length_window_mean": 256.0,
-      "steady_wall_s": 161.85440611839294,
+      "samples_per_second_per_gpu": 0.3130433276921728,
+      "seconds_per_sync": 2.4019535779953003,
+      "first_sync_s": 2.4437289237976074,
+      "reward_window_mean": 0.3333333333333333,
+      "logprob_gap_window_mean": 0.009917931631207466,
+      "generation_length_window_mean": 245.61111111111111,
+      "steady_wall_s": 115.00005531311035,
       "steady_samples": 72
     },
     {
       "repeat": 2,
-      "samples_per_second_per_gpu": 0.22302971628540197,
-      "seconds_per_sync": 2.380977988243103,
-      "first_sync_s": 2.3915035724639893,
-      "reward_window_mean": 0.027777777777777776,
-      "logprob_gap_window_mean": 0.16714607794872588,
-      "generation_length_window_mean": 252.70833333333334,
-      "steady_wall_s": 161.4134681224823,
+      "samples_per_second_per_gpu": 0.33497190214844064,
+      "seconds_per_sync": 2.4224302768707275,
+      "first_sync_s": 2.4420011043548584,
+      "reward_window_mean": 0.2916666666666667,
+      "logprob_gap_window_mean": 0.01019434799026284,
+      "generation_length_window_mean": 249.33333333333334,
+      "steady_wall_s": 107.47170066833496,
       "steady_samples": 72
     },
     {
       "repeat": 3,
-      "samples_per_second_per_gpu": 0.24085691337001536,
-      "seconds_per_sync": 2.38807475566864,
-      "first_sync_s": 2.3984339237213135,
-      "reward_window_mean": 0.027777777777777776,
-      "logprob_gap_window_mean": 0.10301099169171518,
-      "generation_length_window_mean": 127.91666666666667,
-      "steady_wall_s": 149.46633458137512,
+      "samples_per_second_per_gpu": 0.33606074828589927,
+      "seconds_per_sync": 2.4113422632217407,
+      "first_sync_s": 2.4503800868988037,
+      "reward_window_mean": 0.25,
+      "logprob_gap_window_mean": 0.010568482697837882,
+      "generation_length_window_mean": 252.40277777777777,
+      "steady_wall_s": 107.12348937988281,
       "steady_samples": 72
     }
   ],
+  "head_lora_verification": {
+    "engine": "UniversalOVGRPOEngine (zero_state=False, first_trainable_layer=0/52, Mamba-2 + Attention LoRA) + CoInferenceLoadBalancer",
+    "command_flags": "--use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj,in_proj,out_proj --max_steps=5",
+    "weight_sync_parity_nats": 0.0,
+    "train_runtime_s": 48.96
+  },
   "summary": {
-    "median_samples_per_second_per_gpu": 0.22302971628540197,
-    "median_seconds_per_sync": 2.380977988243103,
+    "median_samples_per_second_per_gpu": 0.33497190214844064,
+    "median_seconds_per_sync": 2.4113422632217407,
+    "median_reward_window_mean": 0.2916666666666667,
+    "median_logprob_gap_window_mean": 0.01019434799026284,
+    "weight_sync_parity_nats": 0.0,
     "rl_metrics_scorer": "scripts/benchmarks/reference/rl_metrics.py@6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
   },
   "secondary_verified_tokenization": {
