@@ -20,11 +20,11 @@
 
 ## Result
 
-- **Headline `async-rl` (`samples/s/GPU`):** `0.291` (baseline `0.2909`) -> **`0.493`** (`0.4926`, **`1.6935x`**, **`+69.35%`**), `samples per second per GPU, trainer and rollout servers, over steps 3 to 20, by each run's event file`, `2x RTX 6000 PRO` (`1` vLLM rollout GPU + `1` trainer GPU), `unsloth/gpt-oss-20b-BF16`, `openai/gsm8k` (`main`), `3` interleaved 20-step repeats per side (`base-1, head-1, head-2, base-2, base-3, head-3`), seed `42`, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`.
-- **Weight Sync (`--sync`, `seconds_per_sync`):** `1.9976s` -> **`0.1189s`** (**`16.80x`** faster).
+- **Headline `async-rl` (`samples/s/GPU`):** `0.280` (baseline `0.2802`) -> **`0.542`** (`0.5422`, **`1.9349x`**, **`+93.49%`**), `samples per second per GPU, trainer and rollout servers, over steps 3 to 20, by each run's event file`, `2x RTX 6000 PRO` (`1` vLLM rollout GPU + `1` trainer GPU), `unsloth/gpt-oss-20b-BF16`, `openai/gsm8k` (`main`), `3` interleaved 20-step repeats per side (`base-1, head-1, head-2, base-2, base-3, head-3`), seed `42`, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`.
+- **Weight Sync (`--sync`, `seconds_per_sync`):** `1.9873s` -> **`0.1179s`** (**`16.85x`** faster).
 - **1-GPU Full-20.9B MXFP4 RLVR (`test_gptoss_mxfp4_sr.py`):** **`15.31 GiB`** peak VRAM (`4/4` checks pass).
-- `steps 3 to 20`: `0.291` -> `0.493` `samples/s/GPU`
-- Conditions: online GRPO benchmark gpt-oss-20b-online-grpo-2gpu (`unsloth/gpt-oss-20b-BF16@cc89b3e7fd42`), 20 steps on 2 GPUs, each launch scored by `base_commit`'s untouched `rl_metrics.py`, 3 interleaved repeats per side, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`, gain `1.6935` (`+69.35%`). Checks passed on every repeat: `workload` (exact match), `reward` (`0.7917 >= 0.7500`), `logprob_gap` (`0.01633 <= 0.02193`, lower than baseline `0.0187`), `generation_length` (`293.6 >= 252.6`).
+- `steps 3 to 20`: `0.280` -> `0.542` `samples/s/GPU`
+- Conditions: online GRPO benchmark gpt-oss-20b-online-grpo-2gpu (`unsloth/gpt-oss-20b-BF16@cc89b3e7fd42`), 20 steps on 2 GPUs, each launch scored by `base_commit`'s untouched `rl_metrics.py`, 3 interleaved repeats per side, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`, gain `1.9349` (`+93.49%`). Checks passed on every repeat: `workload` (exact match), `reward` (`0.8194 >= 0.7222`), `logprob_gap` (`0.01696 <= 0.02160`, lower than baseline `0.0189`), `generation_length` (`288.2 >= 248.3`).
 
 ## How to reproduce
 

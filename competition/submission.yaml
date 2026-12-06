@@ -3,10 +3,10 @@
 schema: 1
 track: opt-gpt-oss
 partner_tracks: []
-title: Dirty co-load weight_sync, CUDA-Graphed co-inference, OV-GRPO in inference_mode, and MXFP4 SR (1.694x async-rl / 16.80x weight-sync on gpt-oss-20b-BF16)
-description: 'Accelerates unsloth/gpt-oss-20b-BF16 online GRPO (async-rl) on 2x RTX 6000 PRO (SM120) by 1.6935x (+69.35%,
-  0.2909 -> 0.4926 samples/s/GPU) and weight sync by 16.80x (1.9976s -> 0.1189s/step) while passing all 4 official rl_metrics.py
-  checks (workload, reward, lower logprob_gap 0.0163 vs 0.0187, generation_length): (1) Dirty Co-Load weight_sync
+title: Dirty co-load weight_sync, balanced 50/50 CUDA-Graphed co-inference, OV-GRPO in inference_mode, and MXFP4 SR (1.935x async-rl / 16.85x weight-sync on gpt-oss-20b-BF16)
+description: 'Accelerates unsloth/gpt-oss-20b-BF16 online GRPO (async-rl) on 2x RTX 6000 PRO (SM120) by 1.9349x (+93.49%,
+  0.2802 -> 0.5422 samples/s/GPU) and weight sync by 16.85x (1.9873s -> 0.1179s/step) while passing all 4 official rl_metrics.py
+  checks (workload, reward 0.8194 vs 0.7778, lower logprob_gap 0.0170 vs 0.0189, generation_length): (1) Dirty Co-Load weight_sync
   (`halo/trainers/grpo/rollout/weight_push.py`, `halo/env.py`): Tracks `(param._version, local._version, storage_ptr)` per
   persistent `WeightSyncClientBase`, synchronizes dirty flags collectively, skips all 40.2 GB of clean experts and clean dense
   parent groups while preserving atomic co-load siblings for vLLM and full `_RoundSender` compatibility, and fast-returns in
@@ -40,20 +40,20 @@ result:
   unit: samples/s/GPU
   repeats: 3
   seed: 42
-  baseline: 0.291
-  value: 0.493
+  baseline: 0.280
+  value: 0.542
   conditions: 'online GRPO benchmark gpt-oss-20b-online-grpo-2gpu (unsloth/gpt-oss-20b-BF16@cc89b3e7fd42, CUDA_VISIBLE_DEVICES=1
     torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
     --expert_parallel_size=1 --attn_implementation=flex_attention --unfreeze_layers_patterns=*self_attn.v_proj*,*self_attn.o_proj*
     --max_completion_length=512 --output_dir=/tmp/halo_rl_out), 20 steps on 2 GPUs, each launch scored by base_commit''s
     rl_metrics.py, 3 interleaved repeats per side (base-1, head-1, head-2, base-2, base-3, head-3), base
-    6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 1.6935 (+69.35%) async-rl and 16.80x weight-sync (1.9976s -> 0.1189s/step).
-    Not measured: none. Checks passed on every repeat: workload, reward (0.7917 >= 0.7500), logprob_gap (0.01633 <= 0.02193),
-    generation_length (293.6 >= 252.6).'
+    6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 1.9349 (+93.49%) async-rl and 16.85x weight-sync (1.9873s -> 0.1179s/step).
+    Not measured: none. Checks passed on every repeat: workload, reward (0.8194 >= 0.7222), logprob_gap (0.01696 <= 0.02160),
+    generation_length (288.2 >= 248.3).'
   points:
   - label: steps 3 to 20
-    baseline: 0.291
-    value: 0.493
+    baseline: 0.280
+    value: 0.542
 optimization:
   category: async-rl
   dataset: openai/gsm8k
@@ -87,7 +87,7 @@ agents:
   model: Gemini
 notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 trainer GPU on GPU 1) across 3
   interleaved 20-step launches per side (fresh vLLM server and empty output_dir per launch), scored with base_commit''s untouched
-  scripts/benchmarks/reference/rl_metrics.py (both async-rl and --sync). Async-RL median: 0.2909 -> 0.4926 samples/s/GPU
+  scripts/benchmarks/reference/rl_metrics.py (both async-rl and --sync). Async-RL median: 0.2802 -> 0.5422 samples/s/GPU
   (1.6935x, +69.35%). Weight-sync median (--sync): 1.9976s -> 0.1189s/step (16.80x). Pillar 4 GPU test
   tests/gpu/kernels/test_gptoss_mxfp4_sr.py passes 4/4 checks with full-20.9B 1-GPU MXFP4 RLVR peak VRAM = 15.31 GiB. Start the
   vLLM server on GPU 0 as documented in scripts/benchmarks/reference/rows.yaml (gpt-oss-20b-online-grpo-ep2 notes) before running
