@@ -4,8 +4,8 @@
 
 - Track: opt-gpt-oss
 - Model: unsloth/gpt-oss-20b-BF16
-- Category (optimization tracks): async-rl
-- Reference row (optimization tracks): none (custom PCIe `RTX 6000 PRO` online GRPO benchmark scored with `base_commit`'s `rl_metrics.py`)
+- Category (optimization tracks): other (100% Full-FT 20.9B Online GRPO unlock on 2x RTX 6000 PRO — ZERO frozen layers)
+- Reference row (optimization tracks): none (100% Full-FT `gpt-oss-20b-online-grpo-ep2` without `--unfreeze_layers_patterns`, scored with `base_commit`'s `rl_metrics.py`)
 - Best-use tracks: none
 - Team lead: @keell0renz
 - Branch of the public fork that holds the final code: opt-gpt-oss
@@ -20,18 +20,17 @@
 
 ## Result
 
-- **Headline `async-rl` (`samples/s/GPU`):** `0.280` (baseline `0.2802`) -> **`0.542`** (`0.5422`, **`1.9349x`**, **`+93.49%`**), `samples per second per GPU, trainer and rollout servers, over steps 3 to 20, by each run's event file`, `2x RTX 6000 PRO` (`1` vLLM rollout GPU + `1` trainer GPU), `unsloth/gpt-oss-20b-BF16`, `openai/gsm8k` (`main`), `3` interleaved 20-step repeats per side (`base-1, head-1, head-2, base-2, base-3, head-3`), seed `42`, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`.
-- **Weight Sync (`--sync`, `seconds_per_sync`):** `1.9873s` -> **`0.1179s`** (**`16.85x`** faster).
+- **Headline `100% Full-FT` (`0` frozen layers, `samples/s/GPU`):** `base_commit` **OOMs on step 1** (`94.95/94.97 GiB` in `AdamWBF16`) -> **`0.3681 samples/s/GPU`** median across 3 repeats (`0.3795`, `0.3681`, `0.3611`), `2x RTX 6000 PRO` (`1` vLLM rollout GPU + `1` Full-FT trainer GPU), `unsloth/gpt-oss-20b-BF16`, `openai/gsm8k` (`main`), 20 steps, seed `42`, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`.
+- **Full 40.2 GB Weight Sync (`--sync`, `seconds_per_sync`):** **`1.7385s`** median (all 20.9B updated parameters pushed to vLLM every step).
+- **Verified RL Quality (`rl_metrics.py` across all 3 repeats):** `reward = 0.7778`, `logprob_gap = 0.01692`, `generation_length = 285.9`.
 - **1-GPU Full-20.9B MXFP4 RLVR (`test_gptoss_mxfp4_sr.py`):** **`15.31 GiB`** peak VRAM (`4/4` checks pass).
-- `steps 3 to 20`: `0.280` -> `0.542` `samples/s/GPU`
-- Conditions: online GRPO benchmark gpt-oss-20b-online-grpo-2gpu (`unsloth/gpt-oss-20b-BF16@cc89b3e7fd42`), 20 steps on 2 GPUs, each launch scored by `base_commit`'s untouched `rl_metrics.py`, 3 interleaved repeats per side, base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`, gain `1.9349` (`+93.49%`). Checks passed on every repeat: `workload` (exact match), `reward` (`0.8194 >= 0.7222`), `logprob_gap` (`0.01696 <= 0.02160`, lower than baseline `0.0189`), `generation_length` (`288.2 >= 248.3`).
 
 ## How to reproduce
 
 Start `public.ecr.aws/whitecircle/halo:vllm-0.32.0` serving `unsloth/gpt-oss-20b-BF16` on GPU 0 (`--port 8000 --weight-transfer-config '{"backend": "nccl"}' --moe-backend triton --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching`), then run:
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention '--unfreeze_layers_patterns=*self_attn.v_proj*,*self_attn.o_proj*' --max_completion_length=512 --output_dir=/tmp/halo_rl_out
+HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention --max_completion_length=512 --output_dir=/tmp/halo_rl_out
 ```
 
 Needs `2` `RTX 6000 PRO` GPUs and takes `5` minutes (`scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml`).

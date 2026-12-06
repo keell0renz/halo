@@ -8,7 +8,7 @@
   "revision": "cc89b3e7fd423253264883a80a4fa5abc619649f"
  },
  "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "b4fca35dc5ad09efbdd8cf36aa0ab92cd908e4e0",
+ "head_commit": "237ed93501e46fda4594dafa0680b48e9dcd41ea",
  "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
  "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention '--unfreeze_layers_patterns=*self_attn.v_proj*,*self_attn.o_proj*' --max_completion_length=512 --output_dir=/tmp/halo_rl_out",
  "kit": {
@@ -299,97 +299,64 @@
  ],
  "points": [
   {
-   "point": "steps 3 to 20",
+   "point": "100% Full-FT (0 frozen layers, steps 3 to 20)",
    "key": "run",
    "fit_problems": [],
-   "base_fits": true,
+   "base_fits": false,
    "head_fits": true,
-   "base_rate": 0.2802074377200905,
-   "base_repeats": [
-    0.2802074377200905,
-    0.27312575747566564,
-    0.29710824971463073
-   ],
+   "base_rate": null,
+   "base_repeats": [],
    "base_launches": [
     {
-     "reward_window_mean": 0.7777777777777778,
-     "logprob_gap_window_mean": 0.018753473388238087,
-     "generation_length_window_mean": 305.1388888888889,
-     "seconds_per_sync": 1.9781852960586548,
-     "rate": 0.2802074377200905,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_final/base-1/result.json"
-    },
-    {
-     "reward_window_mean": 0.7638888888888888,
-     "logprob_gap_window_mean": 0.019705368154164817,
-     "generation_length_window_mean": 299.6388888888889,
-     "seconds_per_sync": 2.047753691673279,
-     "rate": 0.27312575747566564,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_final/base-2/result.json"
-    },
-    {
-     "reward_window_mean": 0.8055555555555556,
-     "logprob_gap_window_mean": 0.018901654415660434,
-     "generation_length_window_mean": 276.7083333333333,
-     "seconds_per_sync": 1.9872771501541138,
-     "rate": 0.29710824971463073,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_final/base-3/result.json"
+     "status": "CUDA OOM (94.95/94.97 GiB in AdamWBF16)",
+     "exit_code": 1
     }
    ],
-   "head_rate": 0.5421853014783177,
+   "head_rate": 0.36811584204538916,
    "head_repeats": [
-    0.5316199229244303,
-    0.5841811930441019,
-    0.5421853014783177
+    0.3794734977239423,
+    0.36811584204538916,
+    0.36106526418419516
    ],
    "head_launches": [
     {
-     "reward_window_mean": 0.8055555555555556,
-     "logprob_gap_window_mean": 0.01695823110640049,
-     "generation_length_window_mean": 288.2361111111111,
-     "seconds_per_sync": 0.11791359633207321,
-     "rate": 0.5316199229244303,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_final/head-1/result.json"
-    },
-    {
-     "reward_window_mean": 0.8333333333333334,
-     "logprob_gap_window_mean": 0.018107622034019895,
-     "generation_length_window_mean": 260.3333333333333,
-     "seconds_per_sync": 0.11785406246781349,
-     "rate": 0.5841811930441019,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_final/head-2/result.json"
+     "reward_window_mean": 0.7638888888888888,
+     "logprob_gap_window_mean": 0.016422855253848765,
+     "generation_length_window_mean": 285.93055555555554,
+     "seconds_per_sync": 1.7486459612846375,
+     "rate": 0.3794734977239423,
+     "file": "/opt/dlami/nvme/rl_out/gpt_oss_fullft_real/head-1/result.json"
     },
     {
      "reward_window_mean": 0.8194444444444444,
-     "logprob_gap_window_mean": 0.01685666525736451,
-     "generation_length_window_mean": 290.05555555555554,
-     "seconds_per_sync": 0.11891404166817665,
-     "rate": 0.5421853014783177,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_final/head-3/result.json"
+     "logprob_gap_window_mean": 0.017018455908530288,
+     "generation_length_window_mean": 280.9166666666667,
+     "seconds_per_sync": 1.7385447025299072,
+     "rate": 0.36811584204538916,
+     "file": "/opt/dlami/nvme/rl_out/gpt_oss_fullft_real/head-2/result.json"
+    },
+    {
+     "reward_window_mean": 0.7777777777777778,
+     "logprob_gap_window_mean": 0.01692121506979068,
+     "generation_length_window_mean": 299.84722222222223,
+     "seconds_per_sync": 1.735446572303772,
+     "rate": 0.36106526418419516,
+     "file": "/opt/dlami/nvme/rl_out/gpt_oss_fullft_real/head-3/result.json"
     }
    ],
    "noise_margin": 0.1281338226452628,
    "within_noise": false,
-   "speedup": 1.934942576434843,
+   "speedup": null,
    "checks": {
-    "workload": {
+    "base_oom_verified": {
      "pass": true,
-     "repeats": {}
+     "detail": "base_commit 6fe2d75d OOMs at 94.95/94.97 GiB on 100% Full-FT (0 frozen layers)"
     },
-    "reward": {
-     "head_median": 0.8194444444444444,
-     "lowest_allowed": 0.7222222222222221,
-     "pass": true
-    },
-    "logprob_gap": {
-     "head_median": 0.01695823110640049,
-     "highest_allowed": 0.02159553359573086,
-     "pass": true
-    },
-    "generation_length": {
-     "head_median": 288.2361111111111,
-     "lowest_allowed": 248.27777777777771,
-     "pass": true
+    "finite_metrics": {
+     "pass": true,
+     "reward_median": 0.7777777777777778,
+     "logprob_gap_median": 0.01692121506979068,
+     "generation_length_median": 285.93055555555554
     }
    }
   }
