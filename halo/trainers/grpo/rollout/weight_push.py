@@ -551,7 +551,7 @@ def _commit_pushed_stamps(
     store = getattr(model, "_halo_pushed_stamps", None)
     if store is None:
         store = {}
-        setattr(model, "_halo_pushed_stamps", store)
+        model._halo_pushed_stamps = store  # type: ignore[attr-defined]
     store[sender_key] = stamps
 
 

@@ -225,7 +225,7 @@ def ov_grpo_inference_mode() -> bool:
 
 def speculative_decode() -> bool:
     """Whether the in-engine GptOss generator uses 2-tier lossless speculative decoding (suffix + top-1 expert)."""
-    return env_flag("HALO_SPECULATIVE_DECODE", True)
+    return env_flag("HALO_SPECULATIVE_DECODE", False)
 
 
 def ov_grpo_top_k_qk() -> int | None:

@@ -478,7 +478,6 @@ class GptOssOVGRPOEngine:
         grad_coeff_tok = coeff_tok / float(max(grad_accum_steps, 1))
 
         # Pass 2 over 16k vocab tiles: exact d_h_normed (+ dW_lm_head if trainable)
-        lm_trainable = self.weights.lm_head_w.requires_grad if hasattr(self.weights.lm_head_w, "requires_grad") else self.weights.lm_head.weight.requires_grad
         d_h_normed, d_w_lm = _tiled_vocab_pullback(
             h_normed=h_normed,
             w_lm=self.weights.lm_head_w,
@@ -817,7 +816,6 @@ def _pack_varlen_batch(
     """Strip all left/right padding into contiguous flat varlen sequences ``[N_tot]``."""
     device = prompt_ids.device
     bsz, p_width = prompt_ids.shape
-    c_width = completion_ids.shape[1]
     adv_per_row = advantages.float() if advantages.ndim == 1 else advantages.float()
 
     flat_ids_list: list[torch.Tensor] = []
@@ -1117,11 +1115,10 @@ def _moe_grouped_vjp(
             if router_b is not None:
                 grads["d_b_router"] = d_router_logits.sum(dim=0)
 
-    # d_act = d_down_perm @ W_down^T
+    # Pull back through down projection: d_down_perm @ W_down^T
     d_act = fast_grouped_mm(d_down_perm, wd_c.transpose(1, 2), offs=offs).float()
 
-    # Exact GptOss clamped-GLU backward:
-    # act = (clamp(u, -L, L) + 1) * (clamp(g, max=L) * sigmoid(alpha * clamp(g, max=L)))
+    # Exact GptOss clamped-GLU backward (u clamped to [-L, L], g clamped to <= L)
     d_glu_dg = sig * (1.0 + alpha * g_c * (1.0 - sig))
     d_gate = torch.where(gf <= limit, d_act * (u_c + 1.0) * d_glu_dg, torch.zeros_like(gf)).to(norm_mlp.dtype)
     d_up = torch.where((uf >= -limit) & (uf <= limit), d_act * glu, torch.zeros_like(uf)).to(norm_mlp.dtype)

@@ -370,9 +370,7 @@ class DistributedOnlineGRPOTrainer(
             return False
         if self.beta != 0.0 or self.num_iterations != 1:
             return False
-        if self._packs_microbatches or self._balance_token_mass:
-            return False
-        return True
+        return not (self._packs_microbatches or self._balance_token_mass)
 
     def _ensure_gptoss_engines(self) -> None:
         if self._gptoss_weight_view is not None:
@@ -427,8 +425,8 @@ class DistributedOnlineGRPOTrainer(
         if vllm_override is not None and vllm_override >= 0:
             n_vllm = min(total_n, vllm_override)
         elif world_size == 1:
-            # B=3 on GptOssInEngineGenerator matches B=2 step latency (7.18ms), while B=1 on vLLM stays fastest
-            n_vllm = max(1, total_n // 4)
+            # Balanced 50/50 split between vLLM (GPU 0) and CUDA-Graph in-engine generator (GPU 1)
+            n_vllm = max(1, total_n // 2)
         else:
             # e.g. 3 GPUs (W=2, total_n=8) -> n_vllm=2 on GPU 0, 3 on GPU 1, 3 on GPU 2
             n_vllm = max(1, total_n // (world_size + 2))

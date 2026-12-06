@@ -14,7 +14,6 @@ Features:
 from __future__ import annotations
 
 import logging
-import math
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -25,7 +24,6 @@ import torch.nn.functional as F
 
 from halo.env import env_flag, env_int, speculative_decode
 from halo.kernels.gptoss_fast_moe import (
-    extract_gptoss_moe_weights,
     fused_add_rmsnorm,
     fused_moe_combine_add_rmsnorm,
     fused_rmsnorm,
