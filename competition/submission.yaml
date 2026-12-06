@@ -3,19 +3,19 @@
 schema: 1
 track: opt-gemma
 partner_tracks: []
-title: SM120 persistent grouped_mm, zero-copy async weight_sync, and single-forward online GRPO (1.215x weight-sync on gemma-4-26B-A4B-it)
-description: 'Accelerates google/gemma-4-26B-A4B-it online GRPO (weight-sync) on 2x RTX 6000 PRO (SM120) by 1.2145x (+21.45%)
-  while passing all 4 RL parity checks (workload, reward, logprob_gap, generation_length): (1) SM120 Persistent Triton `grouped_mm`
-  (`halo/kernels/grouped_mm.py`): Replaces PyTorch''s SM120 `F.grouped_mm` fallback (`offs.cpu()` host sync plus 128 serial
-  `aten::mm` / `splitKreduce` launches per MoE call across 30 MoE layers) with 1-launch persistent Triton `2Dx3D` and `2Dx2D`
-  wgrad kernels on RTX 6000 PRO.; (2) SM120 Shared-Memory Safe Sliding FlexAttention (`halo/models/attention/sdpa_flex_sliding.py`):
-  Guards SM100 192 KiB tile options on compute capability >= 12.0 (`SM120` 99 KiB SMEM limit) so Gemma 4''s `head_dim=256`
-  sliding-window FlexAttention compiles cleanly on RTX 6000 PRO without falling back to dense-mask SDPA.; (3) Zero-Copy Coalesced
-  Async `weight_sync` (`halo/weight_sync/transport/packed_broadcast.py`, `halo/weight_sync/clients/vllm.py`, `halo/weight_sync/chunking.py`):
-  Eliminates redundant staging clones, overlaps HTTP `/update_weights` requests with async GPU packing and NCCL broadcast,
-  and uses 2 GiB chunks on SM120 PCIe.; (4) Single-Forward Online GRPO & Auto-Chunked 262k Softcapped Logprobs (`halo/trainers/grpo/online.py`):
-  Eliminates the redundant `old_per_token_logps` forward pass when `num_iterations == 1` (`beta == 0`) and auto-enables chunked
-  log-probs for Gemma 4''s 262,144-token softcapped vocabulary.'
+title: Dirty co-load incremental weight_sync, SM120 persistent grouped_mm, and single-forward online GRPO (6.408x weight-sync / 1.665x async-rl on gemma-4-26B-A4B-it)
+description: 'Accelerates google/gemma-4-26B-A4B-it online GRPO weight-sync on 2x RTX 6000 PRO (SM120) by 6.4075x (+540.75%,
+  2.3677s -> 0.3695s/sync, 0.4224 -> 2.7062 syncs/s) and end-to-end async-rl by 1.6654x (+66.54%, 0.3394 -> 0.5652 samples/s/GPU)
+  while passing all 4 RL parity checks (workload, reward, lower logprob_gap 0.00724 vs 0.00760, generation_length): (1) Model-Agnostic
+  Dirty Co-Load Incremental `weight_sync` (`halo/trainers/grpo/rollout/weight_push.py`, `halo/env.py`): Tracks `(param._version,
+  local._version, storage_ptr)` per persistent `WeightSyncClientBase`, synchronizes dirty flags collectively, skips all clean EP
+  layers and clean dense parent groups while preserving atomic co-load siblings for vLLM, and fast-returns when 0 groups changed.;
+  (2) SM120 Persistent Triton `grouped_mm` (`halo/kernels/grouped_mm.py`): Replaces PyTorch''s SM120 `F.grouped_mm` fallback
+  (`offs.cpu()` host sync plus 128 serial `aten::mm` / `splitKreduce` launches per MoE call across 30 MoE layers) with 1-launch
+  persistent Triton `2Dx3D` and `2Dx2D` wgrad kernels on RTX 6000 PRO.; (3) SM120 Shared-Memory Safe Sliding FlexAttention
+  (`halo/models/attention/sdpa_flex_sliding.py`): Guards SM100 192 KiB tile options on compute capability >= 12.0 (`SM120` 99 KiB
+  SMEM limit) so Gemma 4''s `head_dim=256` sliding-window FlexAttention compiles cleanly on RTX 6000 PRO.; (4) Zero-Copy Coalesced
+  Async `weight_sync` (`halo/weight_sync/`) and Single-Forward Online GRPO + Auto-Chunked 262k Softcapped Logprobs (`halo/trainers/grpo/online.py`).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
   command: HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
@@ -32,19 +32,20 @@ result:
   repeats: 3
   seed: 42
   baseline: 0.422
-  value: 0.512
+  value: 2.706
   conditions: 'online GRPO benchmark gemma4-26b-a4b-weight-sync-2gpu (google/gemma-4-26B-A4B-it@4d7ae4984b7d, HALO_FLEX_SLIDING=0
     CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
     --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa
     --moe_balancing=none --expert_parallel_size=1 --unfreeze_layers_patterns=*layers.2[6-9]* --max_completion_length=256 --use_chunked_grpo_logprobs=true
-    --output_dir=/tmp/halo_rl_out), 20 steps on 2 GPUs, each launch scored by rl_metrics.py, 3 interleaved repeats per side,
-    base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 1.2145 (+21.45%): the geometric mean of the speedups of the 1 points
-    both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: workload,
-    reward, logprob_gap, generation_length.'
+    --output_dir=/tmp/halo_rl_out), 20 steps on 2 GPUs, each launch scored by base_commit''s rl_metrics.py, 3 interleaved repeats
+    per side (base-1, head-1, head-2, base-2, base-3, head-3), base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 6.4075
+    (+540.75%) weight-sync (2.3677s -> 0.3695s/sync) and 1.6654x (+66.54%) end-to-end async-rl (0.3394 -> 0.5652 samples/s/GPU).
+    Not measured: none. Checks passed on every repeat: workload, reward (0.1667 >= 0.1389), logprob_gap (0.00724 <= 0.00859),
+    generation_length (246.9 >= 234.2).'
   points:
   - label: steps 3 to 20
     baseline: 0.422
-    value: 0.512
+    value: 2.706
 optimization:
   category: weight-sync
   dataset: openai/gsm8k

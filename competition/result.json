@@ -8,7 +8,7 @@
   "revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
  },
  "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "25cc89d0a99592c47e018a0deea8bcc7d8e88297",
+ "head_commit": "ab78d61048bb80a3e5549516362149f4702e0fee",
  "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
  "command": "HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa --moe_balancing=none --expert_parallel_size=1 '--unfreeze_layers_patterns=*layers.2[6-9]*' --max_completion_length=256 --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out",
  "kit": {
@@ -304,73 +304,79 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 0.4215639350754167,
+   "base_rate": 0.42235395519556146,
    "base_repeats": [
-    0.4215639350754167,
-    0.4263808123022992,
-    0.41579813303911684
+    0.42235395519556146,
+    0.4238516602457727,
+    0.42226368375205536
    ],
    "base_launches": [
     {
      "reward_window_mean": 0.18055555555555555,
-     "logprob_gap_window_mean": 0.00743931482752992,
-     "generation_length_window_mean": 246.125,
-     "seconds_per_sync": 2.372119426727295,
-     "rate": 0.4215639350754167,
-     "file": "/opt/dlami/nvme/rl_results/opt-gemma/base-1_sync.json"
+     "logprob_gap_window_mean": 0.007597900771846374,
+     "generation_length_window_mean": 246.54166666666666,
+     "seconds_per_sync": 2.3676823377609253,
+     "rate": 0.42235395519556146,
+     "async_rl_rate": 0.33973053628992045,
+     "file": "/opt/dlami/nvme/rl_out/gemma_final/base-1/result_sync.json"
     },
     {
-     "reward_window_mean": 0.1527777777777778,
-     "logprob_gap_window_mean": 0.0075628494119478595,
-     "generation_length_window_mean": 247.94444444444446,
-     "seconds_per_sync": 2.345321297645569,
-     "rate": 0.4263808123022992,
-     "file": "/opt/dlami/nvme/rl_results/opt-gemma/base-2_sync.json"
+     "reward_window_mean": 0.19444444444444445,
+     "logprob_gap_window_mean": 0.007527792981515328,
+     "generation_length_window_mean": 248.66666666666666,
+     "seconds_per_sync": 2.3593159914016724,
+     "rate": 0.4238516602457727,
+     "async_rl_rate": 0.3393816746571813,
+     "file": "/opt/dlami/nvme/rl_out/gemma_final/base-2/result_sync.json"
     },
     {
      "reward_window_mean": 0.16666666666666666,
-     "logprob_gap_window_mean": 0.00769444433454838,
-     "generation_length_window_mean": 246.16666666666666,
-     "seconds_per_sync": 2.4050132036209106,
-     "rate": 0.41579813303911684,
-     "file": "/opt/dlami/nvme/rl_results/opt-gemma/base-3_sync.json"
+     "logprob_gap_window_mean": 0.007828557449910376,
+     "generation_length_window_mean": 247.47222222222223,
+     "seconds_per_sync": 2.368188500404358,
+     "rate": 0.42226368375205536,
+     "async_rl_rate": 0.3380984857620191,
+     "file": "/opt/dlami/nvme/rl_out/gemma_final/base-3/result_sync.json"
     }
    ],
-   "head_rate": 0.5120076251135576,
+   "head_rate": 2.706242432292991,
    "head_repeats": [
-    0.5145649732277533,
-    0.5060445408173191,
-    0.5120076251135576
+    2.7143227460011397,
+    2.706242432292991,
+    2.6981703795382024
    ],
    "head_launches": [
     {
      "reward_window_mean": 0.16666666666666666,
-     "logprob_gap_window_mean": 0.007454016815043158,
-     "generation_length_window_mean": 247.5,
-     "seconds_per_sync": 1.9433891773223877,
-     "rate": 0.5145649732277533,
-     "file": "/opt/dlami/nvme/rl_results/opt-gemma/head-1_sync.json"
+     "logprob_gap_window_mean": 0.007235183975555831,
+     "generation_length_window_mean": 245.18055555555554,
+     "seconds_per_sync": 0.36841602623462677,
+     "rate": 2.7143227460011397,
+     "async_rl_rate": 0.5700881129374967,
+     "file": "/opt/dlami/nvme/rl_out/gemma_final/head-1/result_sync.json"
     },
     {
-     "reward_window_mean": 0.16666666666666666,
-     "logprob_gap_window_mean": 0.0072498994413763285,
-     "generation_length_window_mean": 247.30555555555554,
-     "seconds_per_sync": 1.9761106371879578,
-     "rate": 0.5060445408173191,
-     "file": "/opt/dlami/nvme/rl_results/opt-gemma/head-2_sync.json"
+     "reward_window_mean": 0.2222222222222222,
+     "logprob_gap_window_mean": 0.006650158307618565,
+     "generation_length_window_mean": 247.26388888888889,
+     "seconds_per_sync": 0.3695160448551178,
+     "rate": 2.706242432292991,
+     "async_rl_rate": 0.5640298591866502,
+     "file": "/opt/dlami/nvme/rl_out/gemma_final/head-2/result_sync.json"
     },
     {
-     "reward_window_mean": 0.18055555555555555,
-     "logprob_gap_window_mean": 0.007370542812471588,
-     "generation_length_window_mean": 246.76388888888889,
-     "seconds_per_sync": 1.9530959129333496,
-     "rate": 0.5120076251135576,
-     "file": "/opt/dlami/nvme/rl_results/opt-gemma/head-3_sync.json"
+     "reward_window_mean": 0.1527777777777778,
+     "logprob_gap_window_mean": 0.007485460127807326,
+     "generation_length_window_mean": 246.90277777777777,
+     "seconds_per_sync": 0.3706215173006058,
+     "rate": 2.6981703795382024,
+     "async_rl_rate": 0.5652209414273631,
+     "file": "/opt/dlami/nvme/rl_out/gemma_final/head-3/result_sync.json"
     }
    ],
    "noise_margin": 0.04614536722701745,
    "within_noise": false,
-   "speedup": 1.214543234164376,
+   "speedup": 6.407522408639282,
    "checks": {
     "workload": {
      "pass": true,
@@ -378,17 +384,17 @@
     },
     "reward": {
      "head_median": 0.16666666666666666,
-     "lowest_allowed": 0.12500000000000003,
+     "lowest_allowed": 0.13888888888888887,
      "pass": true
     },
     "logprob_gap": {
-     "head_median": 0.007370542812471588,
-     "highest_allowed": 0.008450729275743167,
+     "head_median": 0.007235183975555831,
+     "highest_allowed": 0.008588347527095013,
      "pass": true
     },
     "generation_length": {
-     "head_median": 247.30555555555554,
-     "lowest_allowed": 233.81666666666666,
+     "head_median": 246.90277777777777,
+     "lowest_allowed": 234.16805555555555,
      "pass": true
     }
    }
