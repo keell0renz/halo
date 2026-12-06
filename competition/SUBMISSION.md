@@ -31,9 +31,23 @@
 | **Head Full-FT Median** | **`0.318133`** (CV `0.27%`) | **`2.4119s`** (`61 GB`) | `0.01920` | `256.0` | **`69.0 GiB`** |
 | Head PEFT/LoRA (`q/k/v/o`, 5-step GPU check) | `loss_fwd=0.417s` | `0.2496s` (dirty) | `0.0178` (`IS=0.6994`) | `256.0` | — |
 
+## How to reproduce
+
+Start `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0` serving `Qwen/Qwen3-30B-A3B` (`--revision ad44e777bcd18fa416d9da3bd8f70d33ebb85d39`) on GPU 0 (`--port 8000 --weight-transfer-config '{"backend": "nccl"}' --moe-backend triton --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching`), then run (ZERO custom env vars):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2 --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out
+```
+
+Needs `2` `RTX 6000 PRO` GPUs and takes `5` minutes (`scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml`).
+
 ## What it builds on
 
-- [`keell0renz/ov-grpo`](https://github.com/keell0renz/ov-grpo) (MIT)
+- `keell0renz/ov-grpo` (https://github.com/keell0renz/ov-grpo, MIT)
+
+## Limits
+
+Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank grouped-GEMM trainer at `expert_parallel_size=1`, since DeepEP requires NVLink). SM90 and SM100 GPUs retain native CUTLASS `F.grouped_mm`. All fast paths are toggleable via `HALO_OV_GRPO=0`, `HALO_OV_GRPO_ZERO_STATE=0`, `HALO_IN_ENGINE_ROLLOUT=0`, `HALO_SM120_TRITON_GROUPED_MM=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
 
 ## Acknowledgment
 
