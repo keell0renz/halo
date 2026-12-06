@@ -13,9 +13,11 @@ from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.env import sft_in_engine_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -148,6 +150,106 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._sft_engine = None
+
+    def create_optimizer(self, model=None):
+        if self.optimizer is None and sft_in_engine_enabled() and torch.cuda.is_available():
+            from halo.trainers.grpo.in_engine.universal_ov_grpo import should_enable_universal_zero_state  # noqa: PLC0415
+
+            unwrapped = self._top_level_model()
+            if (
+                not self.parallelism_config.is_cp_mode
+                and not self.parallelism_config.is_pp_mode
+                and not self.parallelism_config.is_tp_mode
+                and should_enable_universal_zero_state(unwrapped)
+            ):
+                unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
+                dev = next(unwrapped.parameters()).device
+                dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
+                self._zero_state_dummy_param = dummy
+                self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+                if is_global_main_process():
+                    logger.info("Using zero-state dummy optimizer for 100% Full-FT SFT Philox SR (0 MB AdamW state).")
+                return self.optimizer
+        return super().create_optimizer(model)
+
+    def _can_use_sft_in_engine(self, inputs: dict) -> bool:
+        if not (sft_in_engine_enabled() and torch.cuda.is_available()):
+            return False
+        pc = self.parallelism_config
+        if pc.is_cp_mode or pc.is_pp_mode or pc.is_tp_mode or pc.has_ep_group:
+            return False
+        if self.aux_loss_enabled or self.label_smoother is not None or self.compute_loss_func is not None:
+            return False
+        if getattr(self.args, "loss_type", "nll") not in (None, "nll"):
+            return False
+        if not isinstance(inputs, dict) or "input_ids" not in inputs or "labels" not in inputs:
+            return False
+        if TREE_ATTENTION_KEY in inputs or "pixel_values" in inputs:
+            return False
+        unwrapped = self._top_level_model()
+        base_cls_name = type(base_transformers_model(unwrapped)).__name__.lower()
+        if getattr(unwrapped, "mtp_heads", None) is not None or "mtp" in base_cls_name or "inkling" in base_cls_name:
+            return False
+        if any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+            return False
+        return (
+            hidden_state_backbone(unwrapped) is not None
+            and backbone_with_layers(unwrapped) is not None
+            and unwrapped.get_output_embeddings() is not None
+        )
+
+    def _fast_in_engine_training_step(self, model, inputs, num_items_in_batch=None):
+        if not self._can_use_sft_in_engine(inputs):
+            return None
+        from halo.trainers.sft_in_engine import UniversalSFTEngine  # noqa: PLC0415
+
+        model.train()
+        if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
+            self.optimizer.train()
+        inputs = self._prepare_inputs(inputs)
+        self._warn_once_on_empty_labels(inputs)
+
+        unwrapped = self._top_level_model()
+        if self._sft_engine is None:
+            self._sft_engine = UniversalSFTEngine(unwrapped)
+        self._sft_engine.refresh_trainability()
+
+        if self.model_accepts_loss_kwargs and num_items_in_batch is not None:
+            denom_tokens = num_items_in_batch
+            if self.args.average_tokens_across_devices:
+                tp_sz = self.get_tp_size() if hasattr(self, "get_tp_size") else 1
+                loss_scale = float(
+                    (self.accelerator.num_processes // max(tp_sz, 1)) if self.args.n_gpu <= 1 else self.args.n_gpu
+                )
+            else:
+                loss_scale = 1.0
+            grad_accum_divisor = (
+                float(self.current_gradient_accumulation_steps) if self.loss_is_scaled_for_ga is False else 1.0
+            )
+        else:
+            denom_tokens = None
+            loss_scale = 1.0
+            grad_accum_divisor = float(self.current_gradient_accumulation_steps)
+
+        sft_out = self._sft_engine.run_microbatch(
+            inputs=inputs,
+            loss_scale=loss_scale,
+            denom_tokens=denom_tokens,
+            grad_accum_divisor=grad_accum_divisor,
+            sync_grads=bool(self.accelerator.sync_gradients),
+            lr_zero_state=float(getattr(self.args, "learning_rate", 1e-5)),
+            autocast_ctx=self.compute_loss_context_manager,
+        )
+
+        metrics = self._loss_metrics["train"]
+        toks = sft_out["active_tokens"]
+        metrics.fraction("mean_token_accuracy", sft_out["correct_sum"], toks)
+        metrics.fraction("entropy", sft_out["entropy_sum"], toks)
+        attention_mask = inputs.get("attention_mask")
+        attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
+        metrics.sum("attended_tokens", attended)
+        return sft_out["loss"]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where

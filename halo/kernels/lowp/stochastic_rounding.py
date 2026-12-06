@@ -33,34 +33,85 @@ def stochastic_rms_step_bf16_(
     lr_step: float,
     seed: int,
     eps: float = 1e-20,
+    *,
+    changed_flag_out: torch.Tensor | None = None,  # [1] int32 on param.device
+    per_expert_changed_out: torch.Tensor | None = None,  # [E] int32 on param.device
 ) -> None:
-    """In-place unit-RMS step ``param <- SR(param - lr_step * grad / rms(grad))`` with zero host syncs."""
+    """In-place unit-RMS step ``param <- SR(param - lr_step * grad / rms(grad))`` with zero host syncs.
+
+    When ``changed_flag_out`` is provided, only elements whose rounded value differs from ``param`` are written,
+    ``changed_flag_out[0]`` is set to ``1`` iff at least one element flipped, ``per_expert_changed_out[e]`` is set
+    to ``1`` for each expert ``e`` with a bit flip, and ``param._version`` is left for the caller to batch-bump.
+    """
     if lr_step == 0.0 or param.numel() == 0:
         return
     if param.dtype == torch.float32:
         g_f32 = grad.float()
         rms = g_f32.square().mean().sqrt().clamp_min(eps)
-        param.add_((g_f32 / rms).clamp(-2.0, 2.0), alpha=-lr_step)
+        delta = (g_f32 / rms).clamp(-2.0, 2.0) * (-lr_step)
+        if changed_flag_out is not None:
+            new_val = param + delta
+            changed = new_val != param
+            if bool(changed.any()):
+                param.copy_(new_val)
+                changed_flag_out.fill_(1)
+                if per_expert_changed_out is not None and param.ndim >= 2:
+                    num_e = int(per_expert_changed_out.numel())
+                    if num_e > 0 and param.numel() % num_e == 0:
+                        e_any = changed.reshape(num_e, -1).any(dim=1).to(torch.int32)
+                        per_expert_changed_out.bitwise_or_(e_any)
+        else:
+            param.add_(delta)
         return
 
-    if HAS_TRITON and param.is_cuda and param.is_contiguous() and grad.is_contiguous() and param.dtype == torch.bfloat16:
+    if (
+        HAS_TRITON
+        and param.is_cuda
+        and param.is_contiguous()
+        and grad.is_contiguous()
+        and param.dtype == torch.bfloat16
+    ):
         rms_t = grad.float().square().mean().sqrt()  # [1] on GPU, no .item() sync
         n_el = param.numel()
         block = 1024
+        track_changed = changed_flag_out is not None
+        track_experts = (
+            track_changed
+            and per_expert_changed_out is not None
+            and per_expert_changed_out.numel() > 0
+            and n_el % int(per_expert_changed_out.numel()) == 0
+        )
+        elems_per_expert = n_el // int(per_expert_changed_out.numel()) if track_experts else n_el
+        expert_aligned = bool(track_experts and (elems_per_expert % block == 0))
         _bf16_rms_sr_kernel[(triton.cdiv(n_el, block),)](
             param,
             grad,
             rms_t,
+            changed_flag_out if track_changed else rms_t,
+            per_expert_changed_out if track_experts else rms_t,
             float(lr_step),
             float(eps),
             int(seed) & 0x7FFFFFFF,
             n_el,
+            elems_per_expert,
+            TRACK_CHANGED=track_changed,
+            TRACK_EXPERTS=track_experts,
+            EXPERT_ALIGNED=expert_aligned,
             BLOCK=block,
         )
-        torch.autograd.graph.increment_version(param)
+        if not track_changed:
+            torch.autograd.graph.increment_version(param)
         return
 
-    _bf16_rms_sr_fallback_(param, grad, lr_step, seed, eps)
+    _bf16_rms_sr_fallback_(
+        param,
+        grad,
+        lr_step,
+        seed,
+        eps,
+        changed_flag_out=changed_flag_out,
+        per_expert_changed_out=per_expert_changed_out,
+    )
 
 
 @torch.no_grad()
@@ -113,10 +164,16 @@ def tiled_lm_head_global_rms_step_bf16_(
                 w_slice,
                 g_tile.contiguous(),
                 global_rms,
+                global_rms,
+                global_rms,
                 float(lr_step),
                 float(eps),
                 (int(seed) + rs) & 0x7FFFFFFF,
                 n_el,
+                n_el,
+                TRACK_CHANGED=False,
+                TRACK_EXPERTS=False,
+                EXPERT_ALIGNED=False,
                 BLOCK=block,
             )
             used_triton = True
@@ -248,7 +305,13 @@ def batched_sr_mxfp8_rms_step_(
     u8_data = data_f8.view(torch.uint8)
     u8_scales = scales_u8.view(torch.uint8)
 
-    if HAS_TRITON and data_f8.is_cuda and u8_data.is_contiguous() and u8_scales.is_contiguous() and grad.is_contiguous():
+    if (
+        HAS_TRITON
+        and data_f8.is_cuda
+        and u8_data.is_contiguous()
+        and u8_scales.is_contiguous()
+        and grad.is_contiguous()
+    ):
         k_blocks = k_cols // 32
         total_blocks = num_e * n_rows * k_blocks
         _batched_mxfp8_sr_kernel[(total_blocks,)](
@@ -322,6 +385,14 @@ def warm_stochastic_rounding_kernels() -> None:
     p_bf16 = torch.zeros((64,), device=dev, dtype=torch.bfloat16)
     g_bf16 = torch.ones((64,), device=dev, dtype=torch.bfloat16)
     stochastic_rms_step_bf16_(p_bf16, g_bf16, 1e-4, 1)
+    f_changed = torch.zeros((1,), device=dev, dtype=torch.int32)
+    e_changed = torch.zeros((2,), device=dev, dtype=torch.int32)
+    p_e_bf16 = torch.zeros((2, 1024), device=dev, dtype=torch.bfloat16)
+    g_e_bf16 = torch.ones((2, 1024), device=dev, dtype=torch.bfloat16)
+    stochastic_rms_step_bf16_(p_bf16, g_bf16, 1e-4, 1, changed_flag_out=f_changed)
+    stochastic_rms_step_bf16_(
+        p_e_bf16, g_e_bf16, 1e-4, 1, changed_flag_out=f_changed, per_expert_changed_out=e_changed
+    )
 
     d_mx4 = torch.zeros((2, 4, 16), device=dev, dtype=torch.uint8)
     s_mx4 = torch.full((2, 4, 1), 127, device=dev, dtype=torch.uint8)
@@ -348,10 +419,16 @@ if HAS_TRITON:
         Param_ptr,
         Grad_ptr,
         RMS_ptr,
+        ChangedFlag_ptr,
+        ExpertChanged_ptr,
         lr_step,
         eps,
         seed,
         n_elements,
+        elems_per_expert,
+        TRACK_CHANGED: tl.constexpr,
+        TRACK_EXPERTS: tl.constexpr,
+        EXPERT_ALIGNED: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
@@ -361,7 +438,8 @@ if HAS_TRITON:
         offs = pid * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n_elements
 
-        w = tl.load(Param_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        w_bf16 = tl.load(Param_ptr + offs, mask=mask, other=0.0).to(tl.bfloat16)
+        w = w_bf16.to(tl.float32)
         g = tl.load(Grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         norm_g = tl.minimum(tl.maximum(g / rms, -2.0), 2.0)
         updated = w - lr_step * norm_g
@@ -371,7 +449,22 @@ if HAS_TRITON:
         noise = raw_i32.to(tl.uint32, bitcast=True) & 0xFFFF
         rounded_bits = (bits + noise) & 0xFFFF0000
         out = rounded_bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
-        tl.store(Param_ptr + offs, out, mask=mask)
+
+        if TRACK_CHANGED:
+            changed = mask & (out.to(tl.float32) != w)
+            tl.store(Param_ptr + offs, out, mask=changed)
+            any_changed = tl.max(changed.to(tl.int32), axis=0)
+            if any_changed != 0:
+                tl.store(ChangedFlag_ptr, 1)
+                if TRACK_EXPERTS:
+                    if EXPERT_ALIGNED:
+                        e_idx = (pid * BLOCK) // elems_per_expert
+                        tl.store(ExpertChanged_ptr + e_idx, 1)
+                    else:
+                        e_offs = offs // elems_per_expert
+                        tl.store(ExpertChanged_ptr + e_offs, 1, mask=changed)
+        else:
+            tl.store(Param_ptr + offs, out, mask=mask)
 
     @triton.jit
     def _decode_e4m3_byte(u8_val):
@@ -621,6 +714,9 @@ def _bf16_apply_precomputed_rms_fallback_(
     lr_step: float,
     seed: int,
     eps: float,
+    *,
+    changed_flag_out: torch.Tensor | None = None,
+    per_expert_changed_out: torch.Tensor | None = None,
 ) -> None:
     rms_val = float(rms_t.item())
     if rms_val <= eps:
@@ -630,7 +726,19 @@ def _bf16_apply_precomputed_rms_fallback_(
     noise = torch.randint(0, 65536, param.shape, device=param.device, generator=gen, dtype=torch.int32)
     bits = updated.view(torch.int32)
     rounded = ((bits.to(torch.int64) + noise.to(torch.int64)) & ~0xFFFF).to(torch.int32)
-    param.copy_(rounded.view(torch.float32).to(torch.bfloat16))
+    out_bf16 = rounded.view(torch.float32).to(torch.bfloat16)
+    if changed_flag_out is not None:
+        changed = out_bf16 != param
+        if bool(changed.any()):
+            param.copy_(out_bf16)
+            changed_flag_out.fill_(1)
+            if per_expert_changed_out is not None and per_expert_changed_out.numel() > 0:
+                num_e = int(per_expert_changed_out.numel())
+                if param.numel() % num_e == 0:
+                    e_any = changed.reshape(num_e, -1).any(dim=1).to(torch.int32)
+                    per_expert_changed_out.bitwise_or_(e_any)
+        return
+    param.copy_(out_bf16)
 
 
 def _bf16_rms_sr_fallback_(
@@ -639,10 +747,22 @@ def _bf16_rms_sr_fallback_(
     lr_step: float,
     seed: int,
     eps: float,
+    *,
+    changed_flag_out: torch.Tensor | None = None,
+    per_expert_changed_out: torch.Tensor | None = None,
 ) -> None:
     g_f32 = grad.float()
     rms_t = g_f32.square().mean().sqrt()
-    _bf16_apply_precomputed_rms_fallback_(param, g_f32, rms_t, lr_step, seed, eps)
+    _bf16_apply_precomputed_rms_fallback_(
+        param,
+        g_f32,
+        rms_t,
+        lr_step,
+        seed,
+        eps,
+        changed_flag_out=changed_flag_out,
+        per_expert_changed_out=per_expert_changed_out,
+    )
 
 
 def _batched_mxfp4_sr_fallback_(
@@ -680,8 +800,8 @@ def _batched_mxfp4_sr_fallback_(
         b_max = t_cur.abs().amax(dim=-1)
         overflow = b_max > (6.0 * b_scale)
         if bool(overflow.any().item()):
-            needed_exp = (torch.ceil(torch.log2((b_max / 6.0).clamp_min(2.0**-126))) + 127.0).clamp(1.0, 254.0).to(
-                torch.uint8
+            needed_exp = (
+                (torch.ceil(torch.log2((b_max / 6.0).clamp_min(2.0**-126))) + 127.0).clamp(1.0, 254.0).to(torch.uint8)
             )
             scales_ue8m0[e_idx].copy_(torch.where(overflow, needed_exp, scales_ue8m0[e_idx]))
             exp_s = scales_ue8m0[e_idx].to(torch.int32) - 127

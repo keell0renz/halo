@@ -96,7 +96,9 @@ class TrlVLLMClient(VLLMWeightSyncClient):
                 seen_strs[prompt] = []
                 unique_strs.append(prompt)
         if len(unique_strs) == 1:
-            reply = self.request("POST", "/tokenize", retry=True, timeout=POST_TIMEOUT_S, json={"prompt": unique_strs[0]})
+            reply = self.request(
+                "POST", "/tokenize", retry=True, timeout=POST_TIMEOUT_S, json={"prompt": unique_strs[0]}
+            )
             seen_strs[unique_strs[0]] = reply.json()["tokens"]
         elif len(unique_strs) > 1:
             with ThreadPoolExecutor(max_workers=min(len(unique_strs), 8)) as pool:
