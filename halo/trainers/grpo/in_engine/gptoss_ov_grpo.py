@@ -296,7 +296,7 @@ class GptOssOVGRPOEngine:
         env_qk = ov_grpo_top_k_qk()
         self.top_k_qk_override = top_k_qk if top_k_qk is not None else env_qk
         self._first_trainable_layer = self._find_first_trainable_layer()
-        self._zero_state = ov_grpo_zero_state()
+        self._zero_state = self._resolve_zero_state()
         self._step_counter = 0
 
         # Precompute YaRN RoPE table up to 4096 (grows dynamically if longer)
@@ -309,6 +309,21 @@ class GptOssOVGRPOEngine:
 
     def refresh_trainability(self) -> None:
         self._first_trainable_layer = self._find_first_trainable_layer()
+        self._zero_state = self._resolve_zero_state()
+
+    def _resolve_zero_state(self) -> bool:
+        if ov_grpo_zero_state():
+            return True
+        # Auto-engage stateless Philox SR when Full-FT MoE experts are trainable on <=120 GiB GPUs (avoids 209 GiB AdamW OOM).
+        if not torch.cuda.is_available():
+            return False
+        total_gib = torch.cuda.get_device_properties(self.device).total_memory / (1024**3)
+        if total_gib > 120.0:
+            return False
+        return any(
+            lb.w_gate_param is not None and lb.w_gate_param.requires_grad and not hasattr(lb.w_gate_param, "to_local")
+            for lb in self.weights.layers
+        )
 
     @torch.inference_mode()
     def run_microbatch(
@@ -504,6 +519,10 @@ class GptOssOVGRPOEngine:
             self._dispatch_grad_sync(self.weights.backbone.norm.weight, d_gamma_f, pending_comms, sync_grads)
 
         # 4. Top-Down OV-GRPO Layerwise Pullback (layer 23 -> first_trainable_layer) + Overlapped Async DDP/FSDP2 Reduce
+        if self._zero_state and pending_comms:
+            self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_zero_state)
+            pending_comms.clear()
+
         for li in range(self.num_layers - 1, first_li - 1, -1):
             lb = self.weights.layers[li]
             x_mid = cap_x_mid[li]
@@ -656,6 +675,10 @@ class GptOssOVGRPOEngine:
                     d_h = d_mid + d_x_attn
 
             del h_in, h_in_f, o_heads, lse, norm_attn, d_mid
+            # Under zero-state Full-FT, flush each layer immediately so peak grad VRAM stays ~1.7 GiB instead of 40 GiB.
+            if self._zero_state and pending_comms:
+                self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_zero_state)
+                pending_comms.clear()
 
         # Optional embedding gradient if embed_tokens is trainable
         if first_li == 0 and self.weights.backbone.embed_tokens.weight.requires_grad:

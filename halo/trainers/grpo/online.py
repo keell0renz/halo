@@ -112,7 +112,8 @@ class DistributedOnlineGRPOTrainer(
         training_args, kwargs = self._begin_on_policy_init(args, kwargs)
         if self._packed_microbatch_tokens is not None:
             reject_trainer_refusal(type(self), self.PACKED_ROWS_REFUSAL, PACKED_KNOB)
-        grpo_args = require_vllm_server_mode(training_args)
+        in_engine_no_vllm = (not getattr(training_args, "use_vllm", True)) and co_inference_rollout()
+        grpo_args = training_args if in_engine_no_vllm else require_vllm_server_mode(training_args)
         reject_tool_calling_loop(args, kwargs)
         reject_unshared_rollout_func(self.parallelism_config, args, kwargs)
         self._adopt_advantage_hooks(kwargs)
@@ -121,13 +122,17 @@ class DistributedOnlineGRPOTrainer(
         early_stop = build_early_stop_callback(
             kwargs.pop("early_stop", EarlyStopConfig()),
             gap_key=SAMPLING_LOGP_GAP_KEY,
-            gap_logged=grpo_args.vllm_importance_sampling_correction,
+            gap_logged=bool(getattr(grpo_args, "vllm_importance_sampling_correction", False)),
         )
 
         self._last_rewards_per_func: torch.Tensor | None = None
 
-        with self._installing_trl_vllm_client(), self._supplying_kl_reference():
-            super().__init__(*args, **kwargs)
+        if in_engine_no_vllm:
+            with self._supplying_kl_reference():
+                super().__init__(*args, **kwargs)
+        else:
+            with self._installing_trl_vllm_client(), self._supplying_kl_reference():
+                super().__init__(*args, **kwargs)
         if early_stop is not None:
             self.add_callback(early_stop)
 
@@ -252,6 +257,8 @@ class DistributedOnlineGRPOTrainer(
     def _install_weight_sync(self) -> None:
         """TRL unfolds DTensors only under ``is_fsdp_enabled``, which the toolkit's ``fully_shard`` under accelerate
         MULTI_GPU never sets, so it would forward them verbatim and deadlock against the trainer-vLLM NCCL group."""
+        if not self.use_vllm and co_inference_rollout():
+            return
         if getattr(self, "vllm_generation", None) is None:
             raise RuntimeError(
                 "TRL built no vllm_generation for this trainer, so the distributed-aware weight sync "
@@ -285,7 +292,6 @@ class DistributedOnlineGRPOTrainer(
         has_images = images is not None and any(img is not None for img in images)
         if (
             co_inference_rollout()
-            and self.use_vllm
             and self.model.training
             and not has_images
             and self._can_use_gptoss_in_engine()
@@ -294,7 +300,10 @@ class DistributedOnlineGRPOTrainer(
             and isinstance(prompt_ids[0], (list, tuple))
         ):
             with self._phase_timers.span(Phase.ROLLOUT, "host"):
-                result = self._co_inference_generate_single_turn(prompt_ids)
+                if self.use_vllm:
+                    result = self._co_inference_generate_single_turn(prompt_ids)
+                else:
+                    result = self._in_engine_only_generate_single_turn(prompt_ids)
             return self._broadcast_object_from_tp_leader(result)
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
@@ -532,6 +541,43 @@ class DistributedOnlineGRPOTrainer(
             rank_logprobs.append(lps)
 
         return rank_comp_ids, rank_logprobs
+
+    def _in_engine_only_generate_single_turn(self, local_prompt_ids: list[list[int]]):
+        """100% in-engine CUDA-Graph rollout on live trainer weights (0 ms weight sync, 0 vLLM server, W/W GPUs active)."""
+        self._ensure_gptoss_engines()
+        self._gptoss_weight_view.sync_dirty_dtensors()
+        temperature = float(getattr(self, "temperature", 1.0))
+        top_p = float(getattr(self, "top_p", 1.0))
+        raw_top_k = getattr(self, "top_k", -1)
+        local_top_k = int(raw_top_k) if (raw_top_k is not None and int(raw_top_k) > 0) else 0
+        raw_min_p = getattr(self, "min_p", 0.0)
+        min_p = 0.0 if raw_min_p is None else float(raw_min_p)
+        rep_pen = float(getattr(self, "repetition_penalty", 1.0) or 1.0)
+        max_tokens = int(getattr(self, "max_completion_length", 512) or 512)
+        eos_ids = getattr(self._tokenizer, "eos_token_id", None)
+        trl_eos = getattr(self, "eos_token_ids", None)
+        cfg_eos = getattr(self.accelerator.unwrap_model(self.model).config, "eos_token_id", None)
+        gen_cfg = getattr(self, "generation_config", None)
+        gcfg_eos = getattr(gen_cfg, "eos_token_id", None) if gen_cfg is not None else None
+        stop_ids: set[int] = set()
+        for raw_eos in (eos_ids, trl_eos, cfg_eos, gcfg_eos):
+            if isinstance(raw_eos, int):
+                stop_ids.add(raw_eos)
+            elif isinstance(raw_eos, (list, tuple, set)):
+                stop_ids.update(int(x) for x in raw_eos)
+
+        gen_out = self._gptoss_generator.generate(
+            [list(p) for p in local_prompt_ids],
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=local_top_k,
+            min_p=min_p,
+            repetition_penalty=rep_pen,
+            eos_token_ids=stop_ids,
+            seed=None,
+        )
+        return list(gen_out["completion_ids"]), list(gen_out["logprobs"])
 
     def _calculate_rewards(self, *args, **kwargs):
         """Stash TRL's gathered per-function rewards, so the advantage hooks see the full group set."""
