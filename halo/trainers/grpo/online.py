@@ -270,6 +270,19 @@ class DistributedOnlineGRPOTrainer(
             result = super()._generate_single_turn(*args, **kwargs)
         return self._broadcast_object_from_tp_leader(result)
 
+    def create_optimizer(self):
+        """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if should_enable_zero_state_sr(unwrapped):
+            dev = next(unwrapped.parameters()).device
+            dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
+            self._zero_state_dummy_param = dummy
+            self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+            if is_global_main_process():
+                logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+            return self.optimizer
+        return super().create_optimizer()
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Engage model-agnostic reverse-order Philox SR when 100% Full-FT would OOM AdamW on <=120 GiB GPUs."""
         if model.training and self._zero_state_sr is None:
