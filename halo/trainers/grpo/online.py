@@ -323,6 +323,7 @@ class DistributedOnlineGRPOTrainer(
                     )
                     use_zero = trainable_elems >= 10_000_000_000
             if use_zero:
+                unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
                 dummy = torch.nn.Parameter(torch.zeros(1, device=next(unwrapped.parameters()).device), requires_grad=True)
                 self._zero_state_dummy_param = dummy
                 self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))

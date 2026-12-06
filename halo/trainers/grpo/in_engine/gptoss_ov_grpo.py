@@ -590,7 +590,9 @@ class GptOssOVGRPOEngine:
                     (lb.b_down_param, "d_b_down"),
                 ):
                     if p_ref is not None and p_ref.requires_grad and g_key in moe_grads:
-                        self._dispatch_grad_sync(p_ref, moe_grads[g_key], pending_comms, sync_grads)
+                        self._dispatch_grad_sync(
+                            p_ref, moe_grads[g_key], pending_comms, sync_grads, is_expert_param=True
+                        )
             if router_trainable and "d_w_router" in moe_grads:
                 self._dispatch_grad_sync(lb.router_w_param, moe_grads["d_w_router"], pending_comms, sync_grads)
                 if lb.router_b_param is not None and lb.router_b_param.requires_grad and "d_b_router" in moe_grads:
@@ -744,11 +746,20 @@ class GptOssOVGRPOEngine:
         grad_full: torch.Tensor,
         pending: list[tuple[nn.Parameter, torch.Tensor, Any, bool, torch.Tensor | None]],
         sync_grads: bool,
+        *,
+        is_expert_param: bool = False,
     ) -> None:
         """Fire async DDP all_reduce or FSDP2 reduce_scatter_tensor immediately so comm overlaps with lower layers."""
         is_dt = isinstance(param.data, DTensor) or isinstance(param, DTensor)
         grad_cast = grad_full.to(param.dtype).contiguous()
         dist_active = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+
+        # Under EP>=2, local expert shards belong to distinct experts per EP rank: never all_reduce across EP ranks.
+        if is_expert_param and self.weights.ep_size > 1 and not is_dt:
+            if self.weights.ep_size > 1:
+                grad_cast.div_(float(self.weights.ep_size))
+            pending.append((param, grad_cast, None, False, None))
+            return
 
         if is_dt:
             local_p = param.to_local()
