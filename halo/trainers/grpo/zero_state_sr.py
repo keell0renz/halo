@@ -111,6 +111,7 @@ class ZeroStatePhiloxSRController:
                     self._grad_norm_sq.add_(grad.float().square().sum())
                 seed = 42 + self._step_counter * 104729 + _pidx * 97
                 stochastic_rms_step_bf16_(param.data, grad.contiguous(), self._lr, seed)
+                torch.autograd.graph.increment_version(param)
                 param.grad = None
 
             self._handles.append(p.register_post_accumulate_grad_hook(_hook))
