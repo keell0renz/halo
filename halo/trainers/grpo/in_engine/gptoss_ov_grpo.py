@@ -784,7 +784,8 @@ class GptOssOVGRPOEngine:
                 work.wait()
             if self._zero_state and not is_dt:
                 stochastic_rms_step_bf16_(param.data, local_grad, lr_zero_state, seed_base + idx * 97)
-                torch.autograd.graph.increment_version(param)
+                with torch.inference_mode(False):
+                    torch.autograd.graph.increment_version(param)
                 continue
             with torch.inference_mode(False):
                 normal_grad = local_grad.clone() if local_grad.is_inference() else local_grad
