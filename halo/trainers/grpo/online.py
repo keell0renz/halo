@@ -24,6 +24,7 @@ from halo.env import (
     online_grpo_auto_chunked_logprobs,
     online_grpo_auto_fuse_pass,
     ov_grpo_inference_mode,
+    ov_grpo_zero_state,
 )
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.runtime.ranks import is_global_main_process
@@ -308,6 +309,27 @@ class DistributedOnlineGRPOTrainer(
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
         return self._broadcast_object_from_tp_leader(result)
+
+    def create_optimizer(self):
+        """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if ov_grpo_inference_mode() and self._can_use_gptoss_ov_grpo():
+            use_zero = ov_grpo_zero_state()
+            if not use_zero and torch.cuda.is_available():
+                total_gib = torch.cuda.get_device_properties(next(unwrapped.parameters()).device).total_memory / (1024**3)
+                if total_gib <= 120.0:
+                    trainable_elems = sum(
+                        p.numel() for p in unwrapped.parameters() if p.requires_grad and not hasattr(p, "to_local")
+                    )
+                    use_zero = trainable_elems >= 10_000_000_000
+            if use_zero:
+                dummy = torch.nn.Parameter(torch.zeros(1, device=next(unwrapped.parameters()).device), requires_grad=True)
+                self._zero_state_dummy_param = dummy
+                self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+                if is_global_main_process():
+                    logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+                return self.optimizer
+        return super().create_optimizer()
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Run ``GptOssOVGRPOEngine`` in ``100% torch.inference_mode()`` when eligible, else standard TRL step."""
