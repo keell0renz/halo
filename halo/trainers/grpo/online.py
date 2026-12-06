@@ -274,6 +274,7 @@ class DistributedOnlineGRPOTrainer(
         """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
         unwrapped = self.accelerator.unwrap_model(self.model)
         if should_enable_zero_state_sr(unwrapped):
+            unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
             dev = next(unwrapped.parameters()).device
             dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
             self._zero_state_dummy_param = dummy
