@@ -466,7 +466,9 @@ if HAS_TRITON:
                 pad_ok = tl.load(Mask_ptr + b * seq_len + offs_n, mask=n_valid, other=0) != 0
                 n_valid = n_valid & pad_ok
 
-            k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0)
+            k = tl.load(
+                k_base + offs_n[:, None] * stride_kn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0
+            )
             qk = tl.dot(q, tl.trans(k)) * scale
 
             mask = (offs_n[None, :] <= offs_m[:, None]) & n_valid[None, :]
@@ -479,7 +481,9 @@ if HAS_TRITON:
             p = tl.where(mask, tl.exp(qk - m_ij[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
 
-            v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0)
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_vn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0
+            )
             acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
             m_i = m_ij
 
@@ -572,8 +576,16 @@ if HAS_TRITON:
         offs_d = tl.arange(0, 64)
         m_valid = offs_m < seq_len
 
-        q = tl.load(Q_ptr + b * stride_qb + hq * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :], mask=m_valid[:, None], other=0.0)
-        do = tl.load(DOut_ptr + b * stride_ob + offs_m[:, None] * stride_om + hq * stride_oh + offs_d[None, :], mask=m_valid[:, None], other=0.0)
+        q = tl.load(
+            Q_ptr + b * stride_qb + hq * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :],
+            mask=m_valid[:, None],
+            other=0.0,
+        )
+        do = tl.load(
+            DOut_ptr + b * stride_ob + offs_m[:, None] * stride_om + hq * stride_oh + offs_d[None, :],
+            mask=m_valid[:, None],
+            other=0.0,
+        )
         lse = tl.load(Lse_ptr + (b * H_Q + hq) * seq_len + offs_m, mask=m_valid, other=0.0)
         delta = tl.load(Delta_ptr + (b * H_Q + hq) * seq_len + offs_m, mask=m_valid, other=0.0)
 
@@ -596,8 +608,12 @@ if HAS_TRITON:
                 pad_ok = tl.load(Mask_ptr + b * seq_len + offs_n, mask=n_valid, other=0) != 0
                 n_valid = n_valid & pad_ok
 
-            k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0)
-            v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0)
+            k = tl.load(
+                k_base + offs_n[:, None] * stride_kn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0
+            )
+            v = tl.load(
+                v_base + offs_n[:, None] * stride_vn + offs_d[None, :], mask=offs_n[:, None] < seq_len, other=0.0
+            )
 
             qk = tl.dot(q, tl.trans(k)) * scale
             mask = (offs_n[None, :] <= offs_m[:, None]) & n_valid[None, :] & m_valid[:, None]
@@ -660,8 +676,16 @@ if HAS_TRITON:
             pad_ok = tl.load(Mask_ptr + b * seq_len + offs_n, mask=n_in_bounds, other=0) != 0
             n_valid = n_valid & pad_ok
 
-        k = tl.load(K_ptr + b * stride_kb + hkv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :], mask=n_in_bounds[:, None], other=0.0)
-        v = tl.load(V_ptr + b * stride_vb + hkv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :], mask=n_in_bounds[:, None], other=0.0)
+        k = tl.load(
+            K_ptr + b * stride_kb + hkv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :],
+            mask=n_in_bounds[:, None],
+            other=0.0,
+        )
+        v = tl.load(
+            V_ptr + b * stride_vb + hkv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :],
+            mask=n_in_bounds[:, None],
+            other=0.0,
+        )
 
         dk_acc = tl.zeros([BLOCK_N, 64], dtype=tl.float32)
         dv_acc = tl.zeros([BLOCK_N, 64], dtype=tl.float32)
@@ -1047,8 +1071,12 @@ def _eager_varlen_sink_dqdkdv_bwd(
         dq_b = torch.matmul(ds, k_rep) * scaling
         dk_rep = torch.matmul(ds.transpose(-2, -1), qb) * scaling
         dq[s:e] = dq_b.transpose(0, 1).to(query.dtype)
-        dk[s:e] = (dk_rep.view(h_kv, group, sl, d_dim).sum(dim=1) if group > 1 else dk_rep).transpose(0, 1).to(key.dtype)
-        dv[s:e] = (dv_rep.view(h_kv, group, sl, d_dim).sum(dim=1) if group > 1 else dv_rep).transpose(0, 1).to(value.dtype)
+        dk[s:e] = (
+            (dk_rep.view(h_kv, group, sl, d_dim).sum(dim=1) if group > 1 else dk_rep).transpose(0, 1).to(key.dtype)
+        )
+        dv[s:e] = (
+            (dv_rep.view(h_kv, group, sl, d_dim).sum(dim=1) if group > 1 else dv_rep).transpose(0, 1).to(value.dtype)
+        )
     return dq, dk, dv
 
 
@@ -1179,7 +1207,9 @@ if HAS_TRITON:
         m_valid = offs_m < seq_len
         t_m = seq_start + offs_m.to(tl.int64)
 
-        q = tl.load(Q_ptr + t_m[:, None] * stride_qt + hq * stride_qh + offs_d[None, :], mask=m_valid[:, None], other=0.0)
+        q = tl.load(
+            Q_ptr + t_m[:, None] * stride_qt + hq * stride_qh + offs_d[None, :], mask=m_valid[:, None], other=0.0
+        )
         sink_val = tl.load(Sink_ptr + hq).to(tl.float32)
         m_i = tl.full([BLOCK_M], sink_val, dtype=tl.float32)
         l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
@@ -1197,7 +1227,9 @@ if HAS_TRITON:
             n_valid = offs_n < seq_len
             t_n = seq_start + offs_n.to(tl.int64)
 
-            k = tl.load(K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
+            k = tl.load(
+                K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+            )
             qk = tl.dot(q, tl.trans(k)) * scale
             mask = (offs_n[None, :] <= offs_m[:, None]) & n_valid[None, :]
             if WINDOW > 0:
@@ -1209,7 +1241,9 @@ if HAS_TRITON:
             p = tl.where(mask, tl.exp(qk - m_ij[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
 
-            v = tl.load(V_ptr + t_n[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
+            v = tl.load(
+                V_ptr + t_n[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+            )
             acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
             m_i = m_ij
 
@@ -1264,7 +1298,9 @@ if HAS_TRITON:
         n_valid = offs_n < seq_len
         t_n = seq_start + offs_n.to(tl.int64)
 
-        k = tl.load(K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
+        k = tl.load(
+            K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+        )
         dv_acc = tl.zeros([BLOCK_N, 64], dtype=tl.float32)
 
         hi_m = tl.minimum(seq_len, start_n + BLOCK_N + WINDOW - 1) if WINDOW > 0 else seq_len
@@ -1347,8 +1383,12 @@ if HAS_TRITON:
         m_valid = offs_m < seq_len
         t_m = seq_start + offs_m.to(tl.int64)
 
-        q = tl.load(Q_ptr + t_m[:, None] * stride_qt + hq * stride_qh + offs_d[None, :], mask=m_valid[:, None], other=0.0)
-        do = tl.load(DOut_ptr + t_m[:, None] * stride_dot + hq * stride_doh + offs_d[None, :], mask=m_valid[:, None], other=0.0)
+        q = tl.load(
+            Q_ptr + t_m[:, None] * stride_qt + hq * stride_qh + offs_d[None, :], mask=m_valid[:, None], other=0.0
+        )
+        do = tl.load(
+            DOut_ptr + t_m[:, None] * stride_dot + hq * stride_doh + offs_d[None, :], mask=m_valid[:, None], other=0.0
+        )
         lse = tl.load(Lse_ptr + hq * n_tot + t_m, mask=m_valid, other=0.0)
         delta = tl.load(Delta_ptr + hq * n_tot + t_m, mask=m_valid, other=0.0)
 
@@ -1365,8 +1405,12 @@ if HAS_TRITON:
             n_valid = offs_n < seq_len
             t_n = seq_start + offs_n.to(tl.int64)
 
-            k = tl.load(K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
-            v = tl.load(V_ptr + t_n[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
+            k = tl.load(
+                K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+            )
+            v = tl.load(
+                V_ptr + t_n[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+            )
 
             qk = tl.dot(q, tl.trans(k)) * scale
             mask = (offs_n[None, :] <= offs_m[:, None]) & n_valid[None, :] & m_valid[:, None]
@@ -1432,8 +1476,12 @@ if HAS_TRITON:
         n_valid = offs_n < seq_len
         t_n = seq_start + offs_n.to(tl.int64)
 
-        k = tl.load(K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
-        v = tl.load(V_ptr + t_n[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :], mask=n_valid[:, None], other=0.0)
+        k = tl.load(
+            K_ptr + t_n[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+        )
+        v = tl.load(
+            V_ptr + t_n[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :], mask=n_valid[:, None], other=0.0
+        )
 
         dk_acc = tl.zeros([BLOCK_N, 64], dtype=tl.float32)
         dv_acc = tl.zeros([BLOCK_N, 64], dtype=tl.float32)
@@ -1449,8 +1497,16 @@ if HAS_TRITON:
 
             for g in tl.static_range(GQA_GROUP):
                 hq = hkv * GQA_GROUP + g
-                q = tl.load(Q_ptr + t_m[:, None] * stride_qt + hq * stride_qh + offs_d[None, :], mask=m_valid[:, None], other=0.0)
-                do = tl.load(DOut_ptr + t_m[:, None] * stride_dot + hq * stride_doh + offs_d[None, :], mask=m_valid[:, None], other=0.0)
+                q = tl.load(
+                    Q_ptr + t_m[:, None] * stride_qt + hq * stride_qh + offs_d[None, :],
+                    mask=m_valid[:, None],
+                    other=0.0,
+                )
+                do = tl.load(
+                    DOut_ptr + t_m[:, None] * stride_dot + hq * stride_doh + offs_d[None, :],
+                    mask=m_valid[:, None],
+                    other=0.0,
+                )
                 lse = tl.load(Lse_ptr + hq * n_tot + t_m, mask=m_valid, other=0.0)
                 delta = tl.load(Delta_ptr + hq * n_tot + t_m, mask=m_valid, other=0.0)
 

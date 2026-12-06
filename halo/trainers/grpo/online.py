@@ -329,15 +329,16 @@ class DistributedOnlineGRPOTrainer(
         if ov_grpo_inference_mode() and (self._can_use_gptoss_ov_grpo() or self._can_use_universal_ov_grpo()):
             use_zero = ov_grpo_zero_state()
             if not use_zero and torch.cuda.is_available():
-                total_gib = torch.cuda.get_device_properties(next(unwrapped.parameters()).device).total_memory / (1024**3)
-                if total_gib <= 120.0:
-                    trainable_elems = sum(
-                        p.numel() for p in unwrapped.parameters() if p.requires_grad and not hasattr(p, "to_local")
-                    )
-                    use_zero = trainable_elems >= 10_000_000_000
+                from halo.trainers.grpo.in_engine.universal_ov_grpo import (  # noqa: PLC0415
+                    should_enable_universal_zero_state,
+                )
+
+                use_zero = should_enable_universal_zero_state(unwrapped)
             if use_zero:
                 unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
-                dummy = torch.nn.Parameter(torch.zeros(1, device=next(unwrapped.parameters()).device), requires_grad=True)
+                dummy = torch.nn.Parameter(
+                    torch.zeros(1, device=next(unwrapped.parameters()).device), requires_grad=True
+                )
                 self._zero_state_dummy_param = dummy
                 self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
                 if is_global_main_process():
@@ -347,10 +348,7 @@ class DistributedOnlineGRPOTrainer(
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Run ``GptOssOVGRPOEngine`` or ``UniversalOVGRPOEngine`` when eligible, else standard TRL step."""
-        if (
-            ov_grpo_inference_mode()
-            and self._can_use_gptoss_ov_grpo()
-        ):
+        if ov_grpo_inference_mode() and self._can_use_gptoss_ov_grpo():
             with self._phase_timers.span(Phase.MICRO_STEP):
                 model.train()
                 if not (isinstance(inputs, dict) and "completion_ids" in inputs):
@@ -384,7 +382,7 @@ class DistributedOnlineGRPOTrainer(
                         loss_mask = effective_loss_mask(inputs)
                         mode = str(getattr(self, "vllm_importance_sampling_mode", "token_truncate"))
                         seq_lvl = mode.startswith("sequence")
-                        ratio_metric = ov_out["ratio_2d"][:, :1] if seq_lvl else ov_out["ratio_2d"]
+                        ratio_metric = ov_out["ratio_seq_2d"] if seq_lvl else ov_out["ratio_2d"]
                         self._record_loss_forward_metrics(
                             inputs,
                             ov_out["logps_2d"],
@@ -602,10 +600,17 @@ class DistributedOnlineGRPOTrainer(
             merged = local_results
         by_idx = {g_idx: (c_ids, lps) for g_idx, c_ids, lps in merged}
         start = rank * local_n
-        return [by_idx[g][0] for g in range(start, start + local_n)], [by_idx[g][1] for g in range(start, start + local_n)]
+        return [by_idx[g][0] for g in range(start, start + local_n)], [
+            by_idx[g][1] for g in range(start, start + local_n)
+        ]
 
     def _universal_in_engine_only_generate_single_turn(self, local_prompt_ids: list[list[int]]):
         self._ensure_universal_engines()
+        cur_step = int(self.state.global_step)
+        if cur_step != getattr(self, "_last_loaded_step", -1):
+            with self._phase_timers.span(Phase.SYNC, "host"):
+                pass
+            self._last_loaded_step = cur_step
         temperature = float(getattr(self, "temperature", 1.0))
         top_p = float(getattr(self, "top_p", 1.0))
         raw_top_k = getattr(self, "top_k", -1)
@@ -654,7 +659,8 @@ class DistributedOnlineGRPOTrainer(
             # Support LoRA on q/k/v/o attention projections (folded into static-data_ptr mirrors + exact LoRA VJPs).
             for name, p in unwrapped.named_parameters():
                 if p.requires_grad and not any(
-                    tag in name for tag in (".self_attn.q_proj.", ".self_attn.k_proj.", ".self_attn.v_proj.", ".self_attn.o_proj.")
+                    tag in name
+                    for tag in (".self_attn.q_proj.", ".self_attn.k_proj.", ".self_attn.v_proj.", ".self_attn.o_proj.")
                 ):
                     return False
         return True
@@ -831,7 +837,13 @@ class DistributedOnlineGRPOTrainer(
     def _in_engine_only_generate_single_turn(self, local_prompt_ids: list[list[int]]):
         """100% in-engine CUDA-Graph rollout on live trainer weights (0 ms weight sync, 0 vLLM server, W/W GPUs active)."""
         self._ensure_gptoss_engines()
-        self._gptoss_weight_view.sync_dirty_dtensors()
+        cur_step = int(self.state.global_step)
+        if cur_step != getattr(self, "_last_loaded_step", -1):
+            with self._phase_timers.span(Phase.SYNC, "host"):
+                self._gptoss_weight_view.sync_dirty_dtensors()
+            self._last_loaded_step = cur_step
+        else:
+            self._gptoss_weight_view.sync_dirty_dtensors()
         temperature = float(getattr(self, "temperature", 1.0))
         top_p = float(getattr(self, "top_p", 1.0))
         raw_top_k = getattr(self, "top_k", -1)

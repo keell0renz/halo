@@ -1,11 +1,5 @@
-"""Fused Triton kernels for death-optimized GptOss inference and OV-GRPO:
-
-1. ``fused_rmsnorm`` / ``fused_add_rmsnorm``: single-pass SRAM residual add + RMSNorm.
-2. ``fused_moe_combine_add_rmsnorm``: fuses K-expert weighted sum + residual add + next-layer RMSNorm in SRAM.
-3. ``gptoss_indirect_moe_forward``: static-grid indirect active-K-expert Gather-GEMM + fused GptOss clamped-GLU
-   (``alpha=1.702, limit=7.0``) directly over live ``EPGptOssMoELayer`` weights with zero sorting, zero host syncs,
-   zero atomics, and 100% static shapes for ``torch.cuda.CUDAGraph``.
-"""
+"""Fused Triton kernels for GptOss inference and OV-GRPO: SRAM residual add + RMSNorm, K-expert MoE combine +
+residual + RMSNorm, and static-grid indirect active-K-expert Gather-GEMM with clamped GLU over live weights."""
 
 from __future__ import annotations
 
@@ -224,8 +218,12 @@ def fused_rope_and_write_kv(
     sin = sin_table[pos].unsqueeze(1)[..., :half_d]
     qt = q.transpose(1, 2).float()
     kt = k.transpose(1, 2).float()
-    q_rot = torch.cat((qt[..., :half_d] * cos - qt[..., half_d:] * sin, qt[..., half_d:] * cos + qt[..., :half_d] * sin), dim=-1).to(q.dtype)
-    k_rot = torch.cat((kt[..., :half_d] * cos - kt[..., half_d:] * sin, kt[..., half_d:] * cos + kt[..., :half_d] * sin), dim=-1).to(k.dtype)
+    q_rot = torch.cat(
+        (qt[..., :half_d] * cos - qt[..., half_d:] * sin, qt[..., half_d:] * cos + qt[..., :half_d] * sin), dim=-1
+    ).to(q.dtype)
+    k_rot = torch.cat(
+        (kt[..., :half_d] * cos - kt[..., half_d:] * sin, kt[..., half_d:] * cos + kt[..., :half_d] * sin), dim=-1
+    ).to(k.dtype)
     q_out.copy_(q_rot)
     cache_pos = (pos % ring_cap) if ring_cap > 0 else pos.clamp(0, cap - 1)
     idx = cache_pos.unsqueeze(1).unsqueeze(-1).expand(bsz, h_kv, q_len, head_dim)
@@ -263,8 +261,10 @@ def gptoss_indirect_moe_slots(
     if not ids_flat.is_contiguous():
         ids_flat = ids_flat.contiguous()
 
-    act = act_buf if (act_buf is not None and act_buf.shape == (n_slots, inter_dim)) else torch.empty(
-        (n_slots, inter_dim), device=x.device, dtype=x.dtype
+    act = (
+        act_buf
+        if (act_buf is not None and act_buf.shape == (n_slots, inter_dim))
+        else torch.empty((n_slots, inter_dim), device=x.device, dtype=x.dtype)
     )
     out_slots = (
         out_slots_buf

@@ -1,19 +1,6 @@
-"""Model-agnostic live-weight ``torch.inference_mode()`` rollout generator + adaptive co-inference balancer.
-
-Runs rollouts directly on the trainer GPU's live weights (Full-FT or PEFT/LoRA, zero weight copy, zero extra
-weight VRAM) concurrently with vLLM (50/50 adaptive split) or standalone when ``use_vllm=false``:
-  1. Works across any Halo model family (dense, MoE, hybrid Mamba-2+MoE+Attn, composite VLMs, and PEFT LoRA
-     on any target modules) via the model's exact forward + ``HeadTransform``.
-  2. Temporarily switches to ``eval()`` + ``use_cache=True`` inside ``torch.inference_mode()`` and restores
-     training state in ``finally:`` so ``gradient_checkpointing`` never disables KV / Mamba-2 state caches.
-  3. Passes ``logits_to_keep=1`` when supported so prefill never allocates ``[B, P, V]`` logits.
-  4. Computes exact temperature-scaled ``log_softmax(logits / T)`` per generated token (``0.0000`` nats policy
-     mismatch on trainer-generated completions).
-  5. ``CoInferenceLoadBalancer`` measures per-sequence wall time on vLLM vs trainer GPUs and automatically
-     converges to the exact optimal split ``n_vllm`` minimizing ``max(t_vllm, t_local)``.
-
-Builds on public MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo).
-"""
+"""Model-agnostic live-weight ``torch.inference_mode()`` rollout generator and adaptive co-inference load balancer
+across vLLM and trainer GPUs (or standalone ``use_vllm=false``) for Full-FT and PEFT/LoRA.
+Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
 
 from __future__ import annotations
 
@@ -75,7 +62,9 @@ class CoInferenceLoadBalancer:
         if n_vllm > 0 and t_vllm > 0.0:
             sv = t_vllm / float(n_vllm)
             self._vllm_sec_per_seq = (
-                sv if self._vllm_sec_per_seq is None else (1.0 - self._ema_alpha) * self._vllm_sec_per_seq + self._ema_alpha * sv
+                sv
+                if self._vllm_sec_per_seq is None
+                else (1.0 - self._ema_alpha) * self._vllm_sec_per_seq + self._ema_alpha * sv
             )
         if n_local_max > 0 and t_local > 0.0:
             sl = t_local / float(n_local_max)

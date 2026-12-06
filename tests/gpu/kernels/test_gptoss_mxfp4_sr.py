@@ -32,8 +32,14 @@ def _check_mxfp4_unbiased_expectation() -> dict[str, bool]:
     lr_step = 0.02
     rms_per_e = grad.reshape(4, -1).square().mean(dim=1).sqrt().view(4, 1, 1)
     expected = (w_q0 - (lr_step / rms_per_e) * grad).clamp(
-        min=-6.0 * torch.ldexp(torch.ones_like(scales0, dtype=torch.float32), scales0.to(torch.int32) - 127).repeat_interleave(32, dim=-1),
-        max=6.0 * torch.ldexp(torch.ones_like(scales0, dtype=torch.float32), scales0.to(torch.int32) - 127).repeat_interleave(32, dim=-1),
+        min=-6.0
+        * torch.ldexp(torch.ones_like(scales0, dtype=torch.float32), scales0.to(torch.int32) - 127).repeat_interleave(
+            32, dim=-1
+        ),
+        max=6.0
+        * torch.ldexp(torch.ones_like(scales0, dtype=torch.float32), scales0.to(torch.int32) - 127).repeat_interleave(
+            32, dim=-1
+        ),
     )
 
     n_trials = 256
@@ -118,9 +124,7 @@ def _check_bf16_and_lm_head_sr() -> dict[str, bool]:
         return dl
 
     w_copy = w_head.clone()
-    d_h_tiled = tiled_lm_head_global_rms_step_bf16_(
-        w_copy, h_in, _dl_fn, lr_step=1e-4, seed=42, vocab_tile=8192
-    )
+    d_h_tiled = tiled_lm_head_global_rms_step_bf16_(w_copy, h_in, _dl_fn, lr_step=1e-4, seed=42, vocab_tile=8192)
     torch.testing.assert_close(d_h_tiled, d_h_ref, atol=2e-2, rtol=2e-2)
     assert not torch.equal(w_copy, w_head), "tiled_lm_head_global_rms_step_bf16_ did not update weights"
     return {"bf16_and_lm_head_sr_parity": True}
@@ -179,7 +183,7 @@ def _check_gptoss_20b_1gpu_mxfp4_vram() -> dict[str, bool]:
 
     torch.cuda.synchronize(device)
     peak_gib = torch.cuda.max_memory_allocated(device) / (1024.0**3)
-    print(f"[test_gptoss_mxfp4_sr] Full 20.9B gpt-oss-20b 1-GPU MXFP4 RLVR peak VRAM: {peak_gib:.2f} GiB", flush=True)
+    print(f"[test_gptoss_mxfp4_sr] Full 20.9B gpt-oss-20b 1-GPU MXFP4 RLVR peak VRAM: {peak_gib:.2f} GiB", flush=True)  # noqa: T201
     del expert_banks, dense_weights
     gc.collect()
     torch.cuda.empty_cache()

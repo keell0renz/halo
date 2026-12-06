@@ -1,22 +1,6 @@
-"""Full ``OV-GRPO`` engine for ``GptOssForCausalLM`` in ``100% torch.inference_mode()``.
-
-Implements:
-  1. ``GptOssLiveWeightView``: zero-copy direct views for plain tensors and static-``data_ptr()`` dirty-only
-     materialized mirrors for FSDP2 ``DTensor`` parameters, shared between ``GptOssInEngineGenerator`` (Pillar 2)
-     and ``GptOssOVGRPOEngine`` (Pillar 3) so CUDA Graphs never invalidate across RL steps.
-  2. Zero-padding varlen ``[N_tot, D]`` single forward pass caching ``Flash LSE`` and per-layer activations
-     strictly from ``first_trainable_layer`` upward (``0`` autograd graph, ``0`` recomputation, ``0`` second pass).
-  3. Closed-form ``16k``-vocabulary-tiled ``201k`` ``lm_head`` GRPO + importance-sampling pullback computing exact
-     per-token log-probs, ``sampling_logp_difference``, ``importance_sampling_ratio``, and ``dL / dh_normed``.
-  4. Top-down ``OV-GRPO`` layerwise pullback:
-     - Skips ``dW`` on frozen MoE experts completely (computing ``dX`` only via ``fast_grouped_mm``).
-     - Uses 2-GEMM ``dV = P^T dO`` sink value transport when ``q_proj``/``k_proj`` are frozen (or exact
-       ``dqdkdv`` controlled by ``HALO_OV_GRPO_TOP_K_QK`` dial ``0`` / ``K`` / ``-1``).
-     - Fires overlapped async DDP ``all_reduce`` / FSDP2 ``reduce_scatter_tensor`` per layer on a dedicated
-       communication handle while computing lower layers.
-
-Builds on public MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo).
-"""
+"""Inference-mode OV-GRPO engine for ``GptOssForCausalLM`` (varlen forward, 16k-tiled 201k ``lm_head`` GRPO+IS
+pullback, top-down layerwise pullback with Philox sub-ULP stochastic rounding and overlapped FSDP2/DDP reductions).
+Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
 
 from __future__ import annotations
 
@@ -31,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.env import ov_grpo_top_k_qk, ov_grpo_zero_state
 from halo.kernels.gptoss_fast_moe import extract_gptoss_moe_weights, fused_add_rmsnorm, fused_rmsnorm
 from halo.kernels.gptoss_sink_attn import (
@@ -40,6 +25,7 @@ from halo.kernels.gptoss_sink_attn import (
 )
 from halo.kernels.grouped_mm import fast_grouped_mm
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.trainers.grpo.in_engine.universal_ov_grpo import should_enable_universal_zero_state
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +137,11 @@ class GptOssLiveWeightView:
         self._mirrors: dict[int, _MirrorEntry] = {}
         self._lora_mirrors: list[_LoraMirrorEntry] = []
         self.ep_group = ep_group
-        self.ep_size = dist.get_world_size(ep_group) if (ep_group is not None and dist.is_available() and dist.is_initialized()) else 1
+        self.ep_size = (
+            dist.get_world_size(ep_group)
+            if (ep_group is not None and dist.is_available() and dist.is_initialized())
+            else 1
+        )
         self.ep_rank = dist.get_rank(ep_group) if self.ep_size > 1 else 0
 
         self.embed_w = self._register(self.backbone.embed_tokens.weight)
@@ -163,7 +153,9 @@ class GptOssLiveWeightView:
         swa_win = getattr(self.config, "sliding_window", 128)
         swa_win = int(swa_win) if swa_win is not None and int(swa_win) > 0 else 0
         layer_types = getattr(self.config, "layer_types", None)
-        head_dim = int(getattr(self.config, "head_dim", int(self.config.hidden_size) // int(self.config.num_attention_heads)))
+        head_dim = int(
+            getattr(self.config, "head_dim", int(self.config.hidden_size) // int(self.config.num_attention_heads))
+        )
 
         self.layers: list[_OVLayerBundle] = []
         for li, layer in enumerate(self.backbone.layers):
@@ -267,7 +259,9 @@ class GptOssLiveWeightView:
                     o_lora=o_lora,
                 )
             )
-        self.local_num_experts = int(self.layers[0].w_gate.shape[0]) if self.layers else int(self.config.num_local_experts)
+        self.local_num_experts = (
+            int(self.layers[0].w_gate.shape[0]) if self.layers else int(self.config.num_local_experts)
+        )
         self.local_expert_start = self.ep_rank * self.local_num_experts
         self.local_expert_end = self.local_expert_start + self.local_num_experts
 
@@ -389,6 +383,10 @@ class GptOssOVGRPOEngine:
         self._first_trainable_layer = self._find_first_trainable_layer()
         self._zero_state = self._resolve_zero_state()
         self._step_counter = 0
+        self._dirty_slots: dict[int, tuple[int, nn.Parameter]] | None = None
+        self._dirty_flags_gpu: torch.Tensor | None = None
+        self._ep_expert_param_bufs: dict[int, torch.Tensor] = {}
+        self._ep_layer_bufs: list[tuple[nn.Module, torch.Tensor]] = []
 
         # Precompute YaRN RoPE table up to 4096 (grows dynamically if longer)
         self._rope_cap = 2048
@@ -405,16 +403,15 @@ class GptOssOVGRPOEngine:
     def _resolve_zero_state(self) -> bool:
         if ov_grpo_zero_state():
             return True
-        # Auto-engage stateless Philox SR when Full-FT MoE experts are trainable on <=120 GiB GPUs (avoids 209 GiB AdamW OOM).
         if not torch.cuda.is_available():
             return False
-        total_gib = torch.cuda.get_device_properties(self.device).total_memory / (1024**3)
-        if total_gib > 120.0:
-            return False
-        return any(
+        has_fullft_experts = any(
             lb.w_gate_param is not None and lb.w_gate_param.requires_grad and not hasattr(lb.w_gate_param, "to_local")
             for lb in self.weights.layers
         )
+        if not has_fullft_experts:
+            return False
+        return should_enable_universal_zero_state(self.model)
 
     @torch.inference_mode()
     def run_microbatch(
@@ -458,10 +455,12 @@ class GptOssOVGRPOEngine:
             sampling_logps=sampling_per_token_logps,
         )
         if packed is None:
+            bsz_empty = int(completion_ids.shape[0])
             return {
                 "loss": torch.zeros((), device=self.device, dtype=torch.float32),
                 "logps_2d": torch.zeros_like(completion_mask, dtype=torch.float32),
                 "ratio_2d": torch.ones_like(completion_mask, dtype=torch.float32),
+                "ratio_seq_2d": torch.ones((bsz_empty, 1), device=self.device, dtype=torch.float32),
             }
 
         flat_ids = packed["flat_ids"]  # [N_tot]
@@ -518,7 +517,9 @@ class GptOssOVGRPOEngine:
                 cap_lse[li] = lse
 
             o_proj_out = F.linear(o_heads.reshape(n_tot, self.h_q * self.head_dim), lb.o_w, lb.o_b)
-            norm_mlp, x_mid = fused_add_rmsnorm(h, o_proj_out, lb.post_norm_w, lb.post_norm_eps, inplace_residual=False)
+            norm_mlp, x_mid = fused_add_rmsnorm(
+                h, o_proj_out, lb.post_norm_w, lb.post_norm_eps, inplace_residual=False
+            )
             if need_cache:
                 cap_x_mid[li] = x_mid
 
@@ -567,12 +568,16 @@ class GptOssOVGRPOEngine:
             if is_mode.startswith("sequence"):
                 seq_delta = torch.zeros((bsz,), device=self.device, dtype=torch.float32)
                 seq_delta.index_add_(0, seq_of_tok, delta_lp)
-                raw_ratio = torch.exp(seq_delta[seq_of_tok].clamp(-20.0, 20.0))
+                raw_seq_ratio = torch.exp(seq_delta.clamp(-20.0, 20.0))
+                w_is_seq = _clip_is_ratio(raw_seq_ratio, is_mode, is_clip_min, is_clip_max)
+                w_is_tok = w_is_seq[seq_of_tok]
             else:
                 raw_ratio = torch.exp(delta_lp.clamp(-20.0, 20.0))
-            w_is_tok = _clip_is_ratio(raw_ratio, is_mode, is_clip_min, is_clip_max)
+                w_is_tok = _clip_is_ratio(raw_ratio, is_mode, is_clip_min, is_clip_max)
+                w_is_seq = torch.ones((bsz,), device=self.device, dtype=torch.float32)
         else:
             w_is_tok = torch.ones((m_comp,), device=self.device, dtype=torch.float32)
+            w_is_seq = torch.ones((bsz,), device=self.device, dtype=torch.float32)
 
         # Build per-token GRPO loss coefficient c_t so L = sum_t c_t * cur_lp_tok[t]
         world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
@@ -581,7 +586,9 @@ class GptOssOVGRPOEngine:
             coeff_tok = -(w_is_tok * adv_tok) / denom_tok
         else:
             if num_items_in_batch is not None:
-                n_items = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+                n_items = float(
+                    num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch
+                )
                 denom = max(n_items / float(max(world_size, 1)), 1.0)
             else:
                 denom = float(max(m_comp, 1))
@@ -592,6 +599,39 @@ class GptOssOVGRPOEngine:
 
         # Scale coefficient by 1 / grad_accum_steps for gradient accumulation parity
         grad_coeff_tok = coeff_tok / float(max(grad_accum_steps, 1))
+        local_has_signal = int(bool(grad_coeff_tok.any()))
+        if world_size > 1 and sync_grads:
+            sig_t = torch.tensor([local_has_signal], device=self.device, dtype=torch.int32)
+            dist.all_reduce(sig_t, op=dist.ReduceOp.MAX)
+            has_grad_signal = bool(sig_t.item())
+        else:
+            has_grad_signal = bool(local_has_signal)
+
+        if not has_grad_signal:
+            cap_h_in.clear()
+            cap_o_heads.clear()
+            cap_lse.clear()
+            cap_x_mid.clear()
+            cap_topk_ids.clear()
+            cap_topk_wts.clear()
+            if not self._zero_state:
+                with torch.inference_mode(False):
+                    for p in self.model.parameters():
+                        if p.requires_grad and p.grad is None:
+                            p.grad = torch.zeros_like(p)
+            logps_2d = torch.zeros((bsz, comp_width), device=self.device, dtype=torch.float32)
+            ratio_2d = torch.ones((bsz, comp_width), device=self.device, dtype=torch.float32)
+            logps_2d[comp_row_idx, comp_col_idx] = cur_lp_tok
+            ratio_2d[comp_row_idx, comp_col_idx] = w_is_tok
+            return {
+                "loss": loss_scalar.detach(),
+                "logps_2d": logps_2d,
+                "ratio_2d": ratio_2d,
+                "ratio_seq_2d": w_is_seq.unsqueeze(1),
+            }
+
+        if self._zero_state:
+            self._begin_dirty_tracking_step()
 
         # Pass 2 over 16k vocab tiles: exact d_h_normed (+ dW_lm_head if trainable)
         d_h_normed, d_w_lm = _tiled_vocab_pullback(
@@ -620,8 +660,9 @@ class GptOssOVGRPOEngine:
             self._dispatch_grad_sync(self.weights.backbone.norm.weight, d_gamma_f, pending_comms, sync_grads)
 
         # 4. Top-Down OV-GRPO Layerwise Pullback (layer 23 -> first_trainable_layer) + Overlapped Async DDP/FSDP2 Reduce
+        lr_eff = float(lr_zero_state) / float(max(grad_accum_steps, 1))
         if self._zero_state and pending_comms:
-            self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_zero_state)
+            self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_eff)
             pending_comms.clear()
 
         for li in range(self.num_layers - 1, first_li - 1, -1):
@@ -645,7 +686,9 @@ class GptOssOVGRPOEngine:
             r_mlp = torch.rsqrt(x_mid_f.pow(2).mean(dim=-1, keepdim=True) + lb.post_norm_eps)
             norm_mlp = (x_mid_f * r_mlp * lb.post_norm_w.float().unsqueeze(0)).to(self.dtype)
 
-            include_router_dx = bool(router_trainable or (self.top_k_qk_override is not None and self.top_k_qk_override < 0))
+            include_router_dx = bool(
+                router_trainable or (self.top_k_qk_override is not None and self.top_k_qk_override < 0)
+            )
             d_norm_mlp, moe_grads = _moe_grouped_vjp(
                 norm_mlp=norm_mlp,
                 d_out=d_h.to(self.dtype),
@@ -742,7 +785,11 @@ class GptOssOVGRPOEngine:
                 if lb.v_b_param is not None and lb.v_b_param.requires_grad:
                     self._dispatch_grad_sync(lb.v_b_param, d_v_flat.float().sum(dim=0), pending_comms, sync_grads)
 
-                need_d_prev = (li > first_li) or lb.in_norm_param.requires_grad or self.weights.backbone.embed_tokens.weight.requires_grad
+                need_d_prev = (
+                    (li > first_li)
+                    or lb.in_norm_param.requires_grad
+                    or self.weights.backbone.embed_tokens.weight.requires_grad
+                )
                 if need_d_prev:
                     d_norm_attn = d_v_flat @ lb.v_w  # [N_tot, D]
                     if lb.in_norm_param.requires_grad:
@@ -770,7 +817,11 @@ class GptOssOVGRPOEngine:
                 if lb.v_b_param is not None and lb.v_b_param.requires_grad:
                     self._dispatch_grad_sync(lb.v_b_param, d_v_flat.float().sum(dim=0), pending_comms, sync_grads)
 
-                need_d_prev = (li > first_li) or lb.in_norm_param.requires_grad or self.weights.backbone.embed_tokens.weight.requires_grad
+                need_d_prev = (
+                    (li > first_li)
+                    or lb.in_norm_param.requires_grad
+                    or self.weights.backbone.embed_tokens.weight.requires_grad
+                )
                 if need_d_prev:
                     d_norm_attn = (d_q_flat @ lb.q_w) + (d_k_flat @ lb.k_w) + (d_v_flat @ lb.v_w)
                     if lb.in_norm_param.requires_grad:
@@ -783,7 +834,7 @@ class GptOssOVGRPOEngine:
             del h_in, h_in_f, o_heads, lse, norm_attn, d_mid
             # Under zero-state Full-FT, flush each layer immediately so peak grad VRAM stays ~1.7 GiB instead of 40 GiB.
             if self._zero_state and pending_comms:
-                self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_zero_state)
+                self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_eff)
                 pending_comms.clear()
 
         # Optional embedding gradient if embed_tokens is trainable
@@ -793,7 +844,9 @@ class GptOssOVGRPOEngine:
             self._dispatch_grad_sync(self.weights.backbone.embed_tokens.weight, d_emb, pending_comms, sync_grads)
 
         # 5. Finalize overlapped async DDP / FSDP2 gradient reductions and commit to param.grad (or stateless SR)
-        self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_zero_state)
+        self._finalize_grad_syncs(pending_comms, lr_zero_state=lr_eff)
+        if self._zero_state:
+            self._commit_dirty_tracking_step()
 
         # Build 2D [B, C] logps and IS ratio for TRL metric logging
         logps_2d = torch.zeros((bsz, comp_width), device=self.device, dtype=torch.float32)
@@ -805,6 +858,7 @@ class GptOssOVGRPOEngine:
             "loss": loss_scalar.detach(),
             "logps_2d": logps_2d,
             "ratio_2d": ratio_2d,
+            "ratio_seq_2d": w_is_seq.unsqueeze(1),
         }
 
     # --- internal ---
@@ -911,6 +965,57 @@ class GptOssOVGRPOEngine:
         else:
             pending.append((param, grad_cast, None, False, None))
 
+    def _begin_dirty_tracking_step(self) -> None:
+        if self._dirty_slots is None:
+            slots: dict[int, tuple[int, nn.Parameter]] = {}
+            for idx, p in enumerate(self.model.parameters()):
+                slots[id(p)] = (idx, p)
+            self._dirty_slots = slots
+            self._dirty_flags_gpu = torch.zeros((max(len(slots), 1),), device=self.device, dtype=torch.int32)
+            self._ep_expert_param_bufs = {}
+            self._ep_layer_bufs = []
+            for _lname, ep_layer in named_ep_layers(self.model):
+                base_exp = list(ep_layer._base_expert_named_params())
+                if not base_exp:
+                    continue
+                first_p = base_exp[0][1]
+                if first_p.ndim >= 2 and first_p.shape[0] > 0:
+                    num_e = int(first_p.shape[0])
+                    step_buf = torch.zeros((num_e,), device=self.device, dtype=torch.int32)
+                    if getattr(ep_layer, "_halo_local_expert_dirty", None) is None:
+                        ep_layer._halo_local_expert_dirty = torch.zeros(  # type: ignore[attr-defined]
+                            (num_e,), device=self.device, dtype=torch.int32
+                        )
+                    self._ep_layer_bufs.append((ep_layer, step_buf))
+                    for _attr, ep_p in base_exp:
+                        self._ep_expert_param_bufs[id(ep_p)] = step_buf
+        if self._dirty_flags_gpu is not None:
+            self._dirty_flags_gpu.zero_()
+        for _ep_layer, step_buf in self._ep_layer_bufs:
+            step_buf.zero_()
+
+    def _dirty_views_for_param(self, param: nn.Parameter) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self._dirty_slots is None or self._dirty_flags_gpu is None:
+            return None, None
+        entry = self._dirty_slots.get(id(param))
+        if entry is None:
+            return None, None
+        slot = entry[0]
+        return self._dirty_flags_gpu[slot : slot + 1], self._ep_expert_param_bufs.get(id(param))
+
+    def _commit_dirty_tracking_step(self) -> None:
+        if self._dirty_slots is None or self._dirty_flags_gpu is None:
+            return
+        flags_cpu = self._dirty_flags_gpu.tolist()
+        with torch.inference_mode(False):
+            for slot, p in self._dirty_slots.values():
+                if flags_cpu[slot] != 0:
+                    torch.autograd.graph.increment_version(p)
+        for ep_layer, step_buf in self._ep_layer_bufs:
+            accum = getattr(ep_layer, "_halo_local_expert_dirty", None)
+            if accum is not None:
+                accum.bitwise_or_(step_buf)
+
     def _finalize_grad_syncs(
         self,
         pending: list[tuple[nn.Parameter, torch.Tensor, Any, bool, torch.Tensor | None]],
@@ -918,20 +1023,25 @@ class GptOssOVGRPOEngine:
         lr_zero_state: float,
     ) -> None:
         seed_base = 42 + self._step_counter * 104729
+        lr_eff = float(lr_zero_state)
         for idx, (param, local_grad, work, is_dt, _keepalive) in enumerate(pending):
             if work is not None:
                 work.wait()
             if self._zero_state and not is_dt:
-                stochastic_rms_step_bf16_(param.data, local_grad, lr_zero_state, seed_base + idx * 97)
-                with torch.inference_mode(False):
-                    torch.autograd.graph.increment_version(param)
+                flag_out, exp_out = self._dirty_views_for_param(param)
+                stochastic_rms_step_bf16_(
+                    param.data,
+                    local_grad,
+                    lr_eff,
+                    seed_base + idx * 97 + (id(param) & 0xFFFF),
+                    changed_flag_out=flag_out,
+                    per_expert_changed_out=exp_out,
+                )
                 continue
             with torch.inference_mode(False):
                 normal_grad = local_grad.clone() if local_grad.is_inference() else local_grad
                 if is_dt:
-                    dt_grad = DTensor.from_local(
-                        normal_grad, param.device_mesh, param.placements, run_check=False
-                    )
+                    dt_grad = DTensor.from_local(normal_grad, param.device_mesh, param.placements, run_check=False)
                     if param.grad is None:
                         param.grad = dt_grad
                     else:

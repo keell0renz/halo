@@ -39,9 +39,7 @@ def apply_gpt_oss_patches() -> None:
     signature = inspect.signature(original_forward)
     params = list(signature.parameters)
     if "attention_mask" not in params:
-        raise RuntimeError(
-            f"{model_cls.__qualname__}.forward takes {tuple(params)}, missing 'attention_mask'."
-        )
+        raise RuntimeError(f"{model_cls.__qualname__}.forward takes {tuple(params)}, missing 'attention_mask'.")
     attn_mask_pos = params.index("attention_mask") - 1
 
     @functools.wraps(original_forward)
@@ -67,9 +65,7 @@ def apply_gpt_oss_patches() -> None:
         logger.info("Patched GptOssModel with fused Triton sink-carrying FlashAttention for flex_attention")
 
 
-def warm_gptoss_attention_kernels(
-    model: nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
-) -> None:
+def warm_gptoss_attention_kernels(model: nn.Module, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
     """Pre-compile GptOss Triton sink-attention kernels for ``model``'s local head geometry."""
     config = getattr(model, "config", None)
     if config is None or not torch.cuda.is_available() or not gptoss_triton_sink_attn():

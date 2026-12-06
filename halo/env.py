@@ -241,3 +241,8 @@ def ov_grpo_zero_state() -> bool:
 def fast_text_preparation() -> bool:
     """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
     return env_flag("HALO_FAST_TEXT_PREPARATION", True)
+
+
+def sft_in_engine_enabled() -> bool:
+    """Whether SFT runs 100% inference_mode forward + active-target 16k-tiled head CE + single-layer reverse pullback."""
+    return env_flag("HALO_SFT_IN_ENGINE", True)

@@ -1,15 +1,5 @@
-"""Death-optimized in-engine CUDA-Graph generator for GptOss over live trainer weights.
-
-Features:
-  1. Zero weight sync on trainer GPUs (reads live ``EPGptOssMoELayer`` and ``GptOssAttention`` weights directly;
-     asserts ``data_ptr()`` invariance across RL steps so captured CUDA Graphs never invalidate).
-  2. In-place indirect active-K-expert Triton Gather-GEMM + fused GptOss clamped-GLU (``alpha=1.702, limit=7.0``).
-  3. L2-resident ``SWA-128`` ring KV cache + contiguous full-attention KV cache with ``O(1)`` speculative rollback.
-  4. Fused Triton sink KV-decode & verify kernel (``gptoss_sink_kv_decode_attn``).
-  5. Fused SRAM residual + ``RMSNorm`` + precomputed ``YaRN`` ``(cos, sin)`` lookup table.
-  6. 2-tier lossless speculative decoding: Suffix N-Gram prompt/output lookup + ``top_k=1`` expert self-draft
-     with exact rejection sampling and exact target log-probabilities.
-"""
+"""In-engine CUDA-Graph generator for GptOss over live trainer weights with static-pointer views, indirect active-K
+Triton Gather-GEMM, ring SWA-128 KV cache, fused sink decode attention, and 2-tier lossless speculative decoding."""
 
 from __future__ import annotations
 
@@ -60,7 +50,9 @@ class StaticGptOssCache:
         swa_win = getattr(config, "sliding_window", 128)
         swa_win = int(swa_win) if swa_win is not None and int(swa_win) > 0 else 0
         layer_types = getattr(config, "layer_types", None)
-        self.swa_ring_cap = min(self.max_seq_len, swa_win + max(int(max_draft_q), 8)) if swa_win > 0 else self.max_seq_len
+        self.swa_ring_cap = (
+            min(self.max_seq_len, swa_win + max(int(max_draft_q), 8)) if swa_win > 0 else self.max_seq_len
+        )
 
         self.layer_windows: list[int] = []
         self.layer_ring_caps: list[int] = []
@@ -287,8 +279,11 @@ class GptOssInEngineGenerator:
             lead_tokens[b, 0] = p_ids[-1]
 
         spec_on = (
-            speculative_decode() if use_speculative is None else bool(use_speculative)
-        ) and (self.spec_k > 1) and (max_new_tokens >= self.spec_k + 2) and (repetition_penalty == 1.0)
+            (speculative_decode() if use_speculative is None else bool(use_speculative))
+            and (self.spec_k > 1)
+            and (max_new_tokens >= self.spec_k + 2)
+            and (repetition_penalty == 1.0)
+        )
         k_spec = self.spec_k if spec_on else 0
 
         comp_tokens: list[list[int]] = [[] for _ in range(bsz)]
@@ -337,7 +332,9 @@ class GptOssInEngineGenerator:
             if use_ngram:
                 draft_ids = torch.tensor(ngram_drafts, device=self.device, dtype=torch.long)  # [B, K]
                 draft_is_deterministic = True
-            elif self.enable_tier2_draft and (tier2_attempts < 24 or (tier2_accepted / max(tier2_attempts, 1)) >= 0.45):
+            elif self.enable_tier2_draft and (
+                tier2_attempts < 24 or (tier2_accepted / max(tier2_attempts, 1)) >= 0.45
+            ):
                 # --- Tier 2: Top-1-Expert Fast Self-Draft (4x lower MoE HBM traffic) ---
                 draft_tok_list: list[torch.Tensor] = []
                 draft_prob_list: list[torch.Tensor] = []
@@ -553,9 +550,7 @@ class GptOssInEngineGenerator:
                 self.cache.v_cache[li][batch_slot, :, :seq_len, :].copy_(v[0].to(self.dtype))
 
             win = self.cache.layer_windows[li]
-            attn_out = gptoss_sink_flash_attention(
-                q, k, v, lv.sinks, None, lv.scaling, win or None
-            )  # [1, T, H_q, Dh]
+            attn_out = gptoss_sink_flash_attention(q, k, v, lv.sinks, None, lv.scaling, win or None)  # [1, T, H_q, Dh]
             o_out = F.linear(attn_out.reshape(1, seq_len, self.h_q * self.head_dim), lv.o_w, lv.o_b)
             norm_mlp, h = fused_add_rmsnorm(h, o_out, lv.post_norm_w, lv.post_norm_eps, inplace_residual=True)
 
