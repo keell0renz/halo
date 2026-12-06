@@ -8,7 +8,7 @@
   "revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39"
  },
  "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "819a860ed3e94351266869e1eeba57ffc4bf3efc",
+ "head_commit": "4832f5899defe976e3f28f96bb3cf4732df91dac",
  "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
  "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2 --moe_balancing=none --expert_parallel_size=1 '--unfreeze_layers_patterns=*layers.4[4-7]*' --max_completion_length=256 --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out",
  "kit": {
@@ -304,73 +304,79 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 0.32412677291314174,
+   "base_rate": 0.32865554208327435,
    "base_repeats": [
-    0.32749821290603925,
-    0.32124481385005527,
-    0.32412677291314174
+    0.32742253844925845,
+    0.3295159185348619,
+    0.32865554208327435
    ],
    "base_launches": [
     {
      "reward_window_mean": 0.0,
-     "logprob_gap_window_mean": 0.019641706099112827,
+     "logprob_gap_window_mean": 0.01948261819779873,
      "generation_length_window_mean": 256.0,
-     "seconds_per_sync": 3.0534517765045166,
-     "rate": 0.32749821290603925,
-     "file": "/opt/dlami/nvme/rl_results/opt-hf/base-1_sync.json"
+     "seconds_per_sync": 3.0541574954986572,
+     "rate": 0.32742253844925845,
+     "async_rl_rate": 0.27550816696956093,
+     "file": "/opt/dlami/nvme/rl_out/hf_final/base-1/result_sync.json"
     },
     {
      "reward_window_mean": 0.0,
-     "logprob_gap_window_mean": 0.019683835717538994,
+     "logprob_gap_window_mean": 0.01865033500103487,
      "generation_length_window_mean": 256.0,
-     "seconds_per_sync": 3.1128907203674316,
-     "rate": 0.32124481385005527,
-     "file": "/opt/dlami/nvme/rl_results/opt-hf/base-2_sync.json"
+     "seconds_per_sync": 3.034754753112793,
+     "rate": 0.3295159185348619,
+     "async_rl_rate": 0.2817644892117068,
+     "file": "/opt/dlami/nvme/rl_out/hf_final/base-2/result_sync.json"
     },
     {
      "reward_window_mean": 0.0,
-     "logprob_gap_window_mean": 0.01889705006033182,
+     "logprob_gap_window_mean": 0.018598937946889136,
      "generation_length_window_mean": 256.0,
-     "seconds_per_sync": 3.0852125883102417,
-     "rate": 0.32412677291314174,
-     "file": "/opt/dlami/nvme/rl_results/opt-hf/base-3_sync.json"
+     "seconds_per_sync": 3.0426993370056152,
+     "rate": 0.32865554208327435,
+     "async_rl_rate": 0.27982943035641306,
+     "file": "/opt/dlami/nvme/rl_out/hf_final/base-3/result_sync.json"
     }
    ],
-   "head_rate": 0.41986794438484343,
+   "head_rate": 3.407525350848781,
    "head_repeats": [
-    0.41828035906676386,
-    0.41986794438484343,
-    0.42152036117877856
+    3.4104208899565447,
+    3.407525350848781,
+    3.311621342677682
    ],
    "head_launches": [
     {
      "reward_window_mean": 0.0,
-     "logprob_gap_window_mean": 0.01957190574871169,
+     "logprob_gap_window_mean": 0.01753292962287863,
      "generation_length_window_mean": 256.0,
-     "seconds_per_sync": 2.390740990638733,
-     "rate": 0.41828035906676386,
-     "file": "/opt/dlami/nvme/rl_results/opt-hf/head-1_sync.json"
+     "seconds_per_sync": 0.2932189404964447,
+     "rate": 3.4104208899565447,
+     "async_rl_rate": 0.5566858216874354,
+     "file": "/opt/dlami/nvme/rl_out/hf_final/head-1/result_sync.json"
     },
     {
      "reward_window_mean": 0.0,
-     "logprob_gap_window_mean": 0.018172614017708436,
+     "logprob_gap_window_mean": 0.01878344127908349,
      "generation_length_window_mean": 256.0,
-     "seconds_per_sync": 2.3817012310028076,
-     "rate": 0.41986794438484343,
-     "file": "/opt/dlami/nvme/rl_results/opt-hf/head-2_sync.json"
+     "seconds_per_sync": 0.29346810281276703,
+     "rate": 3.407525350848781,
+     "async_rl_rate": 0.5536223024422949,
+     "file": "/opt/dlami/nvme/rl_out/hf_final/head-2/result_sync.json"
     },
     {
      "reward_window_mean": 0.0,
-     "logprob_gap_window_mean": 0.019076907075941563,
+     "logprob_gap_window_mean": 0.01824431809493237,
      "generation_length_window_mean": 256.0,
-     "seconds_per_sync": 2.372364640235901,
-     "rate": 0.42152036117877856,
-     "file": "/opt/dlami/nvme/rl_results/opt-hf/head-3_sync.json"
+     "seconds_per_sync": 0.3019668906927109,
+     "rate": 3.311621342677682,
+     "async_rl_rate": 0.5507526978822131,
+     "file": "/opt/dlami/nvme/rl_out/hf_final/head-3/result_sync.json"
     }
    ],
    "noise_margin": 0.02565403898534836,
    "within_noise": false,
-   "speedup": 1.2953818674440634,
+   "speedup": 10.368075125857413,
    "checks": {
     "workload": {
      "pass": true,
@@ -382,8 +388,8 @@
      "pass": true
     },
     "logprob_gap": {
-     "head_median": 0.019076907075941563,
-     "highest_allowed": 0.021648006327450276,
+     "head_median": 0.01824431809493237,
+     "highest_allowed": 0.021347651697902217,
      "pass": true
     },
     "generation_length": {
