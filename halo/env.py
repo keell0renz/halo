@@ -203,6 +203,11 @@ def online_grpo_auto_chunked_logprobs() -> bool:
     return env_flag("HALO_ONLINE_GRPO_AUTO_CHUNKED_LOGPROBS", True)
 
 
+def gptoss_triton_sink_attn() -> bool:
+    """Whether GptOss attention under ``flex_attention`` dispatches to the fused Triton sink-FlashAttention kernel."""
+    return env_flag("HALO_GPTOSS_TRITON_SINK_ATTN", True)
+
+
 def incremental_weight_sync() -> bool:
     """Whether persistent ``WeightSyncClientBase`` pushes skip clean EP layers and clean dense co-load groups."""
     return env_flag("HALO_INCREMENTAL_WEIGHT_SYNC", True)
@@ -214,8 +219,18 @@ def co_inference_rollout() -> bool:
 
 
 def ov_grpo_inference_mode() -> bool:
-    """Whether online/offline GRPO runs its policy forward/pullback via the inference-only OV-GRPO engine."""
+    """Whether GptOss online GRPO runs its policy forward/backward in ``torch.inference_mode()`` via OV-GRPO."""
     return env_flag("HALO_OV_GRPO_INFERENCE_MODE", True)
+
+
+def speculative_decode() -> bool:
+    """Whether the in-engine GptOss generator uses 2-tier lossless speculative decoding (suffix + top-1 expert)."""
+    return env_flag("HALO_SPECULATIVE_DECODE", False)
+
+
+def ov_grpo_top_k_qk() -> int | None:
+    """Optional QK backward depth dial for OV-GRPO (``0`` = OV-only, ``>0`` = top-K layers, ``-1`` = all layers)."""
+    return env_int("HALO_OV_GRPO_TOP_K_QK", None)
 
 
 def ov_grpo_zero_state() -> bool:
@@ -226,3 +241,8 @@ def ov_grpo_zero_state() -> bool:
 def fast_text_preparation() -> bool:
     """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
     return env_flag("HALO_FAST_TEXT_PREPARATION", True)
+
+
+def sft_in_engine_enabled() -> bool:
+    """Whether SFT runs 100% inference_mode forward + active-target 16k-tiled head CE + single-layer reverse pullback."""
+    return env_flag("HALO_SFT_IN_ENGINE", True)

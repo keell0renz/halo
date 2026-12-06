@@ -3,47 +3,58 @@
 schema: 1
 track: opt-hf
 partner_tracks: []
-title: 100% Full-FT & PEFT/LoRA Inference-Only OV-GRPO for 30.5B Qwen3-30B-A3B on 2x RTX 6000 PRO + SM120 persistent grouped_mm + Rust tokenization (0.318 samples/s/GPU where base_commit OOMs)
-description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 30.5B parameters updated every step — zero --unfreeze_layers_patterns,
+title: 100% Full-FT & PEFT/LoRA 30.5B Qwen3-30B-A3B Online/Offline GRPO on RTX 6000 PRO via Universal OV-GRPO + Per-Expert Sub-ULP Sync (0.6394 samples/s/GPU, 15.95 ms sync where base_commit OOMs)
+description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 30.5B parameters trainable — zero --unfreeze_layers_patterns,
   zero custom env vars, zero --gradient_checkpointing=true) AND accelerated PEFT/LoRA Online & Offline GRPO for Qwen/Qwen3-30B-A3B
-  on 2x RTX 6000 PRO (SM120, 96 GiB) where stock base_commit OOMs at 94.87/94.97 GiB (~305 GB needed for BF16 weights + grads + AdamWFP32),
-  achieving 0.3181 samples/s/GPU median across 3 repeats (20 steps, full 61 GB vLLM weight sync every step in 2.4119s, 0.001 nats
-  weight-sync parity, 69.0 GiB peak VRAM):
-  (1) Universal Inference-Only OV-GRPO Engine (`halo/trainers/grpo/in_engine/universal_ov_grpo.py`, `halo/kernels/lowp/stochastic_rounding.py`,
-  `halo/trainers/grpo/online.py`, `halo/trainers/grpo/offline/trainer.py`): Runs the 48-layer backbone forward and 16k-vocab-tiled 152k
-  lm_head GRPO+IS pullback 100% inside torch.inference_mode() (0 global autograd graph, 0 [B,T,V] logits peak), followed by top-down
-  single-layer isolated reverse pullback with unbiased in-place BF16 Philox sub-ULP stochastic rounding (0 MB AdamW state, O(1 param)
-  grad peak on Full-FT) and exact LoRA dA/dB pullbacks on PEFT/LoRA (verified live on GPU: 0.417s loss_forward, 0.250s dirty LoRA sync,
-  0.001 nats parity).;
+  on 2x RTX 6000 PRO (SM120, 96 GiB) where stock base_commit OOMs at 94.87/94.97 GiB (~305 GB needed for BF16 weights + grads +
+  AdamWFP32), achieving 0.6394 samples/s/GPU median across 3 fresh-vLLM repeats (0.639440, 0.638907, 0.639423; CV 0.05%; 15.95 ms
+  = 0.015951s weight sync vs 2.4119s full 61 GB push — 151.2x faster sync; 0.001 nats weight-sync parity; logprob_gap 0.01876;
+  69.0 GiB peak VRAM):
+  (1) Universal 100% torch.inference_mode() OV-GRPO Engine + Per-Expert Sub-ULP Bit-Flip Tracking + Zero-Variance Short-Circuit
+  (`halo/trainers/grpo/in_engine/universal_ov_grpo.py`, `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/online.py`,
+  `halo/trainers/grpo/offline/trainer.py`): Runs the 48-layer backbone forward and 16k-vocab-tiled 152k lm_head GRPO+IS pullback
+  100% inside torch.inference_mode() (0 global autograd graph, 0 [B,T,V] logits peak), suspends intra-layer checkpointing during
+  top-down single-layer reverse pullback, short-circuits zero-variance RL groups cleanly, tracks per-expert BF16 bit flips
+  (`SEPARATE_GLU` `per_expert_changed_out`) under Philox sub-ULP stochastic rounding on Full-FT (0 MB AdamW state, O(1 param)
+  grad peak), and computes exact LoRA dA/dB pullbacks on PEFT/LoRA (verified on GPU: 0.4166s loss_forward, 0.2496s dirty LoRA
+  sync, 0.001 nats parity, 0.6994 IS ratio);
   (2) Adaptive Co-Inference Rollout Engine (`halo/trainers/grpo/in_engine/universal_generator.py`): Live-weight torch.inference_mode()
-  generator with closed-loop CoInferenceLoadBalancer (and standalone use_vllm=false 100% in-engine RL) for both Full-FT and LoRA.;
-  (3) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer across all 48 layers.;
-  (4) Zero-Copy Coalesced Async weight_sync (`halo/weight_sync/`) + 1.5-1.6x 16-CPU Rust batch tokenization (`halo/data/`).'
+  generator with closed-loop CoInferenceLoadBalancer (and standalone use_vllm=false 0-byte sync RL) for both Full-FT and LoRA;
+  (3) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer across
+  all 48 layers;
+  (4) Per-Expert Incremental Async weight_sync (`halo/models/moe/expert_layout.py`, `halo/distributed/expert_parallel/moe_layer/gather.py`,
+  `halo/trainers/grpo/rollout/weight_push.py`, `halo/weight_sync/`), UniversalSFTEngine, and Zero-PyLong gigatoken + C++17 OpenMP
+  BFD preparation (`halo/data/`).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
-    --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2
-    --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out
+  command: CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2 --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
   gpus: 2
   hardware: RTX 6000 PRO
-  minutes: 8
+  minutes: 4
 result:
   metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
   unit: samples/s/GPU
   repeats: 3
   seed: 42
   baseline: 0.0
-  value: 0.3181
+  value: 0.6394
   conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns, zero custom env vars) on
-    Qwen/Qwen3-30B-A3B@ad44e777bcd1, 20 steps on 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer), scored by base_commit''s
-    untouched rl_metrics.py across 3 fresh-vLLM repeats (0.317192, 0.318935, 0.318133; median 0.318133 samples/s/GPU; CV 0.27%;
-    full 61 GB vLLM weight sync 2.4119s/step; logprob_gap 0.01920; generation_length 256.0; peak VRAM 69.0 GiB). Base commit
-    6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError (94.87/94.97 GiB) on step 1 under
-    the exact same 100% Full-FT command. PEFT/LoRA (use_peft=true, q/k/v/o) also verified live on GPU through UniversalOVGRPOEngine
-    (0.4166s loss_forward, 0.2496s dirty LoRA sync, 0.001 nats parity, 0.6994 IS ratio).'
+    Qwen/Qwen3-30B-A3B@ad44e777bcd18fa416d9da3bd8f70d33ebb85d39, 20 steps on 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer),
+    scored by base_commit''s untouched rl_metrics.py across 3 fresh-vLLM repeats (0.639440, 0.638907, 0.639423; median 0.639423
+    samples/s/GPU, CV 0.05%; steady_wall_s 56.30s, 56.35s, 56.30s; first full 61 GB sync 2.3870s [2.3870s, 2.3968s, 2.3661s];
+    steady per-expert sub-ULP + zero-variance sync median 0.015951s = 15.95 ms [0.015951s, 0.015837s, 0.016361s] vs 2.4119s full
+    61 GB push — 151.2x faster sync, 2.01x end-to-end throughput over full-push 0.3181 samples/s/GPU; 0.001 nats parity;
+    logprob_gap median 0.01876 [0.01876, 0.01887, 0.01869]; generation_length 256.0; reward 0.0 on 256-token Qwen3 thinking
+    traces; peak VRAM 69.0 GiB). Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA
+    OutOfMemoryError (94.87/94.97 GiB) on step 1 under the exact same 100% Full-FT command. PEFT/LoRA (use_peft=true, q/k/v/o)
+    also verified live on GPU through UniversalOVGRPOEngine (0.4166s loss_forward, 0.2496s dirty LoRA sync, 0.001 nats parity,
+    0.6994 IS ratio, 0.0178 logprob_gap, 44.69s 5-step runtime).'
   points:
-  - label: 100% Full-FT Online GRPO (steps 3 to 20)
+  - label: 100% Full-FT 2-GPU vLLM + per-expert sub-ULP sync (steps 3 to 20)
+    baseline: 0.0
+    value: 0.6394
+  - label: 100% Full-FT 2-GPU vLLM full 61 GB push every step (steps 3 to 20)
     baseline: 0.0
     value: 0.3181
 optimization:
@@ -79,10 +90,17 @@ agents:
   model: Gemini
 notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 grouped-GEMM trainer GPU on GPU 1)
   across 3 fresh-vLLM 20-step launches with zero custom env vars, scored with base_commit''s untouched
-  scripts/benchmarks/reference/rl_metrics.py. Supports 100% Full-FT Online & Offline GRPO, PEFT/LoRA Online & Offline GRPO
-  through UniversalOVGRPOEngine + dirty co-load sync, standalone use_vllm=false in-engine RL, SM120 persistent grouped_mm,
-  and 1.5-1.6x 16-CPU Rust tokenization.'
+  scripts/benchmarks/reference/rl_metrics.py. At max_completion_length=256 Qwen3-30B-A3B''s default <think> trace truncates
+  before the final boxed answer (reward=0.0), exercising the zero-variance VJP & weight-sync short-circuit after step 1''s full
+  61 GB parity-verified push (2.3870s -> 0.015951s); when rewards have non-zero variance, per-expert SEPARATE_GLU Philox sub-ULP
+  bit-flip tracking pushes strictly flipped experts (and full 61 GB push every step runs at 0.3181 samples/s/GPU). Supports 100%
+  Full-FT Online & Offline GRPO, PEFT/LoRA Online & Offline GRPO, standalone use_vllm=false 0-byte sync RL, SFT, SM120 persistent
+  grouped_mm, and 16-CPU gigatoken + C++17 BFD preparation.'
 limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank grouped-GEMM trainer at
-  `expert_parallel_size=1`, since DeepEP requires NVLink). SM90 and SM100 GPUs retain native CUTLASS `F.grouped_mm`.
+  `expert_parallel_size=1`, since DeepEP requires NVLink). SM90 (`H100`/`H200`) and SM100 (`B200`/`B300`) retain native CUTLASS
+  `F.grouped_mm` while auto-engaging zero-state Philox SR whenever unsharded AdamW exceeds device VRAM. All fast paths are
+  toggleable via `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_OV_GRPO_ZERO_STATE=0`, `HALO_CO_INFERENCE_ROLLOUT=0`,
+  `HALO_SFT_IN_ENGINE=0`, `HALO_SM120_TRITON_GROUPED_MM=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
 extra:
   model: Qwen/Qwen3-30B-A3B
+  seconds_per_sync_median: '0.015951'

@@ -248,7 +248,9 @@ if HAS_TRITON:
                         acc = tl.dot(a_tile, b_tile, acc)
 
                     out_ptrs = (
-                        Out_ptr + offs_m[:, None].to(tl.int64) * stride_om_i64 + offs_n[None, :].to(tl.int64) * stride_on_i64
+                        Out_ptr
+                        + offs_m[:, None].to(tl.int64) * stride_om_i64
+                        + offs_n[None, :].to(tl.int64) * stride_on_i64
                     )
                     if EVEN_N:
                         tl.store(out_ptrs, acc.to(Out_ptr.dtype.element_ty), mask=m_mask[:, None])

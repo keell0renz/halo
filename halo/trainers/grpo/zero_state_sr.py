@@ -1,16 +1,6 @@
-"""Model-agnostic 100% Full-FT zero-state Philox stochastic-rounding trainer hook.
-
-Registers PyTorch ``post_accumulate_grad_hook`` on every trainable parameter so each parameter's gradient is
-reduced (if DDP), applied in-place via unbiased BF16 Philox sub-ULP stochastic rounding
-(``stochastic_rms_step_bf16_``), and immediately freed (``p.grad = None``) during reverse-order backward.
-
-Peak gradient memory drops from ``O(num_params)`` (40–61 GiB) to ``O(single_param)`` (~0.3 GiB) and AdamW
-optimizer state drops from ``120–183 GiB`` to ``0.0 GiB``, unlocking 100% Full-FT (zero frozen layers) online
-GRPO for 20B–30B+ MoE models on a single 96 GiB RTX 6000 PRO GPU while preserving exact ``torch.autograd``
-gradients across any Halo model family (Gemma 4, Qwen3-MoE, gpt-oss, etc.).
-
-Builds on public MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo).
-"""
+"""Model-agnostic zero-state Philox sub-ULP stochastic-rounding ``post_accumulate_grad_hook`` for Full-FT GRPO,
+applying in-place BF16 RMS updates and freeing ``p.grad`` per parameter during reverse backward.
+Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
 
 from __future__ import annotations
 
@@ -41,15 +31,16 @@ def should_enable_zero_state_sr(model: nn.Module) -> bool:
     first_param = next(model.parameters(), None)
     if first_param is None or not first_param.is_cuda:
         return False
-    total_gib = torch.cuda.get_device_properties(first_param.device).total_memory / (1024**3)
-    if total_gib > 120.0:
-        return False
+    total_bytes = torch.cuda.get_device_properties(first_param.device).total_memory
+    resident_bytes = 0
     trainable_elems = 0
     for p in model.parameters():
-        if p.requires_grad and not hasattr(p, "to_local"):
-            trainable_elems += p.numel()
-    # >= 10B trainable params => AdamW FP32 states alone need >= 120 GiB (+ 40 GiB grads + 20 GiB weights).
-    return trainable_elems >= 10_000_000_000
+        if not hasattr(p, "to_local"):
+            resident_bytes += p.numel() * p.element_size()
+            if p.requires_grad:
+                trainable_elems += p.numel()
+    est_adamw_bytes = resident_bytes + trainable_elems * 8 + 24 * (1024**3)
+    return trainable_elems >= 8_000_000_000 and est_adamw_bytes > int(total_bytes * 0.85)
 
 
 class ZeroStatePhiloxSRController:
