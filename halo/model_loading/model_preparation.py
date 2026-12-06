@@ -45,8 +45,6 @@ from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.qwen4_exp.qwen4_moe_compat import register_qwen4_moe_compat
-
-register_qwen4_moe_compat()
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
@@ -55,6 +53,7 @@ from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+register_qwen4_moe_compat()
 
 
 def _auto_map_class_name(auto_map: dict, key: str) -> str | None:
