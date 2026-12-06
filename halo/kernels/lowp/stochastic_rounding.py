@@ -40,7 +40,7 @@ def stochastic_rms_step_bf16_(
     if param.dtype == torch.float32:
         g_f32 = grad.float()
         rms = g_f32.square().mean().sqrt().clamp_min(eps)
-        param.addcdiv_(g_f32, rms, value=-lr_step)
+        param.add_((g_f32 / rms).clamp(-2.0, 2.0), alpha=-lr_step)
         return
 
     if HAS_TRITON and param.is_cuda and param.is_contiguous() and grad.is_contiguous() and param.dtype == torch.bfloat16:
@@ -363,7 +363,8 @@ if HAS_TRITON:
 
         w = tl.load(Param_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(Grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        updated = w - (lr_step / rms) * g
+        norm_g = tl.minimum(tl.maximum(g / rms, -2.0), 2.0)
+        updated = w - lr_step * norm_g
 
         bits = updated.to(tl.uint32, bitcast=True)
         raw_i32 = tl.randint(seed, offs)
@@ -624,7 +625,7 @@ def _bf16_apply_precomputed_rms_fallback_(
     rms_val = float(rms_t.item())
     if rms_val <= eps:
         return
-    updated = param.float() - (lr_step / rms_val) * grad_f32
+    updated = param.float() - lr_step * (grad_f32 / rms_val).clamp(-2.0, 2.0)
     gen = torch.Generator(device=param.device).manual_seed(int(seed) & 0x7FFFFFFF)
     noise = torch.randint(0, 65536, param.shape, device=param.device, generator=gen, dtype=torch.int32)
     bits = updated.view(torch.int32)

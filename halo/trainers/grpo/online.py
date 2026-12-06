@@ -343,7 +343,6 @@ class DistributedOnlineGRPOTrainer(
         """Run ``UniversalOVGRPOEngine`` (Full-FT + PEFT/LoRA) when eligible, else zero-state hook or standard TRL."""
         if (
             ov_grpo_inference_mode()
-            and model.training
             and self._can_use_universal_ov_grpo()
             and self.beta == 0.0
             and self.num_iterations == 1
@@ -356,7 +355,7 @@ class DistributedOnlineGRPOTrainer(
                 self._accumulate_attention_flops(inputs)
                 self._ensure_universal_engines()
                 self._universal_ov_grpo.refresh_trainability()
-                lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) * 10.0
+                lr_zero = float(getattr(self.args, "learning_rate", 1e-6))
                 with self._phase_timers.span(Phase.LOSS_FORWARD):
                     ov_out = self._universal_ov_grpo.run_microbatch(
                         prompt_ids=inputs["prompt_ids"],
@@ -406,7 +405,7 @@ class DistributedOnlineGRPOTrainer(
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
         if self._zero_state_sr is not None:
             grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
-            lr_zero = (float(getattr(self.args, "learning_rate", 1e-6)) * 10.0) / float(grad_accum)
+            lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) / float(grad_accum)
             self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
             try:
                 return super().training_step(model, inputs, num_items_in_batch)

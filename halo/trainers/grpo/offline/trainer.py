@@ -357,7 +357,7 @@ class OfflineGRPOTrainer(
         return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
 
     def _can_use_universal_ov_grpo(self, model, inputs: dict) -> bool:
-        if not (ov_grpo_inference_mode() and torch.cuda.is_available() and model.training):
+        if not (ov_grpo_inference_mode() and torch.cuda.is_available()):
             return False
         if self._pp_runner is not None or self._live_min_log_prob is not None:
             return False
@@ -394,7 +394,7 @@ class OfflineGRPOTrainer(
             if self._universal_ov_grpo is None:
                 self._universal_ov_grpo = UniversalOVGRPOEngine(self.accelerator.unwrap_model(model))
             self._universal_ov_grpo.refresh_trainability()
-            lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) * 10.0
+            lr_zero = float(getattr(self.args, "learning_rate", 1e-6))
             comp_mask = inputs["completion_attention_mask"]
             group_sizes = inputs["group_size"].float()
             divisor = resolve_loss_divisor(num_items_in_batch.float().to(group_sizes.device))
@@ -426,7 +426,7 @@ class OfflineGRPOTrainer(
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
         if self._zero_state_sr is not None:
             grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
-            lr_zero = (float(getattr(self.args, "learning_rate", 1e-6)) * 10.0) / float(grad_accum)
+            lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) / float(grad_accum)
             self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
             try:
                 return super().training_step(model, inputs, num_items_in_batch)
