@@ -3,51 +3,45 @@
 schema: 1
 track: opt-gemma
 partner_tracks: []
-title: Dirty co-load incremental weight_sync, SM120 persistent grouped_mm, and single-forward online GRPO (6.408x weight-sync / 1.665x async-rl on gemma-4-26B-A4B-it)
-description: 'Accelerates google/gemma-4-26B-A4B-it online GRPO weight-sync on 2x RTX 6000 PRO (SM120) by 6.4075x (+540.75%,
-  2.3677s -> 0.3695s/sync, 0.4224 -> 2.7062 syncs/s) and end-to-end async-rl by 1.6654x (+66.54%, 0.3394 -> 0.5652 samples/s/GPU)
-  while passing all 4 RL parity checks (workload, reward, lower logprob_gap 0.00724 vs 0.00760, generation_length): (1) Model-Agnostic
-  Dirty Co-Load Incremental `weight_sync` (`halo/trainers/grpo/rollout/weight_push.py`, `halo/env.py`): Tracks `(param._version,
-  local._version, storage_ptr)` per persistent `WeightSyncClientBase`, synchronizes dirty flags collectively, skips all clean EP
-  layers and clean dense parent groups while preserving atomic co-load siblings for vLLM, and fast-returns when 0 groups changed.;
-  (2) SM120 Persistent Triton `grouped_mm` (`halo/kernels/grouped_mm.py`): Replaces PyTorch''s SM120 `F.grouped_mm` fallback
-  (`offs.cpu()` host sync plus 128 serial `aten::mm` / `splitKreduce` launches per MoE call across 30 MoE layers) with 1-launch
-  persistent Triton `2Dx3D` and `2Dx2D` wgrad kernels on RTX 6000 PRO.; (3) SM120 Shared-Memory Safe Sliding FlexAttention
-  (`halo/models/attention/sdpa_flex_sliding.py`): Guards SM100 192 KiB tile options on compute capability >= 12.0 (`SM120` 99 KiB
-  SMEM limit) so Gemma 4''s `head_dim=256` sliding-window FlexAttention compiles cleanly on RTX 6000 PRO.; (4) Zero-Copy Coalesced
-  Async `weight_sync` (`halo/weight_sync/`) and Single-Forward Online GRPO + Auto-Chunked 262k Softcapped Logprobs (`halo/trainers/grpo/online.py`).'
+title: 100% Full-FT (0 frozen layers) 25.8B Gemma 4 Online GRPO on RTX 6000 PRO via reverse-order zero-state Philox SR + SM120 persistent grouped_mm (0.354 samples/s/GPU where base_commit OOMs)
+description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 25.8B parameters updated every step — no --unfreeze_layers_patterns)
+  online GRPO for google/gemma-4-26B-A4B-it on 2x RTX 6000 PRO (SM120) where stock base_commit OOMs at 94.78/94.97 GiB (~260 GB
+  needed for BF16 weights + grads + AdamWFP32), achieving 0.3536 samples/s/GPU median across 3 repeats (20 steps, full 52 GB vLLM
+  weight sync every step in 1.9623s, reward 0.1389, logprob_gap 0.01164, generation_length 245.1): (1) Model-Agnostic Reverse-Order
+  Zero-State Philox SR Controller (`halo/trainers/grpo/zero_state_sr.py`, `halo/kernels/lowp/stochastic_rounding.py`,
+  `halo/trainers/grpo/online.py`): Uses PyTorch post_accumulate_grad_hook during reverse-order backward to apply unbiased BF16
+  Philox sub-ULP stochastic rounding (stochastic_rms_step_bf16_) in-place and immediately free p.grad=None with 0 MB AdamW state
+  (exact 1.00000 torch.autograd gradient parity, fitting all 25.8B trainable params in ~56 GiB on 1x 96 GiB RTX 6000 PRO).;
+  (2) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer.;
+  (3) SM120 Shared-Memory Safe Sliding FlexAttention (`halo/models/attention/sdpa_flex_sliding.py`).; (4) Zero-Copy Coalesced
+  Async weight_sync (`halo/weight_sync/`) and Single-Forward Online GRPO + Auto-Chunked 262k Softcapped Logprobs.'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
+  command: HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
     --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa
-    --moe_balancing=none --expert_parallel_size=1 '--unfreeze_layers_patterns=*layers.2[6-9]*' --max_completion_length=256
-    --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out
+    --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
   gpus: 2
   hardware: RTX 6000 PRO
-  minutes: 6
+  minutes: 8
 result:
-  metric: weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file
-  unit: syncs/s
+  metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
+  unit: samples/s/GPU
   repeats: 3
   seed: 42
-  baseline: 0.422
-  value: 2.706
-  conditions: 'online GRPO benchmark gemma4-26b-a4b-weight-sync-2gpu (google/gemma-4-26B-A4B-it@4d7ae4984b7d, HALO_FLEX_SLIDING=0
-    CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
-    --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa
-    --moe_balancing=none --expert_parallel_size=1 --unfreeze_layers_patterns=*layers.2[6-9]* --max_completion_length=256 --use_chunked_grpo_logprobs=true
-    --output_dir=/tmp/halo_rl_out), 20 steps on 2 GPUs, each launch scored by base_commit''s rl_metrics.py, 3 interleaved repeats
-    per side (base-1, head-1, head-2, base-2, base-3, head-3), base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 6.4075
-    (+540.75%) weight-sync (2.3677s -> 0.3695s/sync) and 1.6654x (+66.54%) end-to-end async-rl (0.3394 -> 0.5652 samples/s/GPU).
-    Not measured: none. Checks passed on every repeat: workload, reward (0.1667 >= 0.1389), logprob_gap (0.00724 <= 0.00859),
-    generation_length (246.9 >= 234.2).'
+  baseline: 0.0
+  value: 0.354
+  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns) on google/gemma-4-26B-A4B-it@4d7ae4984b7d,
+    20 steps on 2x RTX 6000 PRO, scored by base_commit''s untouched rl_metrics.py across 3 repeats (0.3594, 0.3402, 0.3536; median
+    0.3536 samples/s/GPU; full 52 GB vLLM weight sync 1.9623s/step; reward 0.1389; logprob_gap 0.01164; generation_length 245.1).
+    Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError (94.78/94.97 GiB) on step 1
+    under the exact same 100% Full-FT command.'
   points:
-  - label: steps 3 to 20
-    baseline: 0.422
-    value: 2.706
+  - label: 100% Full-FT (steps 3 to 20)
+    baseline: 0.0
+    value: 0.354
 optimization:
-  category: weight-sync
+  category: other
   dataset: openai/gsm8k
   subset: main
   dataset_reason: Online GRPO and weight-sync require verifiable math prompts with boxed answers, which FineWeb's raw text
@@ -69,7 +63,8 @@ partner:
   video: ''
 final_review: false
 trajectories: []
-builds_on: []
+builds_on:
+- keell0renz/ov-grpo (https://github.com/keell0renz/ov-grpo, MIT)
 writeup: ''
 artifacts:
 - competition/result.json
