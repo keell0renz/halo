@@ -431,7 +431,7 @@ QWEN3_NEXT = MoEFamilySpec(
 )
 # Qwen3.8-Flash-Next: Qwen3-Next's router over Qwen3.5-MoE's block, its experts fused on the hub too.
 QWEN4_EXP = MoEFamilySpec(
-    model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
+    model_types=("qwen4_exp", "qwen4_exp_text"),
     expert_layout=ExpertLayout(per_expert_keys=SEPARATE_GLU_PROJECTIONS),
     shared_expert_attrs=("shared_expert",),
 )
