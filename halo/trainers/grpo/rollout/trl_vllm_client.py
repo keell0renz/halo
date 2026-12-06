@@ -2,6 +2,7 @@
 TRL's own client imports vLLM, which the training image does not carry."""
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from halo.env import env_positive_float, nccl_timeout, watchdog_bounded_seconds
 from halo.weight_sync.clients.base import POST_TIMEOUT_S
@@ -88,14 +89,28 @@ class TrlVLLMClient(VLLMWeightSyncClient):
         return {"prompt_ids": prompt_ids, **self._parse_choices(data["choices"])}
 
     def _prompt_ids(self, prompts: list[str] | list[list[int]]) -> list[list[int]]:
-        prompt_ids = []
+        unique_strs: list[str] = []
+        seen_strs: dict[str, list[int]] = {}
         for prompt in prompts:
-            if isinstance(prompt, (list, tuple)):
-                prompt_ids.append(list(prompt))
-            else:
-                reply = self.request("POST", "/tokenize", retry=True, timeout=POST_TIMEOUT_S, json={"prompt": prompt})
-                prompt_ids.append(reply.json()["tokens"])
-        return prompt_ids
+            if not isinstance(prompt, (list, tuple)) and prompt not in seen_strs:
+                seen_strs[prompt] = []
+                unique_strs.append(prompt)
+        if len(unique_strs) == 1:
+            reply = self.request(
+                "POST", "/tokenize", retry=True, timeout=POST_TIMEOUT_S, json={"prompt": unique_strs[0]}
+            )
+            seen_strs[unique_strs[0]] = reply.json()["tokens"]
+        elif len(unique_strs) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(unique_strs), 8)) as pool:
+                futures = [
+                    pool.submit(
+                        self.request, "POST", "/tokenize", retry=True, timeout=POST_TIMEOUT_S, json={"prompt": text}
+                    )
+                    for text in unique_strs
+                ]
+                for text, fut in zip(unique_strs, futures, strict=True):
+                    seen_strs[text] = fut.result().json()["tokens"]
+        return [list(p) if isinstance(p, (list, tuple)) else list(seen_strs[p]) for p in prompts]
 
     def _parse_choices(self, choices: list[dict]) -> dict[str, list]:
         all_completion_ids: list[list[int]] = []

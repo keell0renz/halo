@@ -6,13 +6,27 @@ from collections.abc import Callable, Iterable
 import torch
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_positive_int
+from halo.env import env_positive_int, env_str, fast_weight_sync
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 
 # Read once at import. The forwarding rank holds this plus the largest tensor, which is a chunk of its own; each
 # chunk costs one engine round trip, so a larger budget trades memory for fewer.
 WEIGHT_SYNC_CHUNK_BYTES = env_positive_int("HALO_WEIGHT_SYNC_CHUNK_MB", PACKED_BUFFER_BYTES >> 20) << 20
+_LARGE_GPU_VRAM_FLOOR = 70 * (1 << 30)
+_COALESCED_CHUNK_MULTIPLIER = 4
+
+
+def effective_weight_sync_chunk_bytes(device: torch.device | None) -> int:
+    """Coalesce 4 packed 1 GiB buffers per RPC on >=70 GiB GPUs unless ``HALO_WEIGHT_SYNC_CHUNK_MB`` is pinned."""
+    if env_str("HALO_WEIGHT_SYNC_CHUNK_MB") is not None or not fast_weight_sync():
+        return WEIGHT_SYNC_CHUNK_BYTES
+    if device is not None and device.type == "cuda" and torch.cuda.is_available():
+        idx = 0 if device.index is None else device.index
+        if torch.cuda.get_device_properties(idx).total_memory >= _LARGE_GPU_VRAM_FLOOR:
+            return _COALESCED_CHUNK_MULTIPLIER * PACKED_BUFFER_BYTES
+    return WEIGHT_SYNC_CHUNK_BYTES
+
 
 # A block-FP8 weight and its scale are one co-load group of two, found by dtype and name, as the engine re-derives a
 # layer's kernel tensors only once both have landed.

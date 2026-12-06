@@ -46,7 +46,7 @@ from halo.runtime.consensus import (
     store_join_recorded_failure,
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.ranks import get_node_rank, is_global_main_process, launcher_global_world_size
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -93,8 +93,16 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
-                if builder == "parquet" and fast_text_preparation() and os.path.isfile(key):
-                    return DatasetDict({"train": Dataset(pq.read_table(key))})
+                if (
+                    builder == "parquet"
+                    and fast_text_preparation()
+                    and launcher_global_world_size() <= 1
+                    and os.path.isfile(key)
+                ):
+                    from halo.data.preprocessed._fast_prep_cpp import warmup_fast_prep_lib_async  # noqa: PLC0415
+
+                    warmup_fast_prep_lib_async()
+                    return DatasetDict({"train": Dataset(pq.read_table(key, use_threads=True))})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:

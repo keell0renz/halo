@@ -3,6 +3,7 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -10,6 +11,7 @@ from functools import partial
 from typing import Protocol
 
 import torch
+import torch.distributed as dist
 from accelerate.utils import is_peft_model
 from transformers.core_model_loading import rename_source_key
 
@@ -20,7 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import env_flag, weight_sync_gather_ahead
+from halo.env import env_flag, fast_weight_sync, incremental_weight_sync, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -37,6 +39,7 @@ from halo.models.moe.balancing import (
     resolve_balancing_slot,
 )
 from halo.models.moe.config_fields import has_routed_experts
+from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
@@ -44,6 +47,7 @@ from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
+from halo.weight_sync.clients.base import WeightSyncClientBase
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -401,6 +405,171 @@ def reject_unsyncable_model(
     _reject_balancing_state(model)
 
 
+def _raw_storage_ptr(tensor: torch.Tensor) -> int | None:
+    local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
+    return local.untyped_storage().data_ptr() if local.numel() > 0 else None
+
+
+def _tensor_stamp(tensor: torch.Tensor) -> tuple[int, int, int | None]:
+    local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
+    ptr = local.untyped_storage().data_ptr() if local.numel() > 0 else None
+    return (int(tensor._version), int(local._version), ptr)
+
+
+def _param_stamp(param: torch.nn.Parameter, folds: LoraFolds) -> tuple[tuple[int, int, int | None], ...]:
+    stamps = [_tensor_stamp(param)]
+    if id(param) in folds:
+        for lora_layer in folds[id(param)]:
+            for p in lora_layer.parameters():
+                stamps.append(_tensor_stamp(p))
+    return tuple(stamps)
+
+
+def _dense_co_load_group(name: str) -> str:
+    """Group sibling projections that vLLM co-loads together (e.g. ``self_attn.{q,k,v,o}_proj`` + ``sinks``)."""
+    for marker in (
+        ".self_attn.",
+        ".attn.",
+        ".linear_attn.",
+        ".mixer.",
+        ".mlp.",
+        ".feed_forward.",
+        ".block_sparse_moe.",
+    ):
+        idx = name.find(marker)
+        if idx != -1:
+            return name[: idx + len(marker) - 1]
+    return name.rpartition(".")[0]
+
+
+def _resolve_incremental_sender_key(sender: WeightSyncSender | None) -> int | None:
+    """COLLECTIVE. Returns persistent ``id(sender)`` iff incremental dirty sync is enabled on a ``WeightSyncClientBase``."""
+    if not incremental_weight_sync():
+        return None
+    local_ok = 1 if (sender is not None and isinstance(sender, WeightSyncClientBase)) else 0
+    local_key = id(sender) if local_ok else 0
+    if not (dist.is_available() and dist.is_initialized()):
+        return local_key if local_ok else None
+    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    buf = torch.tensor([local_ok, local_key], dtype=torch.int64, device=device)
+    dist.all_reduce(buf, op=dist.ReduceOp.MAX)
+    if int(buf[0].item()) == 0:
+        return None
+    return int(buf[1].item())
+
+
+def _collect_current_stamps(
+    model: torch.nn.Module,
+    ep_layers: dict[str, EPMoELayerBase],
+    folds: LoraFolds,
+    config,
+) -> tuple[
+    dict[str, tuple[tuple[int, int, int | None], ...]],
+    list[str],
+    list[str],
+    dict[str, list[str]],
+    dict[str, list[str]],
+]:
+    """Snapshot ``(version, local_version, storage_ptr)`` stamps for every EP layer, engine buffer, and dense param."""
+    stamps: dict[str, tuple[tuple[int, int, int | None], ...]] = {}
+    ep_names = list(ep_layers.keys())
+    ep_keys: dict[str, list[str]] = {}
+    for layer_name, layer in ep_layers.items():
+        keys: list[str] = []
+        for pname, p in layer.named_parameters():
+            if layer.is_expert_param(pname):
+                k = f"ep:{layer_name}.{pname}"
+                stamps[k] = (_tensor_stamp(p),)
+                keys.append(k)
+        for attr in _engine_loaded_buffer_attrs(layer, config):
+            buf = _engine_loaded_buffer(layer, attr)
+            k = f"buf:{layer_name}.{attr}"
+            stamps[k] = (_tensor_stamp(buf),)
+            keys.append(k)
+        ep_keys[layer_name] = keys
+
+    dense_group_order: list[str] = []
+    dense_group_keys: dict[str, list[str]] = {}
+    for name, param in _dense_params(model, ep_layers):
+        grp = _dense_co_load_group(name)
+        if grp not in dense_group_keys:
+            dense_group_order.append(grp)
+            dense_group_keys[grp] = []
+        k = f"dense:{name}"
+        stamps[k] = _param_stamp(param, folds)
+        dense_group_keys[grp].append(k)
+
+    return stamps, ep_names, dense_group_order, ep_keys, dense_group_keys
+
+
+def _compute_dirty_sets(
+    model: torch.nn.Module,
+    sender_key: int,
+    ep_layers: dict[str, EPMoELayerBase],
+    folds: LoraFolds,
+    config,
+) -> tuple[set[str] | None, set[str] | None, bool, dict[str, tuple[tuple[int, int, int | None], ...]]]:
+    """COLLECTIVE. Returns ``(dirty_ep_layers, dirty_dense_groups, send_hand_sliced, current_stamps)``.
+
+    ``None`` for the dirty sets means full push (cold stamp table on first push for ``sender_key``).
+    """
+    stamps, ep_names, dense_groups, ep_keys, dense_group_keys = _collect_current_stamps(
+        model, ep_layers, folds, config
+    )
+    store: dict[int, dict[str, tuple[tuple[int, int, int | None], ...]]] = getattr(model, "_halo_pushed_stamps", {})
+    prev = store.get(sender_key)
+    has_hand_sliced = bool(hand_sliced_suffixes(model))
+
+    is_cold = 1 if prev is None else 0
+    ep_flags = [
+        1 if (prev is None or any(prev.get(k) != stamps[k] for k in ep_keys[layer_name])) else 0
+        for layer_name in ep_names
+    ]
+    dense_flags = [
+        1 if (prev is None or any(prev.get(k) != stamps[k] for k in dense_group_keys[grp])) else 0
+        for grp in dense_groups
+    ]
+    hand_flag = 1 if has_hand_sliced else 0
+
+    if dist.is_available() and dist.is_initialized():
+        device = (
+            torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+        )
+        vec = torch.tensor([is_cold, hand_flag, *ep_flags, *dense_flags], dtype=torch.int32, device=device)
+        dist.all_reduce(vec, op=dist.ReduceOp.MAX)
+        reduced = vec.tolist()
+        is_cold = reduced[0]
+        hand_flag = reduced[1]
+        n_ep = len(ep_names)
+        ep_flags = reduced[2 : 2 + n_ep]
+        dense_flags = reduced[2 + n_ep :]
+
+    if is_cold:
+        return None, None, True, stamps
+
+    dirty_ep = {name for name, flag in zip(ep_names, ep_flags, strict=True) if flag}
+    dirty_dense = {grp for grp, flag in zip(dense_groups, dense_flags, strict=True) if flag}
+    return dirty_ep, dirty_dense, bool(hand_flag), stamps
+
+
+def _commit_pushed_stamps(
+    model: torch.nn.Module,
+    sender_key: int,
+    stamps: dict[str, tuple[tuple[int, int, int | None], ...]],
+) -> None:
+    store = getattr(model, "_halo_pushed_stamps", None)
+    if store is None:
+        store = {}
+        model._halo_pushed_stamps = store  # type: ignore[attr-defined]
+    store[sender_key] = stamps
+    if len(store) <= 1:
+        for _lname, ep_layer in named_ep_layers(model):
+            dirty_buf = getattr(ep_layer, "_halo_local_expert_dirty", None)
+            if isinstance(dirty_buf, torch.Tensor):
+                with torch.inference_mode():
+                    dirty_buf.zero_()
+
+
 class _HubForwarder:
     """The engine skips an unknown name silently, hence the hub keys. A tensor a reverse ``WeightConverter`` claims is
     held until :meth:`flush`, as a many-to-one revert needs all its sources."""
@@ -424,6 +593,11 @@ class _HubForwarder:
         self._model = base_transformers_model(model)
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
+        self._live_storage_ptrs = {
+            ptr
+            for t in itertools.chain(model.parameters(), model.buffers())
+            if (ptr := _raw_storage_ptr(t.data)) is not None
+        }
 
     def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
         """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
@@ -431,6 +605,29 @@ class _HubForwarder:
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
+
+    def accepts_partial_experts(self, layer_name: str, layer: EPMoELayerBase) -> bool:
+        """True when per-expert Hub keys bypass reverse ``WeightConverter`` merges and FP8 expansion."""
+        if self._fp8_plan is not None:
+            return False
+        layout = layer.FAMILY.expert_layout
+        if layout.kind not in (
+            ExpertLayoutKind.SEPARATE_GLU,
+            ExpertLayoutKind.SEPARATE_MLP,
+            ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT,
+        ):
+            return False
+        sample_leaf = layout.per_expert_keys[0] if layout.per_expert_keys else "up_proj"
+        sample_key = f"{layout.key_prefix}0.{sample_leaf}.weight"
+        name = f"{layer_name}.{layer.FAMILY.to_hub_key(sample_key)}"
+        if self._peft_prefix is not None:
+            name = plain_peft_param_name(name, self._peft_prefix)
+            if name is None:
+                return False
+        if not self._conversions:
+            return True
+        _, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
+        return claimed_by is None
 
     def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
@@ -472,12 +669,24 @@ class _HubForwarder:
 
     def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
+        supports_owned = isinstance(self._client, WeightSyncClientBase)
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            if (
+                supports_owned
+                and fast_weight_sync()
+                and tensor.is_cuda
+                and _raw_storage_ptr(tensor) not in self._live_storage_ptrs
+            ):
+                self._client.update_named_param(hub_name, tensor, owned=True)
+            else:
+                self._client.update_named_param(hub_name, tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            if supports_owned:
+                self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            else:
+                self._client.update_named_param(sent_name, sent)
 
 
 def _send_ep_expert_weights(
@@ -486,28 +695,52 @@ def _send_ep_expert_weights(
     guard: DeferredRankFailure,
     *,
     forwarding_rank: int = FORWARDING_RANK,
+    dirty_ep: set[str] | None = None,
+    allow_partial_experts: bool = False,
 ) -> None:
     """COLLECTIVE. Each layer is delivered to ``forwarding_rank`` alone, and layer k+1's gather is issued before layer k
     is forwarded (``HALO_WEIGHT_SYNC_GATHER_AHEAD`` layers ahead, 0 for strictly in turn), in one order on every rank.
     The retained assembly is the sync's largest rank-local allocation, so it runs under ``guard`` and retaining stops
     after a failure. The gather stays in step through a failed retained receive
     (:meth:`~halo.distributed.expert_parallel.moe_layer.gather.EPGatherMixin.gather_expert_tensors`)."""
+    layers = [(name, layer) for name, layer in ep_layers.items() if dirty_ep is None or name in dirty_ep]
+    if not layers:
+        return
+    per_layer_active: dict[str, set[int]] = {}
+    if allow_partial_experts:
+        dist_multi = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        for lname, layer in layers:
+            if layer.ep_config.ep_size != 1 or layer.expert_tp_size != 1 or layer.has_expert_lora:
+                continue
+            local_dirty = getattr(layer, "_halo_local_expert_dirty", None)
+            if not isinstance(local_dirty, torch.Tensor):
+                continue
+            if dist_multi:
+                buf = local_dirty.clone()
+                dist.all_reduce(buf, op=dist.ReduceOp.MAX)
+                mask_list = buf.tolist()
+            else:
+                mask_list = local_dirty.tolist()
+            if forwarder is not None and forwarder.accepts_partial_experts(lname, layer):
+                per_layer_active[lname] = {i for i, v in enumerate(mask_list) if v != 0}
+
     ahead = weight_sync_gather_ahead()
-    layers = list(ep_layers.items())
     stream = collective_side_stream() if ahead else None
     issued: deque = deque()
 
     def issue(index: int) -> None:
         # Only the forwarding rank needs the assembled layer, and only while it can still send it.
         retain = forwarder is not None and guard.reason is None
+        lname, layer = layers[index]
         # The native expert LoRA is folded here; the PEFT adapters, never on experts, fold in the dense push.
         gather = partial(
-            layers[index][1].start_gather_expert_state_dict,
+            layer.start_gather_expert_state_dict,
             device="cuda",
             merge_lora=True,
             retain=retain,
             dst=forwarding_rank,
             stream=stream,
+            active_experts=per_layer_active.get(lname) if retain else None,
         )
         # Guarded only where it retains: elsewhere a raise is a group-wide failure, not this rank's own.
         issued.append(guard.run(gather) if retain else gather())
@@ -532,10 +765,18 @@ def _send_ep_expert_weights(
         del gathered
 
 
-def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder: _HubForwarder | None, config) -> None:
+def _send_engine_loaded_buffers(
+    ep_layers: dict[str, EPMoELayerBase],
+    forwarder: _HubForwarder | None,
+    config,
+    *,
+    dirty_ep: set[str] | None = None,
+) -> None:
     """COLLECTIVE for a sharded buffer, so every rank walks them. Run before the dense push, whose flush ends the
     forwarder's holding."""
     for layer_name, layer in ep_layers.items():
+        if dirty_ep is not None and layer_name not in dirty_ep:
+            continue
         for attr in _engine_loaded_buffer_attrs(layer, config):
             data = materialize_dtensor(_engine_loaded_buffer(layer, attr))
             if forwarder is not None:
@@ -547,6 +788,9 @@ def _send_dense_weights(
     ep_layers: dict[str, EPMoELayerBase],
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
+    *,
+    dirty_dense: set[str] | None = None,
+    send_hand_sliced: bool = True,
 ) -> None:
     """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
     refuses a PEFT fold target the push did not send."""
@@ -555,6 +799,8 @@ def _send_dense_weights(
     for name, param in _dense_params(model, ep_layers):
         if id(param) in folds:
             folded.add(id(param))
+        if dirty_dense is not None and _dense_co_load_group(name) not in dirty_dense:
+            continue
         data = materialize_dtensor(lora_folded_data(param, folds))
         if forwarder is not None:
             # An unfolded param aliases the live weight; the client snapshots it, so no clone.
@@ -563,9 +809,10 @@ def _send_dense_weights(
         del data
     _reject_unpushed_folds(model, folds, folded)
 
-    for name, full_tensor in iter_hand_sliced_full(model):
-        if forwarder is not None:
-            forwarder.send(name, full_tensor)
+    if send_hand_sliced:
+        for name, full_tensor in iter_hand_sliced_full(model):
+            if forwarder is not None:
+                forwarder.send(name, full_tensor)
     if forwarder is not None:
         forwarder.flush()
 
@@ -576,6 +823,7 @@ def gather_and_send_weights(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
+    _pending_stamps_out: list | None = None,
 ) -> None:
     """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
     mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
@@ -587,18 +835,64 @@ def gather_and_send_weights(
     peft = is_peft_model(model)
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
     ep_layers = dict(named_ep_layers(model))
+    base_cfg = getattr(base_transformers_model(model), "config", None)
+    # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
+    folds = lora_fold_targets(model) if fold_adapters else {}
+
+    sender_key = _resolve_incremental_sender_key(sender)
+    dirty_ep: set[str] | None = None
+    dirty_dense: set[str] | None = None
+    send_hand_sliced = True
+    current_stamps: dict | None = None
+    allow_partial_experts = False
+    if sender_key is not None:
+        dirty_ep, dirty_dense, send_hand_sliced, current_stamps = _compute_dirty_sets(
+            model, sender_key, ep_layers, folds, base_cfg
+        )
+        prev_store = getattr(model, "_halo_pushed_stamps", {})
+        allow_partial_experts = dirty_ep is not None and len(prev_store) <= 1
+        if (
+            dirty_ep is not None
+            and not dirty_ep
+            and dirty_dense is not None
+            and not dirty_dense
+            and not send_hand_sliced
+        ):
+            if _pending_stamps_out is not None:
+                _pending_stamps_out.append((sender_key, current_stamps))
+            else:
+                _commit_pushed_stamps(model, sender_key, current_stamps)
+            logger.debug("Incremental weight sync: 0 dirty co-load groups, skipping push.")
+            return
+
     fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
     forwarder = (
         guard.run(partial(_HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan))
         if sender
         else None
     )
-    # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
-    folds = lora_fold_targets(model) if fold_adapters else {}
-    _send_ep_expert_weights(ep_layers, forwarder, guard)
-    _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
-    _send_dense_weights(model, ep_layers, forwarder, folds)
+    _send_ep_expert_weights(
+        ep_layers,
+        forwarder,
+        guard,
+        dirty_ep=dirty_ep,
+        allow_partial_experts=allow_partial_experts,
+    )
+    _send_engine_loaded_buffers(ep_layers, forwarder, base_cfg, dirty_ep=dirty_ep)
+    _send_dense_weights(
+        model,
+        ep_layers,
+        forwarder,
+        folds,
+        dirty_dense=dirty_dense,
+        send_hand_sliced=send_hand_sliced,
+    )
     guard.reject()
+    if sender_key is not None and current_stamps is not None:
+        if _pending_stamps_out is not None:
+            _pending_stamps_out.append((sender_key, current_stamps))
+        else:
+            _commit_pushed_stamps(model, sender_key, current_stamps)
 
 
 def _finish_and_close(sender: WeightSyncSender) -> None:
@@ -636,8 +930,15 @@ def sync_weights_to_client(
         flush.run(_reject_missing_client)
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
+    pending_stamps: list = []
     try:
-        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
+        gather_and_send_weights(
+            model,
+            sender,
+            fold_adapters=fold_adapters,
+            precision=precision,
+            _pending_stamps_out=pending_stamps,
+        )
     except BaseException:
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
@@ -647,6 +948,8 @@ def sync_weights_to_client(
     if sender is not None:
         flush.run(partial(_finish_and_close, sender))
     flush.reject()
+    for sender_key, current_stamps in pending_stamps:
+        _commit_pushed_stamps(model, sender_key, current_stamps)
 
 
 def sync_trainer_weights(

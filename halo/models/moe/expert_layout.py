@@ -78,10 +78,7 @@ class ExpertLayout:
 
 def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """``[g0, u0, g1, u1, ...]`` along the last axis, for weights ``[E, H, M]`` and biases ``[E, M]`` alike."""
-    interleaved = torch.empty(*gate.shape[:-1], 2 * gate.shape[-1], device=gate.device, dtype=gate.dtype)
-    interleaved[..., ::2] = gate
-    interleaved[..., 1::2] = up
-    return interleaved
+    return torch.stack((gate, up), dim=-1).flatten(-2)
 
 
 def split_interleaved_gate_up(interleaved: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -98,26 +95,40 @@ def to_w13_w2_expert_adapter(attr: str, side: str, tensor: torch.Tensor) -> tupl
     return ("w13_weight" if attr == "gate_up_proj" else "w2_weight"), tensor.transpose(1, 2).contiguous()
 
 
-def iter_per_expert_split(banks: Sequence[tuple[torch.Tensor, tuple[str, ...]]]) -> Iterator[tuple[str, torch.Tensor]]:
+def iter_per_expert_split(
+    banks: Sequence[tuple[torch.Tensor, tuple[str, ...]]],
+    active_experts: set[int] | None = None,
+) -> Iterator[tuple[str, torch.Tensor]]:
     """``("<expert>.<name>", view)`` expert by expert, each bank's expert slice split evenly into one view per name."""
-    for expert in range(banks[0][0].shape[0]):
+    num_experts = banks[0][0].shape[0]
+    expert_indices = (
+        range(num_experts) if active_experts is None else sorted(e for e in active_experts if 0 <= e < num_experts)
+    )
+    for expert in expert_indices:
         for bank, names in banks:
             for name, part in zip(names, bank[expert].chunk(len(names)), strict=True):
                 yield f"{expert}.{name}", part
 
 
 def _per_expert_linear_weights(
-    banks: Sequence[tuple[torch.Tensor, tuple[str, ...]]], prefix: str, device: torch.device | str
+    banks: Sequence[tuple[torch.Tensor, tuple[str, ...]]],
+    prefix: str,
+    device: torch.device | str,
+    active_experts: set[int] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Matmul-convention banks stored apart, one ``F.linear``-convention ``<name>.weight`` per expert."""
     return {
         f"{prefix}{key}.weight": part.transpose(0, 1).contiguous().to(device)
-        for key, part in iter_per_expert_split(banks)
+        for key, part in iter_per_expert_split(banks, active_experts=active_experts)
     }
 
 
 def to_hub_expert_tensors(
-    layout: ExpertLayout, tensors: Mapping[str, torch.Tensor], *, device: torch.device | str
+    layout: ExpertLayout,
+    tensors: Mapping[str, torch.Tensor],
+    *,
+    device: torch.device | str,
+    active_experts: set[int] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Keyed relative to the EP layer before the family's export renames. Raises on a tensor the layout has no branch
     for, as an expert tensor dropped from the export loads and is wrong."""
@@ -133,11 +144,11 @@ def to_hub_expert_tensors(
             (tensors[attr], (name,))
             for attr, name in zip(SEPARATE_GLU_PROJECTIONS, layout.per_expert_keys, strict=True)
         ]
-        return _per_expert_linear_weights(banks, prefix, device)
+        return _per_expert_linear_weights(banks, prefix, device, active_experts=active_experts)
 
     if layout.kind is ExpertLayoutKind.SEPARATE_MLP:
         banks = [(tensors[name], (name,)) for name in SEPARATE_MLP_PROJECTIONS]
-        return _per_expert_linear_weights(banks, prefix, device)
+        return _per_expert_linear_weights(banks, prefix, device, active_experts=active_experts)
 
     if layout.kind is ExpertLayoutKind.INTERLEAVED_GLU:
         gate = next((name for name in ("gate_proj_gmm", "gate_proj") if name in tensors), None)
@@ -162,7 +173,10 @@ def to_hub_expert_tensors(
         if layout.kind is ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT:
             gate_name, up_name, down_name = layout.per_expert_keys
             banks = [(gate_up, (gate_name, up_name)), (down, (down_name,))]
-            return {f"{prefix}{key}.weight": part.contiguous() for key, part in iter_per_expert_split(banks)}
+            return {
+                f"{prefix}{key}.weight": part.contiguous()
+                for key, part in iter_per_expert_split(banks, active_experts=active_experts)
+            }
 
     hub = {
         "gate_up_proj": gate_up,
