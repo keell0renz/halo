@@ -782,7 +782,7 @@ def gather_and_send_weights(
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
 
-    sender_key = _resolve_incremental_sender_key(sender)
+    sender_key = None if getattr(model, "_halo_zero_state_fullft", False) else _resolve_incremental_sender_key(sender)
     dirty_ep: set[str] | None = None
     dirty_dense: set[str] | None = None
     send_hand_sliced = True
