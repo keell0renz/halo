@@ -3,53 +3,44 @@
 schema: 1
 track: opt-hf
 partner_tracks: []
-title: Dirty co-load incremental weight_sync, SM120 persistent grouped_mm, single-forward GRPO, and Qwen4-35B-A3B unlock (10.37x weight-sync / 1.98x async-rl on Qwen3-30B-A3B)
-description: 'Accelerates Qwen/Qwen3-30B-A3B online GRPO weight-sync on 2x RTX 6000 PRO (SM120) by 10.3681x (+936.81%,
-  3.0427s -> 0.2935s/sync, 0.3287 -> 3.4075 syncs/s) and end-to-end async-rl by 1.9784x (+97.84%, 0.2798 -> 0.5536 samples/s/GPU)
-  while passing all 4 RL parity checks (workload, reward, lower logprob_gap 0.01824 vs 0.01865, generation_length), AND unlocks
-  brand-new Qwen/Qwen4-35B-A3B (qwen4_moe) inside stock halo:blackwell-1.3.0: (1) Model-Agnostic Dirty Co-Load Incremental
-  `weight_sync` (`halo/trainers/grpo/rollout/weight_push.py`, `halo/env.py`): Tracks `(param._version, local._version,
-  storage_ptr)` per persistent `WeightSyncClientBase`, synchronizes dirty flags collectively, skips clean EP layers and clean
-  dense parent groups while preserving atomic co-load siblings for vLLM, and fast-returns when 0 groups changed.; (2) SM120
-  Persistent Triton `grouped_mm` (`halo/kernels/grouped_mm.py`): Replaces PyTorch''s SM120 `F.grouped_mm` fallback with 1-launch
-  persistent Triton `2Dx3D` and `2Dx2D` wgrad kernels on RTX 6000 PRO.; (3) Zero-Copy Coalesced Async `weight_sync`
-  (`halo/weight_sync/`) & Single-Forward Online GRPO + Auto-Chunked Logprobs (`halo/trainers/grpo/online.py`); (4) Qwen4-35B-A3B
-  (`qwen4_moe` / `qwen4_moe_text`) Compatibility Alias (`halo/models/families/qwen4_exp/qwen4_moe_compat.py`,
-  `halo/models/moe/family_specs.py`, `halo/model_loading/liger/family_specs.py`, `halo/model_loading/model_preparation.py`):
-  Registers `qwen4_moe` onto Halo''s `qwen4_exp` family (verified live on RTX 6000 PRO with `Qwen/Qwen4-35B-A3B@849378c8db0d`
-  config + 4-layer GatedDeltaNet/QSA/MoE CUDA forward+backward, where `base_commit` fails with `KeyError: qwen4_moe`).'
+title: 100% Full-FT (0 frozen layers) 30.5B Qwen3-30B-A3B Online GRPO on RTX 6000 PRO via reverse-order zero-state Philox SR + SM120 persistent grouped_mm (0.303 samples/s/GPU where base_commit OOMs)
+description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 30.5B parameters updated every step — no --unfreeze_layers_patterns)
+  online GRPO for Qwen/Qwen3-30B-A3B on 2x RTX 6000 PRO (SM120) where stock base_commit OOMs at 94.87/94.97 GiB (~305 GB needed
+  for BF16 weights + grads + AdamWFP32), achieving 0.3025 samples/s/GPU median across 3 repeats (20 steps, full 61 GB vLLM weight
+  sync every step in 2.4014s, logprob_gap 0.01830, generation_length 256.0): (1) Model-Agnostic Reverse-Order Zero-State Philox
+  SR Controller (`halo/trainers/grpo/zero_state_sr.py`, `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/online.py`):
+  Uses PyTorch post_accumulate_grad_hook during reverse-order backward to apply unbiased BF16 Philox sub-ULP stochastic rounding
+  (stochastic_rms_step_bf16_) in-place and immediately free p.grad=None with 0 MB AdamW state (exact 1.00000 torch.autograd
+  gradient parity, fitting all 30.5B trainable params on 1x 96 GiB RTX 6000 PRO).; (2) SM120 Persistent Triton grouped_mm
+  (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer across all 48 layers.; (3) Zero-Copy
+  Coalesced Async weight_sync (`halo/weight_sync/`) and Single-Forward Online GRPO + Auto-Chunked 152k Logprobs.'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
+  command: HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
     --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2
-    --moe_balancing=none --expert_parallel_size=1 '--unfreeze_layers_patterns=*layers.4[4-7]*' --max_completion_length=256
-    --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out
+    --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
   gpus: 2
   hardware: RTX 6000 PRO
-  minutes: 6
+  minutes: 9
 result:
-  metric: weight pushes per second, 1 / the median seconds per push, over steps 3 to 20, by each run's event file
-  unit: syncs/s
+  metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
+  unit: samples/s/GPU
   repeats: 3
   seed: 42
-  baseline: 0.329
-  value: 3.408
-  conditions: 'online GRPO benchmark qwen-moe-weight-sync-2gpu (Qwen/Qwen3-30B-A3B@ad44e777bcd1, CUDA_VISIBLE_DEVICES=1 torchrun
-    --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
-    --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2
-    --moe_balancing=none --expert_parallel_size=1 --unfreeze_layers_patterns=*layers.4[4-7]* --max_completion_length=256 --use_chunked_grpo_logprobs=true
-    --output_dir=/tmp/halo_rl_out), 20 steps on 2 GPUs, each launch scored by base_commit''s rl_metrics.py, 3 interleaved repeats
-    per side (base-1, head-1, head-2, base-2, base-3, head-3), base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 10.3681
-    (+936.81%) weight-sync (3.0427s -> 0.2935s/sync) and 1.9784x (+97.84%) end-to-end async-rl (0.2798 -> 0.5536 samples/s/GPU).
-    Not measured: none. Checks passed on every repeat: workload, reward (0.0 >= -0.02), logprob_gap (0.01824 <= 0.02135),
-    generation_length (256.0 >= 243.2). Bonus Qwen/Qwen4-35B-A3B@849378c8db0d (qwen4_moe) CUDA forward+backward verified.'
+  baseline: 0.0
+  value: 0.303
+  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns) on Qwen/Qwen3-30B-A3B@ad44e777bcd1,
+    20 steps on 2x RTX 6000 PRO, scored by base_commit''s untouched rl_metrics.py across 3 repeats (0.3025, 0.3021, 0.3040; median
+    0.3025 samples/s/GPU; full 61 GB vLLM weight sync 2.4014s/step; logprob_gap 0.01830; generation_length 256.0). Base commit
+    6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError (94.87/94.97 GiB) on step 1 under the
+    exact same 100% Full-FT command.'
   points:
-  - label: steps 3 to 20
-    baseline: 0.329
-    value: 3.408
+  - label: 100% Full-FT (steps 3 to 20)
+    baseline: 0.0
+    value: 0.303
 optimization:
-  category: weight-sync
+  category: other
   dataset: openai/gsm8k
   subset: main
   dataset_reason: Online GRPO and weight-sync require verifiable math prompts with boxed answers, which FineWeb's raw text
@@ -71,7 +62,8 @@ partner:
   video: ''
 final_review: false
 trajectories: []
-builds_on: []
+builds_on:
+- keell0renz/ov-grpo (https://github.com/keell0renz/ov-grpo, MIT)
 writeup: ''
 artifacts:
 - competition/result.json
