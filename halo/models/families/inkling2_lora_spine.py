@@ -115,10 +115,7 @@ def can_use_exact_lora_spine(
     if not attn_param_ids:
         return False
 
-    for p in text_model.parameters():
-        if p.requires_grad and id(p) not in attn_param_ids:
-            return False
-    return True
+    return all(not (p.requires_grad and id(p) not in attn_param_ids) for p in text_model.parameters())
 
 
 def run_exact_lora_spine(

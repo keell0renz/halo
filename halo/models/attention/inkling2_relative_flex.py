@@ -19,6 +19,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import inkling2_flash_attn_sft, inkling2_fused_glu
 from halo.kernels.inkling2_flash_attention import (
     HAS_TRITON as _HAS_FLASH_TRITON,
+)
+from halo.kernels.inkling2_flash_attention import (
     inkling2_flash_attn,
 )
 from halo.kernels.inkling2_ops import inkling2_sink_scale_transpose

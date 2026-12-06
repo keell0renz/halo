@@ -815,7 +815,7 @@ if HAS_TRITON:
                 valid = valid & (vk[None, :] != 0)
 
             p = tl.where(valid, tl.exp(qk - lse[:, None]), 0.0)
-            if IS_FP32:
+            if IS_FP32:  # noqa: SIM108
                 dp = tl.dot(do, tl.trans(v), input_precision="ieee")
             else:
                 dp = tl.dot(do, tl.trans(v)).to(tl.float32)
