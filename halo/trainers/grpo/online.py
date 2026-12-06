@@ -278,6 +278,8 @@ class DistributedOnlineGRPOTrainer(
             dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
             self._zero_state_dummy_param = dummy
             self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+            if self._zero_state_sr is None:
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
             if is_global_main_process():
                 logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
             return self.optimizer
@@ -285,11 +287,11 @@ class DistributedOnlineGRPOTrainer(
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Engage model-agnostic reverse-order Philox SR when 100% Full-FT would OOM AdamW on <=120 GiB GPUs."""
-        if model.training and self._zero_state_sr is None:
+        if self._zero_state_sr is None:
             unwrapped = self.accelerator.unwrap_model(model)
             if should_enable_zero_state_sr(unwrapped):
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
-        if self._zero_state_sr is not None and model.training:
+        if self._zero_state_sr is not None:
             lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) * 10.0
             self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
             try:
