@@ -53,6 +53,38 @@ class _MirrorEntry:
 
 
 @dataclass
+class _LoraMirrorEntry:
+    base_param: nn.Parameter
+    lora_a: nn.Parameter
+    lora_b: nn.Parameter
+    scaling: float
+    buf: torch.Tensor
+    last_versions: tuple[tuple[int, int], tuple[int, int], tuple[int, int]]
+
+
+def _unwrap_peft_base(model: nn.Module) -> nn.Module:
+    return model.get_base_model() if hasattr(model, "get_base_model") else model
+
+
+def _extract_linear_and_lora(
+    mod: nn.Module,
+) -> tuple[nn.Parameter, nn.Parameter | None, tuple[nn.Parameter, nn.Parameter, float] | None]:
+    """Return ``(base_w, base_b, (lora_a, lora_b, scaling) | None)`` for plain or PEFT LoRA Linear."""
+    if hasattr(mod, "base_layer") and hasattr(mod, "lora_A") and hasattr(mod, "lora_B"):
+        base = mod.base_layer
+        active = getattr(mod, "active_adapters", None)
+        aname = active[0] if isinstance(active, (list, tuple)) and active else "default"
+        if aname in mod.lora_A and aname in mod.lora_B:
+            la = mod.lora_A[aname].weight
+            lb = mod.lora_B[aname].weight
+            sc_map = getattr(mod, "scaling", {})
+            sc = float(sc_map[aname] if isinstance(sc_map, dict) and aname in sc_map else 1.0)
+            return base.weight, getattr(base, "bias", None), (la, lb, sc)
+        return base.weight, getattr(base, "bias", None), None
+    return mod.weight, getattr(mod, "bias", None), None
+
+
+@dataclass
 class _OVLayerBundle:
     layer_idx: int
     layer: nn.Module
@@ -100,18 +132,24 @@ class _OVLayerBundle:
     b_gate_param: nn.Parameter | None
     b_up_param: nn.Parameter | None
     b_down_param: nn.Parameter | None
+    q_lora: tuple[nn.Parameter, nn.Parameter, float] | None = None
+    k_lora: tuple[nn.Parameter, nn.Parameter, float] | None = None
+    v_lora: tuple[nn.Parameter, nn.Parameter, float] | None = None
+    o_lora: tuple[nn.Parameter, nn.Parameter, float] | None = None
 
 
 class GptOssLiveWeightView:
-    """Shared live weight view for ``GptOssForCausalLM`` (zero-copy for plain tensors, dirty-only mirror for FSDP2)."""
+    """Shared live weight view for ``GptOssForCausalLM`` (Full-FT, FSDP2 DTensor, EP>=2, and PEFT LoRA)."""
 
     def __init__(self, model: nn.Module, *, ep_group: Any = None) -> None:
+        base_model = _unwrap_peft_base(model)
         self.model = model
-        self.backbone = model.model
-        self.lm_head = model.lm_head
-        self.config = model.config
-        self.device = next(model.parameters()).device
+        self.backbone = base_model.model
+        self.lm_head = base_model.lm_head
+        self.config = base_model.config
+        self.device = next(base_model.parameters()).device
         self._mirrors: dict[int, _MirrorEntry] = {}
+        self._lora_mirrors: list[_LoraMirrorEntry] = []
         self.ep_group = ep_group
         self.ep_size = dist.get_world_size(ep_group) if (ep_group is not None and dist.is_available() and dist.is_initialized()) else 1
         self.ep_rank = dist.get_rank(ep_group) if self.ep_size > 1 else 0
@@ -171,6 +209,11 @@ class GptOssLiveWeightView:
             wd = self._register(w_down_p) if w_down_p is not None else wd_raw
             bd = self._register(b_down_p) if b_down_p is not None else bd_raw
 
+            q_wp, q_bp, q_lora = _extract_linear_and_lora(attn.q_proj)
+            k_wp, k_bp, k_lora = _extract_linear_and_lora(attn.k_proj)
+            v_wp, v_bp, v_lora = _extract_linear_and_lora(attn.v_proj)
+            o_wp, o_bp, o_lora = _extract_linear_and_lora(attn.o_proj)
+
             self.layers.append(
                 _OVLayerBundle(
                     layer_idx=li,
@@ -179,14 +222,14 @@ class GptOssLiveWeightView:
                     in_norm_eps=float(getattr(layer.input_layernorm, "variance_epsilon", 1e-5)),
                     post_norm_w=self._register(layer.post_attention_layernorm.weight),
                     post_norm_eps=float(getattr(layer.post_attention_layernorm, "variance_epsilon", 1e-5)),
-                    q_w=self._register(attn.q_proj.weight),
-                    q_b=self._register(attn.q_proj.bias) if attn.q_proj.bias is not None else None,
-                    k_w=self._register(attn.k_proj.weight),
-                    k_b=self._register(attn.k_proj.bias) if attn.k_proj.bias is not None else None,
-                    v_w=self._register(attn.v_proj.weight),
-                    v_b=self._register(attn.v_proj.bias) if attn.v_proj.bias is not None else None,
-                    o_w=self._register(attn.o_proj.weight),
-                    o_b=self._register(attn.o_proj.bias) if attn.o_proj.bias is not None else None,
+                    q_w=self._register_linear_weight(q_wp, q_lora),
+                    q_b=self._register(q_bp) if q_bp is not None else None,
+                    k_w=self._register_linear_weight(k_wp, k_lora),
+                    k_b=self._register(k_bp) if k_bp is not None else None,
+                    v_w=self._register_linear_weight(v_wp, v_lora),
+                    v_b=self._register(v_bp) if v_bp is not None else None,
+                    o_w=self._register_linear_weight(o_wp, o_lora),
+                    o_b=self._register(o_bp) if o_bp is not None else None,
                     sinks=self._register(attn.sinks),
                     scaling=float(getattr(attn, "scaling", head_dim**-0.5)),
                     window=win,
@@ -200,14 +243,14 @@ class GptOssLiveWeightView:
                     b_down=bd,
                     alpha=alpha,
                     limit=limit,
-                    q_w_param=attn.q_proj.weight,
-                    q_b_param=attn.q_proj.bias,
-                    k_w_param=attn.k_proj.weight,
-                    k_b_param=attn.k_proj.bias,
-                    v_w_param=attn.v_proj.weight,
-                    v_b_param=attn.v_proj.bias,
-                    o_w_param=attn.o_proj.weight,
-                    o_b_param=attn.o_proj.bias,
+                    q_w_param=q_wp,
+                    q_b_param=q_bp,
+                    k_w_param=k_wp,
+                    k_b_param=k_bp,
+                    v_w_param=v_wp,
+                    v_b_param=v_bp,
+                    o_w_param=o_wp,
+                    o_b_param=o_bp,
                     in_norm_param=layer.input_layernorm.weight,
                     post_norm_param=layer.post_attention_layernorm.weight,
                     router_w_param=router.weight,
@@ -218,6 +261,10 @@ class GptOssLiveWeightView:
                     b_gate_param=b_gate_p,
                     b_up_param=b_up_p,
                     b_down_param=b_down_p,
+                    q_lora=q_lora,
+                    k_lora=k_lora,
+                    v_lora=v_lora,
+                    o_lora=o_lora,
                 )
             )
         self.local_num_experts = int(self.layers[0].w_gate.shape[0]) if self.layers else int(self.config.num_local_experts)
@@ -226,27 +273,65 @@ class GptOssLiveWeightView:
 
     @torch.inference_mode()
     def sync_dirty_dtensors(self) -> int:
-        """COLLECTIVE. Refresh only FSDP2 ``DTensor`` mirrors whose ``_version`` changed, preserving ``data_ptr()``."""
-        dt_entries = [e for e in self._mirrors.values() if e.is_dtensor]
-        if not dt_entries:
-            return 0
-        cur_versions = [_param_version_pair(e.param) for e in dt_entries]
-        dirty = [1 if cv != e.last_version else 0 for e, cv in zip(dt_entries, cur_versions, strict=True)]
-        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            t_dirty = torch.tensor(dirty, device=self.device, dtype=torch.int32)
-            dist.all_reduce(t_dirty, op=dist.ReduceOp.MAX)
-            dirty = t_dirty.tolist()
+        """COLLECTIVE. Refresh dirty FSDP2 ``DTensor`` mirrors and folded LoRA mirrors, preserving ``data_ptr()``."""
         updated = 0
-        for entry, cv, is_dirty in zip(dt_entries, cur_versions, dirty, strict=True):
-            if is_dirty:
-                full = entry.param.detach().full_tensor()
-                entry.buf.copy_(full)
-                del full
-                entry.last_version = cv
+        dt_entries = [e for e in self._mirrors.values() if e.is_dtensor]
+        if dt_entries:
+            cur_versions = [_param_version_pair(e.param) for e in dt_entries]
+            dirty = [1 if cv != e.last_version else 0 for e, cv in zip(dt_entries, cur_versions, strict=True)]
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                t_dirty = torch.tensor(dirty, device=self.device, dtype=torch.int32)
+                dist.all_reduce(t_dirty, op=dist.ReduceOp.MAX)
+                dirty = t_dirty.tolist()
+            for entry, cv, is_dirty in zip(dt_entries, cur_versions, dirty, strict=True):
+                if is_dirty:
+                    full = entry.param.detach().full_tensor()
+                    entry.buf.copy_(full)
+                    del full
+                    entry.last_version = cv
+                    updated += 1
+        for lm in self._lora_mirrors:
+            cur_v = (
+                _param_version_pair(lm.base_param),
+                _param_version_pair(lm.lora_a),
+                _param_version_pair(lm.lora_b),
+            )
+            if cur_v != lm.last_versions:
+                base_t = self._mirrors[id(lm.base_param)].buf
+                a_t = lm.lora_a.detach().full_tensor() if isinstance(lm.lora_a, DTensor) else lm.lora_a.data
+                b_t = lm.lora_b.detach().full_tensor() if isinstance(lm.lora_b, DTensor) else lm.lora_b.data
+                delta = (b_t.float() @ a_t.float()) * lm.scaling
+                lm.buf.copy_((base_t.float() + delta).to(lm.buf.dtype))
+                lm.last_versions = cur_v
                 updated += 1
         return updated
 
     # --- internal ---
+
+    def _register_linear_weight(
+        self,
+        base_param: nn.Parameter,
+        lora: tuple[nn.Parameter, nn.Parameter, float] | None,
+    ) -> torch.Tensor:
+        base_buf = self._register(base_param)
+        if lora is None:
+            return base_buf
+        la, lb, sc = lora
+        with torch.inference_mode():
+            a_t = la.detach().full_tensor() if isinstance(la, DTensor) else la.data
+            b_t = lb.detach().full_tensor() if isinstance(lb, DTensor) else lb.data
+            folded = (base_buf.float() + (b_t.float() @ a_t.float()) * sc).to(base_buf.dtype).contiguous()
+        self._lora_mirrors.append(
+            _LoraMirrorEntry(
+                base_param=base_param,
+                lora_a=la,
+                lora_b=lb,
+                scaling=sc,
+                buf=folded,
+                last_versions=(_param_version_pair(base_param), _param_version_pair(la), _param_version_pair(lb)),
+            )
+        )
+        return folded
 
     def _register(self, param: nn.Parameter) -> torch.Tensor:
         pid = id(param)
@@ -616,17 +701,23 @@ class GptOssOVGRPOEngine:
 
             d_mid_bf16 = d_mid.to(self.dtype)
             o_flat = o_heads.reshape(n_tot, self.h_q * self.head_dim)
-            if lb.o_w_param.requires_grad:
-                d_w_o = (d_mid_bf16.T @ o_flat).float()  # [D, H_q*Dh]
-                self._dispatch_grad_sync(lb.o_w_param, d_w_o, pending_comms, sync_grads)
+            self._dispatch_linear_grad(d_mid_bf16, o_flat, lb.o_w_param, lb.o_lora, pending_comms, sync_grads)
             if lb.o_b_param is not None and lb.o_b_param.requires_grad:
                 self._dispatch_grad_sync(lb.o_b_param, d_mid.sum(dim=0), pending_comms, sync_grads)
 
             d_o_flat = d_mid_bf16 @ lb.o_w  # [N_tot, H_q*Dh]
             d_o_heads = d_o_flat.view(n_tot, self.h_q, self.head_dim)
 
-            q_trainable = bool(lb.q_w_param.requires_grad or (lb.q_b_param is not None and lb.q_b_param.requires_grad))
-            k_trainable = bool(lb.k_w_param.requires_grad or (lb.k_b_param is not None and lb.k_b_param.requires_grad))
+            q_trainable = bool(
+                lb.q_w_param.requires_grad
+                or (lb.q_b_param is not None and lb.q_b_param.requires_grad)
+                or (lb.q_lora is not None and (lb.q_lora[0].requires_grad or lb.q_lora[1].requires_grad))
+            )
+            k_trainable = bool(
+                lb.k_w_param.requires_grad
+                or (lb.k_b_param is not None and lb.k_b_param.requires_grad)
+                or (lb.k_lora is not None and (lb.k_lora[0].requires_grad or lb.k_lora[1].requires_grad))
+            )
             use_qk = self._should_use_qk_layer(li, q_trainable or k_trainable)
 
             q = _apply_rope_varlen(F.linear(norm_attn, lb.q_w, lb.q_b).view(n_tot, self.h_q, self.head_dim), cos, sin)
@@ -639,9 +730,7 @@ class GptOssOVGRPOEngine:
                 )  # [N_tot, H_kv, 64]
                 d_v_flat = d_v_heads.reshape(n_tot, self.h_kv * self.head_dim)
 
-                if lb.v_w_param.requires_grad:
-                    d_w_v = (d_v_flat.T @ norm_attn).float()
-                    self._dispatch_grad_sync(lb.v_w_param, d_w_v, pending_comms, sync_grads)
+                self._dispatch_linear_grad(d_v_flat, norm_attn, lb.v_w_param, lb.v_lora, pending_comms, sync_grads)
                 if lb.v_b_param is not None and lb.v_b_param.requires_grad:
                     self._dispatch_grad_sync(lb.v_b_param, d_v_flat.float().sum(dim=0), pending_comms, sync_grads)
 
@@ -663,16 +752,13 @@ class GptOssOVGRPOEngine:
                 d_k_flat = _apply_rope_varlen_inv(d_k_rot, cos, sin).reshape(n_tot, self.h_kv * self.head_dim)
                 d_v_flat = d_v_heads.reshape(n_tot, self.h_kv * self.head_dim)
 
-                if lb.q_w_param.requires_grad:
-                    self._dispatch_grad_sync(lb.q_w_param, (d_q_flat.T @ norm_attn).float(), pending_comms, sync_grads)
+                self._dispatch_linear_grad(d_q_flat, norm_attn, lb.q_w_param, lb.q_lora, pending_comms, sync_grads)
                 if lb.q_b_param is not None and lb.q_b_param.requires_grad:
                     self._dispatch_grad_sync(lb.q_b_param, d_q_flat.float().sum(dim=0), pending_comms, sync_grads)
-                if lb.k_w_param.requires_grad:
-                    self._dispatch_grad_sync(lb.k_w_param, (d_k_flat.T @ norm_attn).float(), pending_comms, sync_grads)
+                self._dispatch_linear_grad(d_k_flat, norm_attn, lb.k_w_param, lb.k_lora, pending_comms, sync_grads)
                 if lb.k_b_param is not None and lb.k_b_param.requires_grad:
                     self._dispatch_grad_sync(lb.k_b_param, d_k_flat.float().sum(dim=0), pending_comms, sync_grads)
-                if lb.v_w_param.requires_grad:
-                    self._dispatch_grad_sync(lb.v_w_param, (d_v_flat.T @ norm_attn).float(), pending_comms, sync_grads)
+                self._dispatch_linear_grad(d_v_flat, norm_attn, lb.v_w_param, lb.v_lora, pending_comms, sync_grads)
                 if lb.v_b_param is not None and lb.v_b_param.requires_grad:
                     self._dispatch_grad_sync(lb.v_b_param, d_v_flat.float().sum(dim=0), pending_comms, sync_grads)
 
@@ -739,6 +825,30 @@ class GptOssOVGRPOEngine:
         with torch.inference_mode():
             cos, sin = self.weights.backbone.rotary_emb(dummy, pos)
         return cos[0].float().contiguous(), sin[0].float().contiguous()
+
+    def _dispatch_linear_grad(
+        self,
+        d_out_2d: torch.Tensor,  # [N, out_features] bf16
+        x_2d: torch.Tensor,  # [N, in_features] bf16
+        w_param: nn.Parameter,
+        lora: tuple[nn.Parameter, nn.Parameter, float] | None,
+        pending: list[tuple[nn.Parameter, torch.Tensor, Any, bool, torch.Tensor | None]],
+        sync_grads: bool,
+    ) -> None:
+        if w_param.requires_grad:
+            self._dispatch_grad_sync(w_param, (d_out_2d.T @ x_2d).float(), pending, sync_grads)
+        if lora is not None:
+            la, lb, sc = lora
+            if lb.requires_grad:
+                a_t = la.detach().full_tensor() if isinstance(la, DTensor) else la.data
+                x_a = x_2d @ a_t.to(x_2d.dtype).T  # [N, r]
+                d_b = (d_out_2d.T @ x_a).float() * sc  # [out, r]
+                self._dispatch_grad_sync(lb, d_b, pending, sync_grads)
+            if la.requires_grad:
+                b_t = lb.detach().full_tensor() if isinstance(lb, DTensor) else lb.data
+                d_b_in = d_out_2d @ b_t.to(d_out_2d.dtype)  # [N, r]
+                d_a = (d_b_in.T @ x_2d).float() * sc  # [r, in]
+                self._dispatch_grad_sync(la, d_a, pending, sync_grads)
 
     def _dispatch_grad_sync(
         self,

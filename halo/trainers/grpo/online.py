@@ -391,11 +391,19 @@ class DistributedOnlineGRPOTrainer(
         if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
-        if getattr(getattr(unwrapped, "config", None), "model_type", None) != "gpt_oss":
+        base_model = unwrapped.get_base_model() if hasattr(unwrapped, "get_base_model") else unwrapped
+        if getattr(getattr(base_model, "config", None), "model_type", None) != "gpt_oss":
+            return False
+        if not (hasattr(base_model, "model") and hasattr(base_model, "lm_head")):
             return False
         if is_peft_model(unwrapped):
-            return False
-        return hasattr(unwrapped, "model") and hasattr(unwrapped, "lm_head")
+            # Support LoRA on q/k/v/o attention projections (folded into static-data_ptr mirrors + exact LoRA VJPs).
+            for name, p in unwrapped.named_parameters():
+                if p.requires_grad and not any(
+                    tag in name for tag in (".self_attn.q_proj.", ".self_attn.k_proj.", ".self_attn.v_proj.", ".self_attn.o_proj.")
+                ):
+                    return False
+        return True
 
     def _can_use_gptoss_ov_grpo(self) -> bool:
         if not self._can_use_gptoss_in_engine():

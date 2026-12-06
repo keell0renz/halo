@@ -168,9 +168,9 @@ class GptOssInEngineGenerator:
     ) -> None:
         self.model = model
         self.weights = weight_view if weight_view is not None else GptOssLiveWeightView(model)
-        self.backbone = model.model
-        self.lm_head = model.lm_head
-        self.config = model.config
+        self.backbone = self.weights.backbone
+        self.lm_head = self.weights.lm_head
+        self.config = self.weights.config
         self.device = self.weights.device
         self.dtype = self.weights.dtype
         self.max_batch_size = int(max_batch_size)
