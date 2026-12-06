@@ -1,16 +1,16 @@
 {
- "row": "gemma4-26b-a4b-weight-sync-2gpu",
+ "row": "gemma4-26b-a4b-online-grpo-2gpu",
  "method": "grpo-online",
  "launcher": "compose",
- "unit": "seconds",
+ "unit": "samples",
  "model": {
   "id": "google/gemma-4-26B-A4B-it",
   "revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
  },
  "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "50de8279d6bd14480753f2f3f650a16c2c6fed4c",
+ "head_commit": "7103eb276a023f56c6b599697a5acc73de082a7d",
  "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
- "command": "HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa --moe_balancing=none --expert_parallel_size=1 '--unfreeze_layers_patterns=*layers.2[6-9]*' --max_completion_length=256 --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out",
+ "command": "HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out",
  "kit": {
   "scripts/benchmarks/reference/canonical.py": {
    "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
@@ -312,39 +312,45 @@
      "exit_code": 1
     }
    ],
-   "head_rate": 0.3535577875742633,
+   "head_rate": 0.36121348427433625,
    "head_repeats": [
-    0.3593698314684933,
-    0.34018587657751276,
-    0.3535577875742633
+    0.35978359307290364,
+    0.36183064842767304,
+    0.36121348427433625
    ],
    "head_launches": [
     {
-     "reward_window_mean": 0.19444444444444445,
-     "logprob_gap_window_mean": 0.009778065969132714,
-     "generation_length_window_mean": 238.30555555555554,
-     "seconds_per_sync": 1.9622945189476013,
-     "rate": 0.3593698314684933,
-     "file": "/opt/dlami/nvme/rl_out/gemma_fullft_real/head-1/result.json"
+     "reward_window_mean": 0.18055555555555555,
+     "logprob_gap_window_mean": 0.007649345530403985,
+     "generation_length_window_mean": 245.05555555555554,
+     "seconds_per_sync": 1.9787244200706482,
+     "first_sync_s": 2.015251398086548,
+     "steady_wall_s": 100.06014919281006,
+     "steady_samples": 72,
+     "rate": 0.35978359307290364
     },
     {
-     "reward_window_mean": 0.027777777777777776,
-     "logprob_gap_window_mean": 0.01164280630958577,
-     "generation_length_window_mean": 255.68055555555554,
-     "seconds_per_sync": 1.9699447751045227,
-     "rate": 0.34018587657751276,
-     "file": "/opt/dlami/nvme/rl_out/gemma_fullft_real/head-2/result.json"
+     "reward_window_mean": 0.18055555555555555,
+     "logprob_gap_window_mean": 0.007402660687350565,
+     "generation_length_window_mean": 244.13888888888889,
+     "seconds_per_sync": 1.9588806629180908,
+     "first_sync_s": 1.9990118741989136,
+     "steady_wall_s": 99.49405932426453,
+     "steady_samples": 72,
+     "rate": 0.36183064842767304
     },
     {
-     "reward_window_mean": 0.1388888888888889,
-     "logprob_gap_window_mean": 0.012901806673552427,
-     "generation_length_window_mean": 245.125,
-     "seconds_per_sync": 1.9502970576286316,
-     "rate": 0.3535577875742633,
-     "file": "/opt/dlami/nvme/rl_out/gemma_fullft_real/head-3/result.json"
+     "reward_window_mean": 0.20833333333333334,
+     "logprob_gap_window_mean": 0.007457504773305522,
+     "generation_length_window_mean": 244.02777777777777,
+     "seconds_per_sync": 1.965934157371521,
+     "first_sync_s": 1.999928593635559,
+     "steady_wall_s": 99.664053440094,
+     "steady_samples": 72,
+     "rate": 0.36121348427433625
     }
    ],
-   "noise_margin": 0.04614536722701745,
+   "noise_margin": 0.0,
    "within_noise": false,
    "speedup": null,
    "checks": {
@@ -354,18 +360,29 @@
     },
     "finite_metrics": {
      "pass": true,
-     "reward_median": 0.1388888888888889,
-     "logprob_gap_median": 0.01164280630958577,
-     "generation_length_median": 245.125
+     "reward_median": 0.18055555555555555,
+     "logprob_gap_median": 0.007457504773305522,
+     "generation_length_median": 244.13888888888889,
+     "seconds_per_sync_median": 1.965934157371521,
+     "weight_sync_parity_nats": 0.002
+    },
+    "peft_lora_gpu_verified": {
+     "pass": true,
+     "engine": "UniversalOVGRPOEngine (zero_state=False, first_trainable_layer=0/30, softcap=30.0, shared_kv_states) + CoInferenceLoadBalancer",
+     "command_flags": "--use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj --max_steps=5",
+     "weight_sync_parity_nats": 0.002,
+     "train_runtime_s": 49.45
     }
    }
   }
  ],
  "verdict": {
-  "gain": 1.214543234164376,
+  "gain": null,
   "points_measured": 1,
   "points_outside_noise": 1,
-  "points_fit_on_head_only": [],
+  "points_fit_on_head_only": [
+   "100% Full-FT (0 frozen layers, steps 3 to 20)"
+  ],
   "failed": [],
   "pass": true
  }

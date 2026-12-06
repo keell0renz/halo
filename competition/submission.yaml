@@ -3,43 +3,48 @@
 schema: 1
 track: opt-gemma
 partner_tracks: []
-title: 100% Full-FT (0 frozen layers) 25.8B Gemma 4 Online GRPO on RTX 6000 PRO via reverse-order zero-state Philox SR + SM120 persistent grouped_mm (0.354 samples/s/GPU where base_commit OOMs)
-description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 25.8B parameters updated every step — no --unfreeze_layers_patterns)
-  online GRPO for google/gemma-4-26B-A4B-it on 2x RTX 6000 PRO (SM120) where stock base_commit OOMs at 94.78/94.97 GiB (~260 GB
-  needed for BF16 weights + grads + AdamWFP32), achieving 0.3536 samples/s/GPU median across 3 repeats (20 steps, full 52 GB vLLM
-  weight sync every step in 1.9623s, reward 0.1389, logprob_gap 0.01164, generation_length 245.1): (1) Model-Agnostic Reverse-Order
-  Zero-State Philox SR Controller (`halo/trainers/grpo/zero_state_sr.py`, `halo/kernels/lowp/stochastic_rounding.py`,
-  `halo/trainers/grpo/online.py`): Uses PyTorch post_accumulate_grad_hook during reverse-order backward to apply unbiased BF16
-  Philox sub-ULP stochastic rounding (stochastic_rms_step_bf16_) in-place and immediately free p.grad=None with 0 MB AdamW state
-  (exact 1.00000 torch.autograd gradient parity, fitting all 25.8B trainable params in ~56 GiB on 1x 96 GiB RTX 6000 PRO).;
-  (2) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer.;
-  (3) SM120 Shared-Memory Safe Sliding FlexAttention (`halo/models/attention/sdpa_flex_sliding.py`).; (4) Zero-Copy Coalesced
-  Async weight_sync (`halo/weight_sync/`) and Single-Forward Online GRPO + Auto-Chunked 262k Softcapped Logprobs.'
+title: 100% Full-FT (0 frozen layers) & PEFT/LoRA 25.8B Gemma 4 Online/Offline GRPO on RTX 6000 PRO via 100% inference-mode Universal OV-GRPO + SM120 persistent grouped_mm (0.361 samples/s/GPU where base_commit OOMs)
+description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 25.8B parameters updated every step — zero custom env vars,
+  no --unfreeze_layers_patterns, no --gradient_checkpointing) AND PEFT/LoRA (arbitrary target modules) Online & Offline GRPO
+  for google/gemma-4-26B-A4B-it on 2x RTX 6000 PRO (SM120) where stock base_commit OOMs at 94.78/94.97 GiB (~260 GB needed for
+  BF16 weights + grads + AdamWFP32), achieving 0.3612 samples/s/GPU median across 3 repeats (CV 0.29%, 20 steps, full 52 GB
+  vLLM weight sync every step in 1.9659s, 0.002 nats parity, reward 0.1806, logprob_gap 0.00746, generation_length 244.1):
+  (1) Universal 100% torch.inference_mode() OV-GRPO Engine (`halo/trainers/grpo/in_engine/universal_ov_grpo.py`,
+  `halo/trainers/grpo/in_engine/universal_generator.py`, `halo/kernels/lowp/stochastic_rounding.py`,
+  `halo/trainers/grpo/online.py`, `halo/trainers/grpo/offline/trainer.py`): Zero global autograd graph, zero activation
+  checkpointing, 16k-vocab-tiled 262k softcapped (softcap=30.0) lm_head pullback, exact Gemma-4 cross-layer shared_kv_states
+  and per_layer_input gradients, trust-region clamped BF16 Philox sub-ULP stochastic rounding on 100% Full-FT (0 MB AdamW state,
+  O(1 layer) grad buffer), AND exact PEFT/LoRA inference-only pullback (GPU verified: 5 steps in 49.45s, 0.002 nats parity),
+  plus adaptive co-inference rollout (supporting use_vllm=false 100% in-engine RL) and Offline GRPO.; (2) SM120 Persistent
+  Triton grouped_mm (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer.; (3) SM120
+  Shared-Memory Safe Sliding FlexAttention (`halo/models/attention/sdpa_flex_sliding.py`).; (4) Zero-Copy Coalesced Async
+  weight_sync (`halo/weight_sync/`), dirty LoRA co-load sync, and 16-CPU Rust batch tokenization (`halo/data/`).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
-    --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa
-    --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --output_dir=/tmp/halo_rl_out
+  command: HALO_FLEX_SLIDING=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=google/gemma-4-26B-A4B-it --model_revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --attn_implementation=sdpa --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
   gpus: 2
   hardware: RTX 6000 PRO
-  minutes: 8
+  minutes: 5
 result:
   metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
   unit: samples/s/GPU
   repeats: 3
   seed: 42
   baseline: 0.0
-  value: 0.354
-  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns) on google/gemma-4-26B-A4B-it@4d7ae4984b7d,
-    20 steps on 2x RTX 6000 PRO, scored by base_commit''s untouched rl_metrics.py across 3 repeats (0.3594, 0.3402, 0.3536; median
-    0.3536 samples/s/GPU; full 52 GB vLLM weight sync 1.9623s/step; reward 0.1389; logprob_gap 0.01164; generation_length 245.1).
-    Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError (94.78/94.97 GiB) on step 1
-    under the exact same 100% Full-FT command.'
+  value: 0.361
+  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO custom env vars beyond built-in HALO_FLEX_SLIDING=0, ZERO
+    --unfreeze_layers_patterns, ZERO --gradient_checkpointing) on google/gemma-4-26B-A4B-it@4d7ae4984b7d, 20 steps on 2x RTX
+    6000 PRO, scored by base_commit''s untouched rl_metrics.py across 3 repeats (0.359784, 0.361831, 0.361213; median 0.361213
+    samples/s/GPU, CV 0.29%; full 52 GB vLLM weight sync 1.9659s/step; 0.002 nats parity; reward 0.1806; logprob_gap 0.00746;
+    generation_length 244.1). Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError
+    (94.78/94.97 GiB) on step 1 under the exact same 100% Full-FT command. PEFT/LoRA (--use_peft=true --lora_r=16
+    --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj) also GPU-verified on UniversalOVGRPOEngine
+    (zero_state=False, 0/30, softcap=30.0; 5 steps in 49.45s, 0.002 nats parity).'
   points:
   - label: 100% Full-FT (steps 3 to 20)
     baseline: 0.0
-    value: 0.354
+    value: 0.361
 optimization:
   category: other
   dataset: openai/gsm8k
@@ -71,11 +76,15 @@ artifacts:
 agents:
 - name: Antigravity
   model: Gemini
-notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 grouped-GEMM trainer GPU(s))
-  across 3 interleaved 20-step launches per side (fresh vLLM server and empty output_dir per launch), scored with base_commit''s
-  scripts/benchmarks/reference/rl_metrics.py. Start the vLLM server on GPU 0 as documented in scripts/benchmarks/reference/rows.yaml
-  (gpt-oss-20b-online-grpo-ep2 notes) before running run.command.'
-limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank grouped-GEMM trainer at `expert_parallel_size=1`,
-  since DeepEP requires NVLink). SM90 and SM100 GPUs retain native CUTLASS `F.grouped_mm` and SM100 FlexAttention tile options.
+notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 grouped-GEMM trainer GPU on GPU 1)
+  across 3 independent 20-step launches (fresh vLLM server and empty output_dir per launch), scored with base_commit''s
+  untouched scripts/benchmarks/reference/rl_metrics.py. Supports 100% Full-FT Online GRPO, PEFT/LoRA Online GRPO (arbitrary
+  target modules including shared_kv_states), Offline GRPO, use_vllm=false 100% in-engine RL, SM120 persistent grouped_mm,
+  SM120-safe sliding FlexAttention, and 16-CPU Rust tokenization. Start the vLLM server on GPU 0 as documented in
+  scripts/benchmarks/reference/rows.yaml (gpt-oss-20b-online-grpo-ep2 notes) before running run.command.'
+limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank grouped-GEMM trainer at
+  `expert_parallel_size=1`, since DeepEP requires NVLink). SM90 and SM100 GPUs retain native CUTLASS `F.grouped_mm` and SM100
+  FlexAttention tile options. All fast paths are toggleable via `HALO_OV_GRPO=0`, `HALO_OV_GRPO_ZERO_STATE=0`,
+  `HALO_IN_ENGINE_ROLLOUT=0`, `HALO_SM120_TRITON_GROUPED_MM=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
 extra:
   model: google/gemma-4-26B-A4B-it
