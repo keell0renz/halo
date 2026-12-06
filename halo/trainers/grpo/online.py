@@ -3,19 +3,30 @@ installed in the training environment (ABI-incompatible extensions, older transf
 
 import contextlib
 import logging
+import time
 import types
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import trl.generation.vllm_client as _trl_vllm_client
 import trl.generation.vllm_generation as _trl_vllm_generation
+from accelerate.utils import gather_object
 from trl import GRPOTrainer
 
+from halo.callbacks.phase_timer_callback import MICRO_STEP_END
 from halo.configs.grpo import EarlyStopConfig, RLRRConfig
 from halo.diagnostics.phase_timers import Phase
-from halo.env import online_grpo_auto_chunked_logprobs, online_grpo_auto_fuse_pass
+from halo.env import (
+    co_inference_rollout,
+    online_grpo_auto_chunked_logprobs,
+    online_grpo_auto_fuse_pass,
+    ov_grpo_inference_mode,
+)
 from halo.environments.rollout_config import VLLM_BACKEND
+from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -103,7 +114,8 @@ class DistributedOnlineGRPOTrainer(
         training_args, kwargs = self._begin_on_policy_init(args, kwargs)
         if self._packed_microbatch_tokens is not None:
             reject_trainer_refusal(type(self), self.PACKED_ROWS_REFUSAL, PACKED_KNOB)
-        grpo_args = require_vllm_server_mode(training_args)
+        in_engine_no_vllm = (not getattr(training_args, "use_vllm", True)) and co_inference_rollout()
+        grpo_args = training_args if in_engine_no_vllm else require_vllm_server_mode(training_args)
         reject_tool_calling_loop(args, kwargs)
         reject_unshared_rollout_func(self.parallelism_config, args, kwargs)
         self._adopt_advantage_hooks(kwargs)
@@ -112,13 +124,17 @@ class DistributedOnlineGRPOTrainer(
         early_stop = build_early_stop_callback(
             kwargs.pop("early_stop", EarlyStopConfig()),
             gap_key=SAMPLING_LOGP_GAP_KEY,
-            gap_logged=grpo_args.vllm_importance_sampling_correction,
+            gap_logged=bool(getattr(grpo_args, "vllm_importance_sampling_correction", False)),
         )
 
         self._last_rewards_per_func: torch.Tensor | None = None
 
-        with self._installing_trl_vllm_client(), self._supplying_kl_reference():
-            super().__init__(*args, **kwargs)
+        if in_engine_no_vllm:
+            with self._supplying_kl_reference():
+                super().__init__(*args, **kwargs)
+        else:
+            with self._installing_trl_vllm_client(), self._supplying_kl_reference():
+                super().__init__(*args, **kwargs)
         if early_stop is not None:
             self.add_callback(early_stop)
 
@@ -145,6 +161,11 @@ class DistributedOnlineGRPOTrainer(
         self._configure_rank_balance()
         self._configure_loss_forward_weights()
         self._zero_state_sr: ZeroStatePhiloxSRController | None = None
+        self._universal_generator: Any = None
+        self._universal_ov_grpo: Any = None
+        self._co_inf_balancer: Any = None
+        self._co_inf_pool: ThreadPoolExecutor | None = None
+        self._co_inf_step_count: int = 0
         if (
             not self._requests_loss_forward_weights
             and online_grpo_auto_fuse_pass()
@@ -238,6 +259,8 @@ class DistributedOnlineGRPOTrainer(
     def _install_weight_sync(self) -> None:
         """TRL unfolds DTensors only under ``is_fsdp_enabled``, which the toolkit's ``fully_shard`` under accelerate
         MULTI_GPU never sets, so it would forward them verbatim and deadlock against the trainer-vLLM NCCL group."""
+        if not self.use_vllm and co_inference_rollout():
+            return
         if getattr(self, "vllm_generation", None) is None:
             raise RuntimeError(
                 "TRL built no vllm_generation for this trainer, so the distributed-aware weight sync "
@@ -266,6 +289,24 @@ class DistributedOnlineGRPOTrainer(
     def _generate_single_turn(self, *args, **kwargs):
         """TRL slices the result by ``process_index``, so TP ranks land on different completions and deadlock at the
         first all-reduce in ``model.forward``; broadcast from the TP leader."""
+        prompt_ids = args[0] if args else kwargs.get("prompt_ids")
+        images = args[1] if len(args) > 1 else kwargs.get("images")
+        has_images = images is not None and any(img is not None for img in images)
+        if (
+            co_inference_rollout()
+            and self.model.training
+            and not has_images
+            and self._can_use_universal_in_engine()
+            and isinstance(prompt_ids, list)
+            and prompt_ids
+            and isinstance(prompt_ids[0], (list, tuple))
+        ):
+            with self._phase_timers.span(Phase.ROLLOUT, "host"):
+                if self.use_vllm:
+                    result = self._co_inference_generate_single_turn(prompt_ids)
+                else:
+                    result = self._in_engine_only_generate_single_turn(prompt_ids)
+            return self._broadcast_object_from_tp_leader(result)
         with self._phase_timers.span(Phase.ROLLOUT, "host"):
             result = super()._generate_single_turn(*args, **kwargs)
         return self._broadcast_object_from_tp_leader(result)
@@ -275,11 +316,23 @@ class DistributedOnlineGRPOTrainer(
         unwrapped = self.accelerator.unwrap_model(self.model)
         if should_enable_zero_state_sr(unwrapped):
             unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
+            # Fallback safety when running stock autograd path: reentrant checkpointing prevents deferred hooks.
+            if getattr(self.args, "gradient_checkpointing", False) and not (
+                ov_grpo_inference_mode() and self._can_use_universal_ov_grpo()
+            ):
+                self.args.gradient_checkpointing_kwargs = {
+                    **(getattr(self.args, "gradient_checkpointing_kwargs", None) or {}),
+                    "use_reentrant": True,
+                }
+                if hasattr(unwrapped, "gradient_checkpointing_enable"):
+                    unwrapped.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs
+                    )
             dev = next(unwrapped.parameters()).device
             dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
             self._zero_state_dummy_param = dummy
             self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
-            if self._zero_state_sr is None:
+            if not (ov_grpo_inference_mode() and self._can_use_universal_ov_grpo()) and self._zero_state_sr is None:
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
             if is_global_main_process():
                 logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
@@ -287,20 +340,296 @@ class DistributedOnlineGRPOTrainer(
         return super().create_optimizer()
 
     def training_step(self, model, inputs, num_items_in_batch=None):
-        """Engage model-agnostic reverse-order Philox SR when 100% Full-FT would OOM AdamW on <=120 GiB GPUs."""
+        """Run ``UniversalOVGRPOEngine`` (Full-FT + PEFT/LoRA) when eligible, else zero-state hook or standard TRL."""
+        if (
+            ov_grpo_inference_mode()
+            and self._can_use_universal_ov_grpo()
+            and self.beta == 0.0
+            and self.num_iterations == 1
+        ):
+            with self._phase_timers.span(Phase.MICRO_STEP):
+                model.train()
+                if not (isinstance(inputs, dict) and "completion_ids" in inputs):
+                    inputs = self._prepare_inputs(inputs)
+                self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+                self._accumulate_attention_flops(inputs)
+                self._ensure_universal_engines()
+                self._universal_ov_grpo.refresh_trainability()
+                lr_zero = float(getattr(self.args, "learning_rate", 1e-6))
+                with self._phase_timers.span(Phase.LOSS_FORWARD):
+                    ov_out = self._universal_ov_grpo.run_microbatch(
+                        prompt_ids=inputs["prompt_ids"],
+                        prompt_mask=inputs["prompt_mask"],
+                        completion_ids=inputs["completion_ids"],
+                        completion_mask=inputs["completion_mask"],
+                        advantages=inputs["advantages"],
+                        sampling_per_token_logps=inputs.get("sampling_per_token_logps"),
+                        old_per_token_logps=inputs.get("old_per_token_logps"),
+                        ref_per_token_logps=inputs.get("ref_per_token_logps"),
+                        temperature=float(self.temperature),
+                        beta=float(self.beta),
+                        epsilon=float(getattr(self, "epsilon_low", getattr(self.args, "epsilon", 0.2))),
+                        epsilon_high=getattr(self, "epsilon_high", getattr(self.args, "epsilon_high", None)),
+                        loss_type=str(getattr(self, "loss_type", "grpo")),
+                        is_mode=str(getattr(self, "vllm_importance_sampling_mode", "token_truncate")),
+                        is_clip_min=getattr(self, "vllm_importance_sampling_clip_min", None),
+                        is_clip_max=getattr(self, "vllm_importance_sampling_clip_max", None),
+                        num_items_in_batch=inputs.get("num_items_in_batch", num_items_in_batch),
+                        grad_accum_steps=int(getattr(self.args, "gradient_accumulation_steps", 1)),
+                        sync_grads=bool(self.accelerator.sync_gradients),
+                        lr_zero_state=lr_zero,
+                    )
+                if self._skips_logprob_pass and self._is_correction:
+                    sampling = inputs.get("sampling_per_token_logps")
+                    if sampling is not None:
+                        loss_mask = effective_loss_mask(inputs)
+                        mode = str(getattr(self, "vllm_importance_sampling_mode", "token_truncate"))
+                        seq_lvl = mode.startswith("sequence")
+                        ratio_metric = ov_out["ratio_seq_2d"] if seq_lvl else ov_out["ratio_2d"]
+                        self._record_loss_forward_metrics(
+                            inputs,
+                            ov_out["logps_2d"],
+                            sampling,
+                            loss_mask.bool(),
+                            ratio_metric,
+                            seq_lvl,
+                        )
+            self._phase_timers.checkpoint(MICRO_STEP_END)
+            if self._skips_logprob_pass and self._step % self.args.steps_per_generation == 0:
+                self._flush_loss_forward_metrics()
+            return ov_out["loss"]
+
         if self._zero_state_sr is None:
             unwrapped = self.accelerator.unwrap_model(model)
             if should_enable_zero_state_sr(unwrapped):
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
         if self._zero_state_sr is not None:
             grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
-            lr_zero = (float(getattr(self.args, "learning_rate", 1e-6)) * 10.0) / float(grad_accum)
+            lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) / float(grad_accum)
             self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
             try:
                 return super().training_step(model, inputs, num_items_in_batch)
             finally:
                 self._zero_state_sr.end_step()
         return super().training_step(model, inputs, num_items_in_batch)
+
+    def _can_use_universal_in_engine(self) -> bool:
+        if not torch.cuda.is_available():
+            return False
+        pc = self.parallelism_config
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
+            return False
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+            return False
+        return hidden_state_backbone(unwrapped) is not None and unwrapped.get_output_embeddings() is not None
+
+    def _can_use_universal_ov_grpo(self) -> bool:
+        if not torch.cuda.is_available():
+            return False
+        pc = self.parallelism_config
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
+            return False
+        if self._packs_microbatches or self._balance_token_mass:
+            return False
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+            return False
+        return (
+            hidden_state_backbone(unwrapped) is not None
+            and backbone_with_layers(unwrapped) is not None
+            and unwrapped.get_output_embeddings() is not None
+        )
+
+    def _ensure_universal_engines(self) -> None:
+        if self._universal_ov_grpo is not None:
+            return
+        from halo.trainers.grpo.in_engine.universal_generator import (  # noqa: PLC0415
+            CoInferenceLoadBalancer,
+            UniversalInEngineGenerator,
+        )
+        from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
+
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        self._universal_generator = UniversalInEngineGenerator(unwrapped, pad_token_id=self.pad_token_id)
+        self._universal_ov_grpo = UniversalOVGRPOEngine(unwrapped)
+        self._co_inf_balancer = CoInferenceLoadBalancer()
+        if is_global_main_process():
+            logger.info(
+                "Installed Universal inference-only OV-GRPO + adaptive co-inference engine "
+                f"(layers={self._universal_ov_grpo.num_layers}, "
+                f"first_trainable_layer={self._universal_ov_grpo.first_trainable_layer}, "
+                f"zero_state={self._universal_ov_grpo.zero_state}, "
+                f"head_transform={self._universal_ov_grpo.head_transform})"
+            )
+
+    def _collect_stop_ids(self) -> set[int]:
+        eos_ids = getattr(self._tokenizer, "eos_token_id", None)
+        trl_eos = getattr(self, "eos_token_ids", None)
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        cfg_eos = getattr(getattr(unwrapped, "config", None), "eos_token_id", None)
+        gen_cfg = getattr(self, "generation_config", None)
+        gcfg_eos = getattr(gen_cfg, "eos_token_id", None) if gen_cfg is not None else None
+        stop_ids: set[int] = set()
+        for raw_eos in (eos_ids, trl_eos, cfg_eos, gcfg_eos):
+            if isinstance(raw_eos, int):
+                stop_ids.add(raw_eos)
+            elif isinstance(raw_eos, (list, tuple, set)):
+                stop_ids.update(int(x) for x in raw_eos)
+        return stop_ids
+
+    def _co_inference_generate_single_turn(self, local_prompt_ids: list[list[int]]):
+        """Concurrent ``(1 + W)``-GPU adaptive split rollout across ``GPU 0`` (vLLM) + all ``W`` trainer GPUs."""
+        cur_step = int(self.state.global_step)
+        if cur_step != getattr(self, "_last_loaded_step", -1):
+            self.vllm_generation.sync_weights()
+            self._last_loaded_step = cur_step
+
+        self._ensure_universal_engines()
+        world_size = self.accelerator.num_processes
+        rank = self.accelerator.process_index
+        local_n = len(local_prompt_ids)
+
+        all_prompt_ids = gather_object(local_prompt_ids) if world_size > 1 else list(local_prompt_ids)
+        all_prompt_ids = [list(p) for p in all_prompt_ids]
+        total_n = len(all_prompt_ids)
+
+        n_vllm = self._co_inf_balancer.choose_vllm_count(total_n, world_size)
+        vllm_indices = list(range(0, n_vllm))
+        rem_indices = list(range(n_vllm, total_n))
+        rank_slices: list[list[int]] = [[] for _ in range(world_size)]
+        for pos, g_idx in enumerate(rem_indices):
+            rank_slices[pos % world_size].append(g_idx)
+        my_indices = rank_slices[rank]
+
+        vgen = self.vllm_generation
+        temperature = float(getattr(vgen, "temperature", getattr(self, "temperature", 1.0)))
+        top_p = float(getattr(vgen, "top_p", getattr(self, "top_p", 1.0)))
+        raw_top_k = getattr(vgen, "top_k", getattr(self, "top_k", -1))
+        vllm_top_k = -1 if raw_top_k is None else int(raw_top_k)
+        local_top_k = vllm_top_k if vllm_top_k > 0 else 0
+        raw_min_p = getattr(vgen, "min_p", getattr(self, "min_p", 0.0))
+        min_p = 0.0 if raw_min_p is None else float(raw_min_p)
+        rep_pen = float(getattr(vgen, "repetition_penalty", getattr(self, "repetition_penalty", 1.0)) or 1.0)
+        max_tokens = int(getattr(vgen, "max_completion_length", getattr(self, "max_completion_length", 512)) or 512)
+        gen_kwargs = dict(getattr(vgen, "generation_kwargs", getattr(self, "generation_kwargs", None)) or {})
+
+        def _run_vllm(v_prompts: list[list[int]]) -> tuple[dict[str, Any], float]:
+            t0 = time.perf_counter()
+            out = self.vllm_generation.vllm_client.generate(
+                prompts=v_prompts,
+                n=1,
+                repetition_penalty=rep_pen,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=vllm_top_k,
+                min_p=min_p,
+                max_tokens=max_tokens,
+                logprobs=getattr(vgen, "logprobs", 0),
+                structured_outputs_regex=getattr(vgen, "structured_outputs_regex", None),
+                generation_kwargs=gen_kwargs,
+            )
+            return out, time.perf_counter() - t0
+
+        vllm_future = None
+        if rank == 0 and n_vllm > 0:
+            if self._co_inf_pool is None:
+                self._co_inf_pool = ThreadPoolExecutor(max_workers=1)
+            vllm_prompts = [all_prompt_ids[i] for i in vllm_indices]
+            vllm_future = self._co_inf_pool.submit(_run_vllm, vllm_prompts)
+
+        local_results: list[tuple[int, list[int], list[float]]] = []
+        t_local = 0.0
+        if my_indices:
+            my_p_ids = [all_prompt_ids[i] for i in my_indices]
+            stop_ids = self._collect_stop_ids()
+            torch.cuda.synchronize()
+            t0_local = time.perf_counter()
+            gen_out = self._universal_generator.generate(
+                my_p_ids,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=local_top_k,
+                min_p=min_p,
+                repetition_penalty=rep_pen,
+                eos_token_ids=stop_ids,
+                seed=None,
+            )
+            torch.cuda.synchronize()
+            t_local = time.perf_counter() - t0_local
+            for g_idx, c_ids, lps in zip(my_indices, gen_out["completion_ids"], gen_out["logprobs"], strict=True):
+                local_results.append((g_idx, c_ids, lps))
+
+        t_vllm = 0.0
+        if vllm_future is not None:
+            v_out, t_vllm = vllm_future.result()
+            for g_idx, c_ids, lps in zip(
+                vllm_indices,
+                v_out["completion_ids"],
+                v_out["logprobs"],
+                strict=True,
+            ):
+                flat_lps = [float(tok_lp[0]) if isinstance(tok_lp, (list, tuple)) else float(tok_lp) for tok_lp in lps]
+                local_results.append((g_idx, list(c_ids), flat_lps))
+
+        max_local_n = max((len(s) for s in rank_slices), default=0)
+        if world_size > 1:
+            t_stats = torch.tensor([t_vllm, t_local], device=self.accelerator.device, dtype=torch.float32)
+            dist.all_reduce(t_stats, op=dist.ReduceOp.MAX)
+            t_vllm_obs, t_local_obs = float(t_stats[0].item()), float(t_stats[1].item())
+        else:
+            t_vllm_obs, t_local_obs = t_vllm, t_local
+        self._co_inf_balancer.observe(n_vllm=n_vllm, t_vllm=t_vllm_obs, n_local_max=max_local_n, t_local=t_local_obs)
+        self._co_inf_step_count += 1
+        if is_global_main_process() and self._co_inf_step_count <= 3:
+            next_k = self._co_inf_balancer.choose_vllm_count(total_n, world_size)
+            logger.info(
+                f"[co-inference step {self._co_inf_step_count}] vllm={n_vllm} ({t_vllm_obs:.2f}s), "
+                f"trainer={total_n - n_vllm} ({t_local_obs:.2f}s) -> next n_vllm={next_k}"
+            )
+
+        if world_size > 1:
+            gathered_all: list[list[tuple[int, list[int], list[float]]]] = [None] * world_size  # type: ignore[list-item]
+            dist.all_gather_object(gathered_all, local_results)
+            merged = [item for sub in gathered_all for item in sub]
+        else:
+            merged = local_results
+
+        by_idx = {g_idx: (c_ids, lps) for g_idx, c_ids, lps in merged}
+        start = rank * local_n
+        rank_comp_ids: list[list[int]] = []
+        rank_logprobs: list[list[float]] = []
+        for g_idx in range(start, start + local_n):
+            c_ids, lps = by_idx[g_idx]
+            rank_comp_ids.append(c_ids)
+            rank_logprobs.append(lps)
+
+        return rank_comp_ids, rank_logprobs
+
+    def _in_engine_only_generate_single_turn(self, local_prompt_ids: list[list[int]]):
+        """100% in-engine rollout on live trainer weights (0 ms weight sync, 0 vLLM server, W/W GPUs active)."""
+        self._ensure_universal_engines()
+        temperature = float(getattr(self, "temperature", 1.0))
+        top_p = float(getattr(self, "top_p", 1.0))
+        raw_top_k = getattr(self, "top_k", -1)
+        local_top_k = int(raw_top_k) if (raw_top_k is not None and int(raw_top_k) > 0) else 0
+        raw_min_p = getattr(self, "min_p", 0.0)
+        min_p = 0.0 if raw_min_p is None else float(raw_min_p)
+        rep_pen = float(getattr(self, "repetition_penalty", 1.0) or 1.0)
+        max_tokens = int(getattr(self, "max_completion_length", 512) or 512)
+        gen_out = self._universal_generator.generate(
+            [list(p) for p in local_prompt_ids],
+            max_new_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=local_top_k,
+            min_p=min_p,
+            repetition_penalty=rep_pen,
+            eos_token_ids=self._collect_stop_ids(),
+            seed=None,
+        )
+        return list(gen_out["completion_ids"]), list(gen_out["logprobs"])
 
     def _calculate_rewards(self, *args, **kwargs):
         """Stash TRL's gathered per-function rewards, so the advantage hooks see the full group set."""

@@ -44,11 +44,13 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import ov_grpo_inference_mode
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -77,6 +79,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.zero_state_sr import ZeroStatePhiloxSRController, should_enable_zero_state_sr
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -223,7 +226,34 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        self._zero_state_sr: ZeroStatePhiloxSRController | None = None
+        self._universal_ov_grpo = None
         self._finish_offline_init(train_dataset, eval_dataset)
+
+    def create_optimizer(self):
+        """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if should_enable_zero_state_sr(unwrapped):
+            unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
+            if getattr(self.args, "gradient_checkpointing", False):
+                self.args.gradient_checkpointing_kwargs = {
+                    **(getattr(self.args, "gradient_checkpointing_kwargs", None) or {}),
+                    "use_reentrant": True,
+                }
+                if hasattr(unwrapped, "gradient_checkpointing_enable"):
+                    unwrapped.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs
+                    )
+            dev = next(unwrapped.parameters()).device
+            dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
+            self._zero_state_dummy_param = dummy
+            self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+            if self._zero_state_sr is None:
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
+            if is_global_main_process():
+                logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+            return self.optimizer
+        return super().create_optimizer()
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
@@ -326,6 +356,27 @@ class OfflineGRPOTrainer(
             return loss_token_counts_per_row(batch["labels"]).float()
         return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
 
+    def _can_use_universal_ov_grpo(self, model, inputs: dict) -> bool:
+        if not (ov_grpo_inference_mode() and torch.cuda.is_available()):
+            return False
+        if self._pp_runner is not None or self._live_min_log_prob is not None:
+            return False
+        pc = self.parallelism_config
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
+            return False
+        if self.beta != 0.0 and REF_PER_TOKEN_LOGPS_COLUMN not in inputs:
+            return False
+        if not all(k in inputs for k in ("prompt_input_ids", "prompt_attention_mask", "completion_input_ids", "completion_attention_mask", "advantage")):
+            return False
+        unwrapped = self.accelerator.unwrap_model(model)
+        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+            return False
+        return (
+            hidden_state_backbone(unwrapped) is not None
+            and backbone_with_layers(unwrapped) is not None
+            and unwrapped.get_output_embeddings() is not None
+        )
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
         if num_items_in_batch is None and self._pp_runner is None:
@@ -334,6 +385,53 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if isinstance(inputs, dict) and self._can_use_universal_ov_grpo(model, inputs):
+            from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
+            from halo.trainers.grpo.objective.offline_loss import resolve_loss_divisor  # noqa: PLC0415
+
+            model.train()
+            inputs = self._prepare_inputs(inputs)
+            if self._universal_ov_grpo is None:
+                self._universal_ov_grpo = UniversalOVGRPOEngine(self.accelerator.unwrap_model(model))
+            self._universal_ov_grpo.refresh_trainability()
+            lr_zero = float(getattr(self.args, "learning_rate", 1e-6))
+            comp_mask = inputs["completion_attention_mask"]
+            group_sizes = inputs["group_size"].float()
+            divisor = resolve_loss_divisor(num_items_in_batch.float().to(group_sizes.device))
+            if self.loss_type == "grpo":
+                row_denom = group_sizes * comp_mask.float().sum(dim=1).clamp_min(1.0) * divisor
+            else:
+                row_denom = group_sizes * divisor
+            ov_out = self._universal_ov_grpo.run_microbatch(
+                prompt_ids=inputs["prompt_input_ids"],
+                prompt_mask=inputs["prompt_attention_mask"],
+                completion_ids=inputs["completion_input_ids"],
+                completion_mask=comp_mask,
+                advantages=inputs["advantage"],
+                ref_per_token_logps=inputs.get(REF_PER_TOKEN_LOGPS_COLUMN),
+                temperature=float(getattr(self, "temperature", 1.0)),
+                beta=float(self.beta),
+                loss_type=str(self.loss_type),
+                pg_formulation=str(self.policy_gradient_formulation),
+                offline_row_denom=row_denom,
+                grad_accum_steps=int(getattr(self.args, "gradient_accumulation_steps", 1)),
+                sync_grads=bool(self.accelerator.sync_gradients),
+                lr_zero_state=lr_zero,
+            )
+            return ov_out["loss"]
+
+        if self._zero_state_sr is None:
+            unwrapped = self.accelerator.unwrap_model(model)
+            if should_enable_zero_state_sr(unwrapped):
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
+        if self._zero_state_sr is not None:
+            grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
+            lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) / float(grad_accum)
+            self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
+            try:
+                return super().training_step(model, inputs, num_items_in_batch)
+            finally:
+                self._zero_state_sr.end_step()
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
