@@ -236,3 +236,8 @@ def ov_grpo_top_k_qk() -> int | None:
 def ov_grpo_zero_state() -> bool:
     """Whether OV-GRPO applies stateless BF16 Philox stochastic-rounding RMS updates instead of the trainer optimizer."""
     return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
+
+
+def fast_text_preparation() -> bool:
+    """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
+    return env_flag("HALO_FAST_TEXT_PREPARATION", True)

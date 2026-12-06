@@ -439,6 +439,14 @@ class GptOssOVGRPOEngine:
         """Run 1 zero-pad varlen forward + 16k-tiled lm_head pullback + top-down OV-GRPO backward + async DDP reduce."""
         self.weights.sync_dirty_dtensors()
         self._step_counter += 1
+        if self._step_counter == 1:
+            logger.info(
+                "GptOssOVGRPOEngine executing step 1 in 100%% torch.inference_mode() "
+                "(zero_state=%s, first_trainable_layer=%d/%d)",
+                self._zero_state,
+                self._first_trainable_layer,
+                self.num_layers,
+            )
 
         # 1. Pack active prompt+completion tokens into zero-padding flat varlen [N_tot]
         packed = _pack_varlen_batch(
@@ -637,7 +645,7 @@ class GptOssOVGRPOEngine:
             r_mlp = torch.rsqrt(x_mid_f.pow(2).mean(dim=-1, keepdim=True) + lb.post_norm_eps)
             norm_mlp = (x_mid_f * r_mlp * lb.post_norm_w.float().unsqueeze(0)).to(self.dtype)
 
-            include_router_dx = bool(router_trainable or self.top_k_qk_override < 0)
+            include_router_dx = bool(router_trainable or (self.top_k_qk_override is not None and self.top_k_qk_override < 0))
             d_norm_mlp, moe_grads = _moe_grouped_vjp(
                 norm_mlp=norm_mlp,
                 d_out=d_h.to(self.dtype),
