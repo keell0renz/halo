@@ -77,6 +77,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.zero_state_sr import ZeroStatePhiloxSRController, should_enable_zero_state_sr
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -223,7 +224,33 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        self._zero_state_sr: ZeroStatePhiloxSRController | None = None
         self._finish_offline_init(train_dataset, eval_dataset)
+
+    def create_optimizer(self):
+        """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if should_enable_zero_state_sr(unwrapped):
+            unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
+            if getattr(self.args, "gradient_checkpointing", False):
+                self.args.gradient_checkpointing_kwargs = {
+                    **(getattr(self.args, "gradient_checkpointing_kwargs", None) or {}),
+                    "use_reentrant": True,
+                }
+                if hasattr(unwrapped, "gradient_checkpointing_enable"):
+                    unwrapped.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs=self.args.gradient_checkpointing_kwargs
+                    )
+            dev = next(unwrapped.parameters()).device
+            dummy = torch.nn.Parameter(torch.zeros(1, device=dev), requires_grad=True)
+            self._zero_state_dummy_param = dummy
+            self.optimizer = torch.optim.SGD([dummy], lr=float(self.args.learning_rate))
+            if self._zero_state_sr is None:
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
+            if is_global_main_process():
+                logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+            return self.optimizer
+        return super().create_optimizer()
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
@@ -334,6 +361,18 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if self._zero_state_sr is None:
+            unwrapped = self.accelerator.unwrap_model(model)
+            if should_enable_zero_state_sr(unwrapped):
+                self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
+        if self._zero_state_sr is not None:
+            grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
+            lr_zero = (float(getattr(self.args, "learning_rate", 1e-6)) * 10.0) / float(grad_accum)
+            self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
+            try:
+                return super().training_step(model, inputs, num_items_in_batch)
+            finally:
+                self._zero_state_sr.end_step()
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
