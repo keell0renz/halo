@@ -211,3 +211,18 @@ def online_grpo_auto_chunked_logprobs() -> bool:
 def incremental_weight_sync() -> bool:
     """Whether persistent ``WeightSyncClientBase`` pushes skip clean EP layers and clean dense co-load groups."""
     return env_flag("HALO_INCREMENTAL_WEIGHT_SYNC", True)
+
+
+def co_inference_rollout() -> bool:
+    """Whether online GRPO splits rollout batches concurrently across vLLM and live trainer GPUs."""
+    return env_flag("HALO_CO_INFERENCE_ROLLOUT", True)
+
+
+def ov_grpo_inference_mode() -> bool:
+    """Whether online/offline GRPO runs its policy forward/pullback via the inference-only OV-GRPO engine."""
+    return env_flag("HALO_OV_GRPO_INFERENCE_MODE", True)
+
+
+def ov_grpo_zero_state() -> bool:
+    """Whether OV-GRPO applies stateless BF16 Philox stochastic-rounding RMS updates instead of the trainer optimizer."""
+    return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
