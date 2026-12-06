@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -579,6 +580,8 @@ class GptOssInEngineGenerator:
                 self.num_experts,
                 lv.alpha,
                 lv.limit,
+                ep_group=self.weights.ep_group if self.weights.ep_size > 1 else None,
+                local_expert_start=self.weights.local_expert_start,
             ).view(1, seq_len, self.hidden_size)
             h = h + mlp_out
 
@@ -644,9 +647,17 @@ class GptOssInEngineGenerator:
                 if top_k == 1
                 else F.softmax(topk_vals.float(), dim=-1)
             )
+            if self.weights.ep_size > 1:
+                in_local = (topk_ids >= self.weights.local_expert_start) & (topk_ids < self.weights.local_expert_end)
+                local_ids = (topk_ids - self.weights.local_expert_start).clamp(0, self.weights.local_num_experts - 1)
+                local_wts = torch.where(in_local, topk_weights, torch.zeros_like(topk_weights))
+            else:
+                local_ids = topk_ids
+                local_wts = topk_weights
+
             slots_out = gptoss_indirect_moe_slots(
                 norm_mlp,
-                topk_ids,
+                local_ids,
                 lv.w_gate,
                 lv.w_up,
                 lv.w_down,
@@ -665,9 +676,14 @@ class GptOssInEngineGenerator:
             next_norm_eps = (
                 self.weights.layers[li + 1].in_norm_eps if (li + 1 < self.num_layers) else self.final_norm_eps
             )
-            normed, h = fused_moe_combine_add_rmsnorm(
-                h, slots_out, topk_weights, next_norm_w, next_norm_eps, inplace_residual=True
-            )
+            if self.weights.ep_size > 1:
+                mlp_out = (slots_out.float() * local_wts.unsqueeze(-1)).sum(dim=1).to(h.dtype)
+                dist.all_reduce(mlp_out, group=self.weights.ep_group)
+                normed, h = fused_add_rmsnorm(h, mlp_out, next_norm_w, next_norm_eps, inplace_residual=True)
+            else:
+                normed, h = fused_moe_combine_add_rmsnorm(
+                    h, slots_out, local_wts, next_norm_w, next_norm_eps, inplace_residual=True
+                )
 
         logits = F.linear(normed, self.weights.lm_head_w, self.weights.lm_head_b)
         return logits.view(bsz, q_len, self.vocab_size)

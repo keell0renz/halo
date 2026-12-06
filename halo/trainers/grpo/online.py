@@ -387,7 +387,7 @@ class DistributedOnlineGRPOTrainer(
         if not torch.cuda.is_available():
             return False
         pc = self.parallelism_config
-        if pc.has_ep_group or pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
         if getattr(getattr(unwrapped, "config", None), "model_type", None) != "gpt_oss":
@@ -413,7 +413,8 @@ class DistributedOnlineGRPOTrainer(
         )
 
         unwrapped = self.accelerator.unwrap_model(self.model)
-        self._gptoss_weight_view = GptOssLiveWeightView(unwrapped)
+        ep_grp = self.parallelism_config.ep_group if self.parallelism_config.has_ep_group else None
+        self._gptoss_weight_view = GptOssLiveWeightView(unwrapped, ep_group=ep_grp)
         max_prompt = int(getattr(self, "max_prompt_length", 512) or 512)
         max_comp = int(getattr(self, "max_completion_length", 1024) or 1024)
         max_bsz = max(int(getattr(self.args, "per_device_train_batch_size", 4)), 4)

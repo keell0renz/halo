@@ -105,13 +105,16 @@ class _OVLayerBundle:
 class GptOssLiveWeightView:
     """Shared live weight view for ``GptOssForCausalLM`` (zero-copy for plain tensors, dirty-only mirror for FSDP2)."""
 
-    def __init__(self, model: nn.Module) -> None:
+    def __init__(self, model: nn.Module, *, ep_group: Any = None) -> None:
         self.model = model
         self.backbone = model.model
         self.lm_head = model.lm_head
         self.config = model.config
         self.device = next(model.parameters()).device
         self._mirrors: dict[int, _MirrorEntry] = {}
+        self.ep_group = ep_group
+        self.ep_size = dist.get_world_size(ep_group) if (ep_group is not None and dist.is_available() and dist.is_initialized()) else 1
+        self.ep_rank = dist.get_rank(ep_group) if self.ep_size > 1 else 0
 
         self.embed_w = self._register(self.backbone.embed_tokens.weight)
         self.final_norm_w = self._register(self.backbone.norm.weight)
@@ -217,6 +220,9 @@ class GptOssLiveWeightView:
                     b_down_param=b_down_p,
                 )
             )
+        self.local_num_experts = int(self.layers[0].w_gate.shape[0]) if self.layers else int(self.config.num_local_experts)
+        self.local_expert_start = self.ep_rank * self.local_num_experts
+        self.local_expert_end = self.local_expert_start + self.local_num_experts
 
     @torch.inference_mode()
     def sync_dirty_dtensors(self) -> int:
@@ -446,6 +452,8 @@ class GptOssOVGRPOEngine:
                 self.num_experts,
                 lb.alpha,
                 lb.limit,
+                ep_group=self.weights.ep_group if self.weights.ep_size > 1 else None,
+                local_expert_start=self.weights.local_expert_start,
             )
             h = x_mid + mlp_out
 
@@ -564,6 +572,8 @@ class GptOssOVGRPOEngine:
                 include_router_dx=include_router_dx,
                 router_w=lb.router_w if include_router_dx else None,
                 router_b=lb.router_b if router_trainable else None,
+                ep_group=self.weights.ep_group if self.weights.ep_size > 1 else None,
+                local_expert_start=self.weights.local_expert_start,
             )
 
             if post_norm_trainable:
@@ -1016,19 +1026,57 @@ def _moe_grouped_forward(
     x: torch.Tensor,  # [N, D] bf16
     topk_ids: torch.Tensor,  # [N, K]
     topk_wts: torch.Tensor,  # [N, K] fp32
-    w_gate: torch.Tensor,  # [E, D, I]
-    w_up: torch.Tensor,  # [E, D, I]
-    w_down: torch.Tensor,  # [E, I, D]
+    w_gate: torch.Tensor,  # [E_local, D, I]
+    w_up: torch.Tensor,  # [E_local, D, I]
+    w_down: torch.Tensor,  # [E_local, I, D]
     b_gate: torch.Tensor | None,
     b_up: torch.Tensor | None,
     b_down: torch.Tensor | None,
     num_experts: int,
     alpha: float,
     limit: float,
+    *,
+    ep_group: Any = None,
+    local_expert_start: int = 0,
 ) -> torch.Tensor:
     n_tok, k_top = topk_ids.shape
     d_dim = x.shape[1]
+    local_e = int(w_gate.shape[0])
     flat_e = topk_ids.reshape(-1)
+    if ep_group is not None:
+        local_end = local_expert_start + local_e
+        in_local = (flat_e >= local_expert_start) & (flat_e < local_end)
+        local_pos = in_local.nonzero(as_tuple=False).squeeze(-1)
+        out_f32 = torch.zeros((n_tok, d_dim), device=x.device, dtype=torch.float32)
+        if local_pos.numel() > 0:
+            loc_e = flat_e.index_select(0, local_pos) - local_expert_start
+            order = torch.argsort(loc_e, stable=True)
+            pos_ord = local_pos.index_select(0, order)
+            tok_idx = pos_ord // k_top
+            slot_idx = pos_ord % k_top
+            sorted_e = loc_e.index_select(0, order)
+            offs = torch.bincount(loc_e, minlength=local_e).cumsum(dim=0).to(torch.int32)
+            x_perm = x.index_select(0, tok_idx).contiguous()
+            wg_c = w_gate if w_gate.is_contiguous() else w_gate.contiguous()
+            wu_c = w_up if w_up.is_contiguous() else w_up.contiguous()
+            wd_c = w_down if w_down.is_contiguous() else w_down.contiguous()
+            gate = fast_grouped_mm(x_perm, wg_c, offs=offs)
+            up = fast_grouped_mm(x_perm, wu_c, offs=offs)
+            if b_gate is not None:
+                gate = gate + b_gate.index_select(0, sorted_e)
+            if b_up is not None:
+                up = up + b_up.index_select(0, sorted_e)
+            g_f = gate.float().clamp(max=limit)
+            u_f = up.float().clamp(min=-limit, max=limit)
+            act = ((u_f + 1.0) * (g_f * torch.sigmoid(g_f * alpha))).to(x.dtype)
+            down = fast_grouped_mm(act, wd_c, offs=offs)
+            if b_down is not None:
+                down = down + b_down.index_select(0, sorted_e)
+            wts_perm = topk_wts[tok_idx, slot_idx].unsqueeze(-1)
+            out_f32.index_add_(0, tok_idx, down.float() * wts_perm)
+        dist.all_reduce(out_f32, group=ep_group)
+        return out_f32.to(x.dtype)
+
     order = torch.argsort(flat_e, stable=True)
     tok_idx = order // k_top
     slot_idx = order % k_top
@@ -1081,16 +1129,31 @@ def _moe_grouped_vjp(
     include_router_dx: bool,
     router_w: torch.Tensor | None,
     router_b: torch.Tensor | None,
+    ep_group: Any = None,
+    local_expert_start: int = 0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """MoE VJP in ``torch.inference_mode()``: skips ALL expert ``dW`` GEMMs when experts are frozen."""
     n_tok, k_top = topk_ids.shape
     d_dim = norm_mlp.shape[1]
+    local_e = int(w_gate.shape[0])
     flat_e = topk_ids.reshape(-1)
-    order = torch.argsort(flat_e, stable=True)
-    tok_idx = order // k_top
-    slot_idx = order % k_top
-    sorted_e = flat_e.index_select(0, order)
-    offs = torch.bincount(flat_e, minlength=num_experts).cumsum(dim=0).to(torch.int32)
+    if ep_group is not None:
+        local_end = local_expert_start + local_e
+        in_local = (flat_e >= local_expert_start) & (flat_e < local_end)
+        local_pos = in_local.nonzero(as_tuple=False).squeeze(-1)
+        loc_e = flat_e.index_select(0, local_pos) - local_expert_start
+        order = torch.argsort(loc_e, stable=True)
+        pos_ord = local_pos.index_select(0, order)
+        tok_idx = pos_ord // k_top
+        slot_idx = pos_ord % k_top
+        sorted_e = loc_e.index_select(0, order)
+        offs = torch.bincount(loc_e, minlength=local_e).cumsum(dim=0).to(torch.int32)
+    else:
+        order = torch.argsort(flat_e, stable=True)
+        tok_idx = order // k_top
+        slot_idx = order % k_top
+        sorted_e = flat_e.index_select(0, order)
+        offs = torch.bincount(flat_e, minlength=num_experts).cumsum(dim=0).to(torch.int32)
 
     x_perm = norm_mlp.index_select(0, tok_idx).contiguous()
     wg_c = w_gate if w_gate.is_contiguous() else w_gate.contiguous()
@@ -1128,7 +1191,10 @@ def _moe_grouped_vjp(
             down_recomp = down_recomp + b_down.index_select(0, sorted_e)
         d_w_slot = (d_out_perm.float() * down_recomp.float()).sum(dim=-1)  # [N*K]
         d_wts = torch.zeros((n_tok, k_top), device=norm_mlp.device, dtype=torch.float32)
-        d_wts[tok_idx, slot_idx] = d_w_slot
+        if tok_idx.numel() > 0:
+            d_wts[tok_idx, slot_idx] = d_w_slot
+        if ep_group is not None:
+            dist.all_reduce(d_wts, group=ep_group)
         # Softmax VJP over top-k logits
         dot_w = (d_wts * topk_wts).sum(dim=-1, keepdim=True)
         d_topk_logits = topk_wts * (d_wts - dot_w)
@@ -1153,7 +1219,10 @@ def _moe_grouped_vjp(
     d_x_perm.add_(fast_grouped_mm(d_up, wu_c.transpose(1, 2), offs=offs).float())
 
     d_norm_mlp = torch.zeros((n_tok, d_dim), device=norm_mlp.device, dtype=torch.float32)
-    d_norm_mlp.index_add_(0, tok_idx, d_x_perm)
+    if tok_idx.numel() > 0:
+        d_norm_mlp.index_add_(0, tok_idx, d_x_perm)
+    if ep_group is not None:
+        dist.all_reduce(d_norm_mlp, group=ep_group)
     if d_router_x is not None:
         d_norm_mlp.add_(d_router_x)
 
@@ -1163,15 +1232,15 @@ def _moe_grouped_vjp(
         grads["d_w_gate"] = fast_grouped_mm(x_perm.transpose(-2, -1), d_gate, offs=offs).float()
         grads["d_w_up"] = fast_grouped_mm(x_perm.transpose(-2, -1), d_up, offs=offs).float()
         if b_down is not None:
-            d_bd = torch.zeros((num_experts, d_dim), device=norm_mlp.device, dtype=torch.float32)
+            d_bd = torch.zeros((local_e, d_dim), device=norm_mlp.device, dtype=torch.float32)
             d_bd.index_add_(0, sorted_e, d_down_perm.float())
             grads["d_b_down"] = d_bd
         if b_gate is not None:
-            d_bg = torch.zeros((num_experts, gate_raw.shape[1]), device=norm_mlp.device, dtype=torch.float32)
+            d_bg = torch.zeros((local_e, gate_raw.shape[1]), device=norm_mlp.device, dtype=torch.float32)
             d_bg.index_add_(0, sorted_e, d_gate.float())
             grads["d_b_gate"] = d_bg
         if b_up is not None:
-            d_bu = torch.zeros((num_experts, up_raw.shape[1]), device=norm_mlp.device, dtype=torch.float32)
+            d_bu = torch.zeros((local_e, up_raw.shape[1]), device=norm_mlp.device, dtype=torch.float32)
             d_bu.index_add_(0, sorted_e, d_up.float())
             grads["d_b_up"] = d_bu
 
