@@ -226,8 +226,8 @@ class StaticInkling2Cache:
             self.slot_is_sliding.append(is_swa)
             self.slot_capacities.append(self.swa_ring_cap if is_swa else max_seq_len)
 
-        self.use_fp8_full_kv = (
-            kv_cache_dtype.lower() in ("fp8", "fp8_e4m3", "float8_e4m3fn") and hasattr(torch, "float8_e4m3fn")
+        self.use_fp8_full_kv = kv_cache_dtype.lower() in ("fp8", "fp8_e4m3", "float8_e4m3fn") and hasattr(
+            torch, "float8_e4m3fn"
         )
         full_kv_dtype = torch.float8_e4m3fn if self.use_fp8_full_kv else dtype
 
@@ -340,7 +340,11 @@ class StaticInkling2Cache:
     ) -> torch.Tensor:
         """Write ``Q`` new conv inputs starting at ``self.seqlens`` and return ``[B, C, K - 1 + Q]`` without host sync."""
         bsz, channels, q_len = x_bct.shape
-        ring = self.kv_conv_ring[slot_idx, conv_idx, :bsz] if conv_idx < 2 else self.res_conv_ring[slot_idx, conv_idx - 2, :bsz]
+        ring = (
+            self.kv_conv_ring[slot_idx, conv_idx, :bsz]
+            if conv_idx < 2
+            else self.res_conv_ring[slot_idx, conv_idx - 2, :bsz]
+        )
         ring_sz = self.conv_ring_size
         pad_len = kernel_size - 1
         starts = self.seqlens[:bsz].to(torch.long)
@@ -434,7 +438,8 @@ class FloodgatesSelfDrafter(nn.Module):
             self.slot_lora_a = nn.ParameterList(
                 [
                     nn.Parameter(
-                        torch.randn((lora_rank, hidden_size), device=device, dtype=torch.bfloat16) * (hidden_size**-0.5)
+                        torch.randn((lora_rank, hidden_size), device=device, dtype=torch.bfloat16)
+                        * (hidden_size**-0.5)
                     )
                     for _ in range(num_core_layers)
                 ]
@@ -672,7 +677,9 @@ class Inkling2InEngineTrainer:
                         comp_tokens[b].append(emitted_after)
                         comp_logps[b].append(emitted_lp)
                         lead_tokens[b, 0] = emitted_after
-                        if (eos_token_id is not None and emitted_after == eos_token_id) or len(comp_tokens[b]) >= max_new_tokens:
+                        if (eos_token_id is not None and emitted_after == eos_token_id) or len(
+                            comp_tokens[b]
+                        ) >= max_new_tokens:
                             finished[b] = True
                     cache.seqlens[b] = base_len + 1 + n_acc
                 else:
@@ -705,13 +712,17 @@ class Inkling2InEngineTrainer:
                     total_accepted += n_acc
                     if not finished[b]:
                         if emitted_after is None:
-                            bonus_tok = int(torch.multinomial(target_probs[eff_k], num_samples=1, generator=gen_rng).item())
+                            bonus_tok = int(
+                                torch.multinomial(target_probs[eff_k], num_samples=1, generator=gen_rng).item()
+                            )
                             emitted_after = bonus_tok
                             emitted_lp = float(log_probs_v[b, eff_k, bonus_tok].item())
                         comp_tokens[b].append(emitted_after)
                         comp_logps[b].append(emitted_lp)
                         lead_tokens[b, 0] = emitted_after
-                        if (eos_token_id is not None and emitted_after == eos_token_id) or len(comp_tokens[b]) >= max_new_tokens:
+                        if (eos_token_id is not None and emitted_after == eos_token_id) or len(
+                            comp_tokens[b]
+                        ) >= max_new_tokens:
                             finished[b] = True
                     cache.seqlens[b] = base_len + 1 + n_acc
 
@@ -808,7 +819,9 @@ class Inkling2InEngineTrainer:
         """Execute ONE shallow Floodgates loop (``prelude -> 1x core reading final-pass cache -> coda``)."""
         tm = self.text_model
         bsz, q_len, d_model = canvas_embeds.shape
-        pos_ids = cache.seqlens[:bsz].unsqueeze(1) + torch.arange(q_len, device=self.device, dtype=torch.int32).unsqueeze(0)
+        pos_ids = cache.seqlens[:bsz].unsqueeze(1) + torch.arange(
+            q_len, device=self.device, dtype=torch.int32
+        ).unsqueeze(0)
         hidden = canvas_embeds
         block_states = hidden.new_zeros((bsz, q_len, 0, d_model))
 
@@ -855,7 +868,9 @@ class Inkling2InEngineTrainer:
         bsz, q_len = input_ids.shape
         embeds = tm.embed_tokens(input_ids)
         d_model = embeds.shape[-1]
-        pos_ids = cache.seqlens[:bsz].unsqueeze(1) + torch.arange(q_len, device=self.device, dtype=torch.int32).unsqueeze(0)
+        pos_ids = cache.seqlens[:bsz].unsqueeze(1) + torch.arange(
+            q_len, device=self.device, dtype=torch.int32
+        ).unsqueeze(0)
 
         hidden = embeds
         block_states = embeds.new_zeros((bsz, q_len, 0, d_model))
@@ -1335,7 +1350,9 @@ class Inkling2InEngineTrainer:
 
         try:
             with torch.enable_grad():
-                msgs = tm.message_input(prev_b, prev_h, loop_i) if (prev_b is not None and prev_h is not None) else None
+                msgs = (
+                    tm.message_input(prev_b, prev_h, loop_i) if (prev_b is not None and prev_h is not None) else None
+                )
                 new_h = _call_decoder_layer_train(
                     layer, h_leaf, b_leaf, rel_dist_2d, conv_mask, pos_ids, messages=msgs
                 )
@@ -1441,7 +1458,9 @@ class Inkling2InEngineTrainer:
             if dry_run:
                 stash[f"model.layers.{layer_idx}.{name}"] = g.float().clone()
             elif lr_step != 0.0:
-                lr_p = lr_step * self.cfg.expert_lr_mult if ("gate_up_proj" in name or "down_proj" in name) else lr_step
+                lr_p = (
+                    lr_step * self.cfg.expert_lr_mult if ("gate_up_proj" in name or "down_proj" in name) else lr_step
+                )
                 stochastic_rms_step_bf16_(p.data, g, lr_p, seed + idx * 19)
             p.grad = None
 
@@ -1582,8 +1601,12 @@ def install_fast_inkling2_attention(text_model: nn.Module) -> None:
                 pos_ids = kwargs["position_ids"]
                 input_shape = hidden_states.shape[:-1]
                 q = attn_mod.q_proj(hidden_states, pos_ids).to(hidden_states.dtype)
-                k = attn_mod.k_proj(key_h, cache=None, conv_mask=conv_mask, position_ids=pos_ids).to(hidden_states.dtype)
-                v = attn_mod.v_proj(val_h, cache=None, conv_mask=conv_mask, position_ids=pos_ids).to(hidden_states.dtype)
+                k = attn_mod.k_proj(key_h, cache=None, conv_mask=conv_mask, position_ids=pos_ids).to(
+                    hidden_states.dtype
+                )
+                v = attn_mod.v_proj(val_h, cache=None, conv_mask=conv_mask, position_ids=pos_ids).to(
+                    hidden_states.dtype
+                )
                 rel_logits = compute_compact_rel_logits(attn_mod.relative_position_bias, hidden_states, pos_ids)
                 sinks = attn_mod.sink_proj(hidden_states).transpose(1, 2)
                 enable_qk = getattr(attn_mod, "_enable_qk_bwd", True)
@@ -1833,7 +1856,11 @@ def _forward_layer_cached(
         k_in = layer.k_input_layernorm(k_h).to(dtype)
         v_in = layer.v_input_layernorm(v_h).to(dtype)
     else:
-        h_a = layer.attention_input(block_states, hidden_states)[0] if layer.attention_input is not None else hidden_states
+        h_a = (
+            layer.attention_input(block_states, hidden_states)[0]
+            if layer.attention_input is not None
+            else hidden_states
+        )
         if messages is not None:
             qm, km, vm, mm = messages.unbind(-2)
             q_in = layer.input_layernorm(layer.q_message_gate(h_a, qm)).to(dtype)
@@ -1963,7 +1990,9 @@ def _grouped_mm_bwd_dispatch(
             pass
     ga = grad_c.new_empty((grad_c.shape[0], mat_b_col.shape[1]), dtype=mat_a.dtype) if needs_a else None
     gb = (
-        torch.zeros((mat_b_col.shape[0], mat_b_col.shape[1], mat_b_col.shape[2]), device=mat_a.device, dtype=torch.float32)
+        torch.zeros(
+            (mat_b_col.shape[0], mat_b_col.shape[1], mat_b_col.shape[2]), device=mat_a.device, dtype=torch.float32
+        )
         if needs_b
         else None
     )
@@ -2042,5 +2071,7 @@ class _QuantizedBankGroupedLinearFn(Function):
         (offs,) = ctx.saved_tensors
         active_offs = _active_offs_for_bank(grad_out, offs)
         w_ekn = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_out.dtype).transpose(1, 2)
-        ga, _ = _grouped_mm_bwd_dispatch(grad_out, w_ekn, grad_out.to(w_ekn.dtype), offs, ctx.needs_input_grad[0], False)
+        ga, _ = _grouped_mm_bwd_dispatch(
+            grad_out, w_ekn, grad_out.to(w_ekn.dtype), offs, ctx.needs_input_grad[0], False
+        )
         return ga, None, None, None, None

@@ -243,3 +243,7 @@ def sm120_triton_grouped_mm() -> bool:
     """Whether SM120+ GPUs dispatch ragged ``grouped_mm`` through the 1-launch persistent Triton kernel."""
     return env_flag("HALO_SM120_TRITON_GROUPED_MM", True)
 
+
+def fast_text_preparation() -> bool:
+    """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
+    return env_flag("HALO_FAST_TEXT_PREPARATION", True)

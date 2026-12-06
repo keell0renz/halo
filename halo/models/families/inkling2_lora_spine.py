@@ -1,10 +1,6 @@
 """VRAM-adaptive zero-recompute 48-visit exact LoRA spine for Inkling-2-Mini (``Inkling2LoopTextModel``).
-
-Eliminates PyTorch ``use_reentrant`` full 48-visit recomputation on 1k..8k (and partial-to-full on 2k×5) by caching
-sufficient MoE + FlashAttention statistics under a live free-VRAM budget, while auto-switching to compact checkpointing
-and evicting BF16 bank caches at >=16k context so 16k and 32k remain under 42 GiB. Produces exact attention-LoRA
-gradients matching stock PyTorch autograd across all 3 loop passes, including exact zero-cotangent pruning on visit
-47's frozen MoE backward."""
+Caches sufficient MoE + FlashAttention statistics under a live free-VRAM budget on 1k..8k and switches to compact
+checkpointing at >=16k context while preserving exact attention-LoRA gradients across all 3 loop passes."""
 
 from __future__ import annotations
 
@@ -16,7 +12,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
 from halo.env import fused_lowp_max_routed_tokens, inkling2_exact_loop_spine, inkling2_fused_glu
 from halo.kernels.fused_glu import GluCombine, _glu_backward
 from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads
@@ -40,11 +35,16 @@ from halo.kernels.lowp.frozen_bank import (
 from halo.kernels.moe_permute import build_inv_map, gather_reduce_rows, weighted_unpermute_bwd
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, doc_window_bounds
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # Sequences >= 16k run Regime B (evict BF16 bank cache + compact checkpointing) to hold <42 GiB at 32k.
 _REGIME_B_MIN_TOKENS = 16384
 # Visit-47 MoE backward prunes zero-cotangent tokens when at least 15% of rows are exact zero.
 _PRUNE_MAX_ACTIVE_FRACTION = 0.85
+
+
+def _is_ep_inkling2_moe(mlp: nn.Module) -> bool:
+    return getattr(mlp, "FAMILY", None) in (INKLING2, INKLING2_LOOP) and hasattr(mlp, "ep_size")
 
 
 def can_use_exact_lora_spine(
@@ -98,9 +98,12 @@ def can_use_exact_lora_spine(
             return False
         if hasattr(layer.mlp.gate.weight, "_local_tensor"):
             return False
-        if isinstance(layer.mlp, EPInkling2MoELayer) and (
+        if _is_ep_inkling2_moe(layer.mlp) and (
             layer.mlp.ep_size != 1
-            or (getattr(layer.mlp, "_expert_adapters_enabled", False) and bool(getattr(layer.mlp, "_expert_lora_attrs", ())))
+            or (
+                getattr(layer.mlp, "_expert_adapters_enabled", False)
+                and bool(getattr(layer.mlp, "_expert_lora_attrs", ()))
+            )
         ):
             return False
         if layer.post_attention_convolution.conv_kernel_size != 4 or layer.post_mlp_convolution.conv_kernel_size != 4:
@@ -211,7 +214,7 @@ def _pending_loop_bank_bytes(text_model: nn.Module, n_tok: int, dtype: torch.dty
     elem_bytes = torch.empty((), dtype=dtype).element_size()
     for l_idx in range(loop_start, loop_end):
         mlp = text_model.layers[l_idx].mlp
-        if isinstance(mlp, EPInkling2MoELayer) and mlp.has_frozen_banks:
+        if _is_ep_inkling2_moe(mlp) and mlp.has_frozen_banks:
             for bank in mlp.frozen_expert_banks():
                 key = (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
                 if key not in _loop_bank_cache:
@@ -242,7 +245,7 @@ def _is_full_layer(layer: nn.Module) -> bool:
 
 def _can_use_fast_moe_cache(mlp: nn.Module) -> bool:
     return (
-        isinstance(mlp, EPInkling2MoELayer)
+        _is_ep_inkling2_moe(mlp)
         and mlp._use_grouped_mm
         and mlp.ep_size == 1
         and mlp._stores_fused_glu
@@ -251,7 +254,7 @@ def _can_use_fast_moe_cache(mlp: nn.Module) -> bool:
 
 
 def _moe_proj_fwd(
-    mlp: EPInkling2MoELayer,
+    mlp: Any,
     x: torch.Tensor,
     weight_attr: str,
     offs: torch.Tensor,
@@ -270,7 +273,7 @@ def _moe_proj_fwd(
 
 
 def _moe_proj_bwd_dx(
-    mlp: EPInkling2MoELayer,
+    mlp: Any,
     grad_out: torch.Tensor,
     weight_attr: str,
     offs: torch.Tensor,
@@ -283,7 +286,7 @@ def _moe_proj_bwd_dx(
     return grad_a
 
 
-def _swiglu_bwd_packed(mlp: EPInkling2MoELayer, gate_up: torch.Tensor, d_act: torch.Tensor) -> torch.Tensor:
+def _swiglu_bwd_packed(mlp: Any, gate_up: torch.Tensor, d_act: torch.Tensor) -> torch.Tensor:
     combine = mlp._fused_glu_mul
     if gate_up.is_cuda and isinstance(combine, GluCombine) and combine._is_enabled():
         width = gate_up.shape[-1] // 2
@@ -305,7 +308,7 @@ def _swiglu_bwd_packed(mlp: EPInkling2MoELayer, gate_up: torch.Tensor, d_act: to
 
 
 def _router_bwd_dx(
-    mlp: EPInkling2MoELayer,
+    mlp: Any,
     mlp_in_flat: torch.Tensor,  # [N, D]
     sorted_wts: torch.Tensor,  # [N_sorted] float32
     sorted_eids: torch.Tensor,  # [N_sorted] int64
@@ -568,7 +571,7 @@ def _forward_visit(
 
 
 def _moe_bwd_from_cache(
-    mlp: EPInkling2MoELayer,
+    mlp: Any,
     mlp_in: torch.Tensor,  # [B, L, D]
     d_moe_out: torch.Tensor,  # [B, L, D]
     cache: _MoECache,
@@ -590,8 +593,10 @@ def _moe_bwd_from_cache(
             active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)  # [N_act]
             keep_slots = torch.nonzero(active_mask.index_select(0, cache.sorted_tok_idx), as_tuple=False).squeeze(-1)
             topk_ids_act = cache.topk_indices.index_select(0, active_idx)
-            act_offs = sync_free_bincount(topk_ids_act.reshape(-1), mlp.experts_per_rank, dtype=torch.long).cumsum(0).to(
-                torch.int32
+            act_offs = (
+                sync_free_bincount(topk_ids_act.reshape(-1), mlp.experts_per_rank, dtype=torch.long)
+                .cumsum(0)
+                .to(torch.int32)
             )
             gu_kept = cache.gate_up.index_select(0, keep_slots)
             wts_kept = cache.sorted_wts.index_select(0, keep_slots)
@@ -775,7 +780,9 @@ def _backward_visit(
         pb_leaf2 = prev_b.detach().requires_grad_(True) if prev_b is not None else None
         ph_leaf2 = prev_h.detach().requires_grad_(True) if prev_h is not None else None
 
-        q_in, k_in, v_in = _compute_attn_prologue(text_model, layer, h_leaf, b_leaf, pb_leaf2, ph_leaf2, rec.loop_i, dtype)
+        q_in, k_in, v_in = _compute_attn_prologue(
+            text_model, layer, h_leaf, b_leaf, pb_leaf2, ph_leaf2, rec.loop_i, dtype
+        )
         self_attn.k_proj.sconv.document_positions = position_ids
         self_attn.v_proj.sconv.document_positions = position_ids
         try:
@@ -868,7 +875,9 @@ def _backward_visit_tier0(
         pb_leaf = prev_b.detach().requires_grad_(True) if prev_b is not None else None
         ph_leaf = prev_h.detach().requires_grad_(True) if prev_h is not None else None
 
-        q_in, k_in, v_in = _compute_attn_prologue(text_model, layer, h_leaf, b_leaf, pb_leaf, ph_leaf, rec.loop_i, dtype)
+        q_in, k_in, v_in = _compute_attn_prologue(
+            text_model, layer, h_leaf, b_leaf, pb_leaf, ph_leaf, rec.loop_i, dtype
+        )
         self_attn.k_proj.sconv.document_positions = position_ids
         self_attn.v_proj.sconv.document_positions = position_ids
         try:

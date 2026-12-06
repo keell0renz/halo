@@ -74,7 +74,9 @@ def check_triton_flash_doc_window_parity() -> None:
         ("batched_padded_full_hd64", 2, 160, 8, 2, 64, 64, None, False, True),
     ):
         if packed:
-            position_ids = torch.cat([torch.arange(70, device=DEV), torch.arange(110, device=DEV), torch.arange(76, device=DEV)]).unsqueeze(0)
+            position_ids = torch.cat(
+                [torch.arange(70, device=DEV), torch.arange(110, device=DEV), torch.arange(76, device=DEV)]
+            ).unsqueeze(0)
         else:
             position_ids = torch.arange(seq_len, device=DEV).unsqueeze(0)
         pad_mask = None
@@ -96,7 +98,14 @@ def check_triton_flash_doc_window_parity() -> None:
         # Reference eager
         qr, kr, vr, rr, sr = (t.detach().clone().requires_grad_(True) for t in (q0, k0, v0, r0, s0))
         out_ref = _eager_rpb_sink_attn(
-            qr.transpose(1, 2), kr.transpose(1, 2), vr.transpose(1, 2), rr.transpose(1, 2), sr.transpose(1, 2).unsqueeze(-1), scaling, fk, vk
+            qr.transpose(1, 2),
+            kr.transpose(1, 2),
+            vr.transpose(1, 2),
+            rr.transpose(1, 2),
+            sr.transpose(1, 2).unsqueeze(-1),
+            scaling,
+            fk,
+            vk,
         )
         out_ref.backward(do)
 
@@ -159,7 +168,14 @@ def check_triton_flash_doc_window_parity() -> None:
             cos = F.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item()
             rel_err = ((a.float() - b.float()).norm() / b.float().norm().clamp(min=1e-6)).item()
             assert cos > 0.9999 and rel_err < 1.5e-2, f"{label}.{name}: cos={cos:.6f}, rel_err={rel_err:.4e}"
-        for a, b in ((out_cached, out_tri), (qc.grad, qt.grad), (kc.grad, kt.grad), (vc.grad, vt.grad), (rc.grad, rt.grad), (sc.grad, st.grad)):
+        for a, b in (
+            (out_cached, out_tri),
+            (qc.grad, qt.grad),
+            (kc.grad, kt.grad),
+            (vc.grad, vt.grad),
+            (rc.grad, rt.grad),
+            (sc.grad, st.grad),
+        ):
             assert torch.equal(a, b), f"{label}: cached-fwd bridge differed from standard flash_attn"
         log(f"  {label}: flash + cached_fwd parity ok")
 
@@ -233,7 +249,11 @@ def check_exact_lora_spine_gpu_parity() -> None:
             else:
                 loss = model(input_ids=input_ids, labels=labels, position_ids=position_ids, use_cache=False).loss
                 loss.backward()
-        grads = {n: p.grad.detach().float().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+        grads = {
+            n: p.grad.detach().float().clone()
+            for n, p in model.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
         return loss.detach().float().item(), grads
 
     ref_loss, ref_grads = run_once(use_spine=False)

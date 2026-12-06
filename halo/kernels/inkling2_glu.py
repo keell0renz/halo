@@ -68,7 +68,9 @@ def inkling2_softcapped_linear_ce(
         h_valid, lm_head.weight, lm_head.bias, t_valid, cap_val, int(chunk_tokens)
     )
     if num_items_in_batch is not None:
-        denom = num_items_in_batch.to(nll_sum.device) if torch.is_tensor(num_items_in_batch) else float(num_items_in_batch)
+        denom = (
+            num_items_in_batch.to(nll_sum.device) if torch.is_tensor(num_items_in_batch) else float(num_items_in_batch)
+        )
         loss = nll_sum / denom
     else:
         loss = nll_sum / float(valid_idx.numel())
@@ -291,7 +293,9 @@ class _Inkling2SoftcappedLinearCESumFn(Function):
         return nll_sum, correct_sum
 
     @staticmethod
-    def backward(ctx: Any, grad_nll_sum: torch.Tensor, _grad_correct: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
+    def backward(
+        ctx: Any, grad_nll_sum: torch.Tensor, _grad_correct: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
         h_valid, weight, bias, t_valid = ctx.saved_tensors
         softcap: float = ctx.softcap
         chunk_tokens: int = ctx.chunk_tokens

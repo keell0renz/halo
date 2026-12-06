@@ -209,9 +209,7 @@ def run_inkling2_in_engine_rl(
             writer.add_scalar("train/loss", loss_v, global_step=step, walltime=now_ts)
             writer.add_scalar("train/grad_norm", gnorm_v, global_step=step, walltime=now_ts)
             writer.add_scalar("train/parallelism/dp_size", float(world_size), global_step=step, walltime=now_ts)
-            writer.add_scalar(
-                "train/sampling/sampling_logp_difference/mean", gap_v, global_step=step, walltime=now_ts
-            )
+            writer.add_scalar("train/sampling/sampling_logp_difference/mean", gap_v, global_step=step, walltime=now_ts)
             writer.add_scalar("train/completions/mean_length", mean_len, global_step=step, walltime=now_ts)
             writer.add_scalar("train/phase_time/sync_max_s", t_sync_s, global_step=step, walltime=now_ts)
             writer.flush()

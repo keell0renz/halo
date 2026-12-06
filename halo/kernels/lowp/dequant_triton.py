@@ -350,12 +350,12 @@ def _nvfp4_grouped_mm_bwd_dx_kernel(
                             mask=m_mask[:, None],
                             other=0.0,
                         )
-                        packed = tl.load(
-                            data_e_base + offs_n[:, None].to(tl.int64) * (K // 2) + col_half[None, :]
-                        ).to(tl.int32)
-                        sc = tl.load(
-                            scales_e_base + offs_n[:, None].to(tl.int64) * (K // 16) + sc_col[None, :]
-                        ).to(tl.float32)
+                        packed = tl.load(data_e_base + offs_n[:, None].to(tl.int64) * (K // 2) + col_half[None, :]).to(
+                            tl.int32
+                        )
+                        sc = tl.load(scales_e_base + offs_n[:, None].to(tl.int64) * (K // 16) + sc_col[None, :]).to(
+                            tl.float32
+                        )
                     else:
                         n_mask = offs_n < N
                         dy_tile = tl.load(
@@ -568,12 +568,12 @@ def _mxfp8_grouped_mm_bwd_dx_kernel(
                             mask=m_mask[:, None],
                             other=0.0,
                         )
-                        elems = tl.load(
-                            data_e_base + offs_n[:, None].to(tl.int64) * K + offs_k_out[None, :]
-                        ).to(tl.float32)
-                        codes = tl.load(
-                            scales_e_base + offs_n[:, None].to(tl.int64) * (K // 32) + sc_col[None, :]
-                        ).to(tl.int32)
+                        elems = tl.load(data_e_base + offs_n[:, None].to(tl.int64) * K + offs_k_out[None, :]).to(
+                            tl.float32
+                        )
+                        codes = tl.load(scales_e_base + offs_n[:, None].to(tl.int64) * (K // 32) + sc_col[None, :]).to(
+                            tl.int32
+                        )
                     else:
                         n_mask = offs_n < N
                         dy_tile = tl.load(

@@ -76,9 +76,7 @@ def test_exact_lora_spine_matches_eager_on_packed_row_with_masked_labels(use_ep)
     labels[:, 18:27] = -100
 
     with env_pinned("HALO_INKLING2_EXACT_LOOP_SPINE", "0"):
-        ref_loss, ref_grads = _loss_and_grads(
-            model, input_ids, labels, attn_impl="eager", position_ids=position_ids
-        )
+        ref_loss, ref_grads = _loss_and_grads(model, input_ids, labels, attn_impl="eager", position_ids=position_ids)
 
     with env_pinned("HALO_INKLING2_EXACT_LOOP_SPINE", "1"):
         spine_loss, spine_grads = _loss_and_grads(

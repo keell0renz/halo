@@ -589,9 +589,9 @@ if HAS_TRITON:
             if start_n + BLOCK_N > rel_n_min:
                 in_rel = (dist >= 0) & (dist < rel_ext) & m_mask[:, None] & n_mask[None, :]
                 safe_dist = tl.minimum(tl.maximum(dist, 0), rel_ext - 1).to(tl.int64)
-                rel_b = tl.load(
-                    r_base + offs_m_i64[:, None] * stride_rm + safe_dist, mask=in_rel, other=0.0
-                ).to(tl.float32)
+                rel_b = tl.load(r_base + offs_m_i64[:, None] * stride_rm + safe_dist, mask=in_rel, other=0.0).to(
+                    tl.float32
+                )
                 qk = qk + rel_b
 
             if HAS_FIRST_K:
@@ -799,9 +799,9 @@ if HAS_TRITON:
             if in_rel_block:
                 in_rel = (dist >= 0) & (dist < rel_ext) & m_mask[:, None] & n_mask[None, :]
                 safe_dist = tl.minimum(tl.maximum(dist, 0), rel_ext - 1).to(tl.int64)
-                rel_b = tl.load(
-                    r_base + offs_m_i64[:, None] * stride_rm + safe_dist, mask=in_rel, other=0.0
-                ).to(tl.float32)
+                rel_b = tl.load(r_base + offs_m_i64[:, None] * stride_rm + safe_dist, mask=in_rel, other=0.0).to(
+                    tl.float32
+                )
                 qk = qk + rel_b
 
             if HAS_FIRST_K:
@@ -908,7 +908,11 @@ if HAS_TRITON:
             vk = tl.load(ValidKV_ptr + b_idx * seq_len + offs_n_i64, mask=n_mask, other=0)
             if tl.max(vk, axis=0) == 0:
                 dv_ptrs = (
-                    DV_ptr + b_idx * stride_dvb + kv_h_idx * stride_dvh + offs_n_i64[:, None] * stride_dvn + offs_d[None, :]
+                    DV_ptr
+                    + b_idx * stride_dvb
+                    + kv_h_idx * stride_dvh
+                    + offs_n_i64[:, None] * stride_dvn
+                    + offs_d[None, :]
                 )
                 tl.store(dv_ptrs, dv.to(DV_ptr.dtype.element_ty), mask=n_mask[:, None])
                 if COMPUTE_DK:
@@ -959,7 +963,9 @@ if HAS_TRITON:
                 offs_m_i64 = offs_m.to(tl.int64)
                 m_mask = offs_m < seq_len
 
-                q = tl.load(q_base + offs_m_i64[:, None] * stride_qm + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+                q = tl.load(
+                    q_base + offs_m_i64[:, None] * stride_qm + offs_d[None, :], mask=m_mask[:, None], other=0.0
+                )
                 do = tl.load(
                     do_base + offs_m_i64[:, None] * stride_dom + offs_d[None, :], mask=m_mask[:, None], other=0.0
                 )
@@ -974,9 +980,9 @@ if HAS_TRITON:
                 if start_m < rel_m_max:
                     in_rel = (dist >= 0) & (dist < rel_ext) & m_mask[:, None] & n_mask[None, :]
                     safe_dist = tl.minimum(tl.maximum(dist, 0), rel_ext - 1).to(tl.int64)
-                    rel_b = tl.load(
-                        r_base + offs_m_i64[:, None] * stride_rm + safe_dist, mask=in_rel, other=0.0
-                    ).to(tl.float32)
+                    rel_b = tl.load(r_base + offs_m_i64[:, None] * stride_rm + safe_dist, mask=in_rel, other=0.0).to(
+                        tl.float32
+                    )
                     qk = qk + rel_b
 
                 if HAS_FIRST_K:
@@ -1007,12 +1013,18 @@ if HAS_TRITON:
                     else:
                         dk += tl.dot(tl.trans(ds.to(q.dtype)), q).to(tl.float32)
 
-        dv_ptrs = DV_ptr + b_idx * stride_dvb + kv_h_idx * stride_dvh + offs_n_i64[:, None] * stride_dvn + offs_d[None, :]
+        dv_ptrs = (
+            DV_ptr + b_idx * stride_dvb + kv_h_idx * stride_dvh + offs_n_i64[:, None] * stride_dvn + offs_d[None, :]
+        )
         tl.store(dv_ptrs, dv.to(DV_ptr.dtype.element_ty), mask=n_mask[:, None])
         if COMPUTE_DK:
             dk = dk * sm_scale
             dk_ptrs = (
-                DK_ptr + b_idx * stride_dkb + kv_h_idx * stride_dkh + offs_n_i64[:, None] * stride_dkn + offs_d[None, :]
+                DK_ptr
+                + b_idx * stride_dkb
+                + kv_h_idx * stride_dkh
+                + offs_n_i64[:, None] * stride_dkn
+                + offs_d[None, :]
             )
             tl.store(dk_ptrs, dk.to(DK_ptr.dtype.element_ty), mask=n_mask[:, None])
 

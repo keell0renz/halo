@@ -353,9 +353,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     if _can_use_fused_attn_residual(self, block_states, partial_block_states):
-        return inkling2_attn_residual(
-            block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps
-        )
+        return inkling2_attn_residual(block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -837,7 +835,9 @@ def _loop_text_model_forward(upstream):
                         finally:
                             _layer.gradient_checkpointing = prev_gc
 
-                    h_arg = hidden_states if hidden_states.requires_grad else hidden_states.detach().requires_grad_(True)
+                    h_arg = (
+                        hidden_states if hidden_states.requires_grad else hidden_states.detach().requires_grad_(True)
+                    )
                     new_hidden_states = decoder_layer._gradient_checkpointing_func(
                         _checkpointed_loop_visit,
                         h_arg,

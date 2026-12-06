@@ -313,9 +313,27 @@ def inkling2_relative_flex_attention(
             )
         else:
             block_mask = _packed_cuda_block_mask(position_ids, attention_mask, sliding_window, batch, length)
-            q_p = query.transpose(1, 2).contiguous().view(1, total_len, query.shape[1], query.shape[3]).transpose(1, 2).contiguous()
-            k_p = key.transpose(1, 2).contiguous().view(1, total_len, key.shape[1], key.shape[3]).transpose(1, 2).contiguous()
-            v_p = value.transpose(1, 2).contiguous().view(1, total_len, value.shape[1], value.shape[3]).transpose(1, 2).contiguous()
+            q_p = (
+                query.transpose(1, 2)
+                .contiguous()
+                .view(1, total_len, query.shape[1], query.shape[3])
+                .transpose(1, 2)
+                .contiguous()
+            )
+            k_p = (
+                key.transpose(1, 2)
+                .contiguous()
+                .view(1, total_len, key.shape[1], key.shape[3])
+                .transpose(1, 2)
+                .contiguous()
+            )
+            v_p = (
+                value.transpose(1, 2)
+                .contiguous()
+                .view(1, total_len, value.shape[1], value.shape[3])
+                .transpose(1, 2)
+                .contiguous()
+            )
             pb_bt = position_bias.transpose(1, 2).contiguous().view(1, total_len, query.shape[1], extent)
             if padding:
                 q_p, k_p, v_p = (F.pad(t, (0, 0, 0, padding)) for t in (q_p, k_p, v_p))
@@ -427,11 +445,37 @@ def warm_inkling2_relative_flex_kernels(
             position_ids = torch.arange(seq, device=device).unsqueeze(0)
             pad_mask = torch.ones((1, seq), device=device, dtype=torch.int32)
             for attn_m in (None, pad_mask):
-                q = torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
-                k = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
-                v = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
-                pb = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_(True)
-                snk = torch.zeros((1, seq, call.heads), device=device, dtype=dtype).transpose(1, 2).unsqueeze(-1).detach().requires_grad_(True)
+                q = (
+                    torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .detach()
+                    .requires_grad_(True)
+                )
+                k = (
+                    torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .detach()
+                    .requires_grad_(True)
+                )
+                v = (
+                    torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .detach()
+                    .requires_grad_(True)
+                )
+                pb = (
+                    torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .detach()
+                    .requires_grad_(True)
+                )
+                snk = (
+                    torch.zeros((1, seq, call.heads), device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .unsqueeze(-1)
+                    .detach()
+                    .requires_grad_(True)
+                )
                 out, _ = inkling2_relative_flex_attention(
                     None, q, k, v, attn_m, call.scaling, position_bias=pb, sinks=snk, position_ids=position_ids
                 )

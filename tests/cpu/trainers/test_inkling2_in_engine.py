@@ -166,7 +166,9 @@ def test_softcapped_linear_ce_forward_and_backward_parity(tiny_loop_fixture: Tin
 
     logits_ref = torch.tanh(head_ref(hidden_ref).float() / 30.0) * 30.0
     shift_labels = F.pad(labels, (0, 1), value=-100)[..., 1:].contiguous()
-    loss_ref = F.cross_entropy(logits_ref.view(-1, 257), shift_labels.view(-1), ignore_index=-100, reduction="sum") / 17.0
+    loss_ref = (
+        F.cross_entropy(logits_ref.view(-1, 257), shift_labels.view(-1), ignore_index=-100, reduction="sum") / 17.0
+    )
     loss_ref.backward()
 
     loss_our, acc_our = inkling2_softcapped_linear_ce(
@@ -364,13 +366,13 @@ def test_floodgates_greedy_and_sampled_lossless_parity(tiny_loop_fixture: TinyLo
     spec_greedy = trainer.generate_rollouts([prompt], max_new_tokens=14, temperature=0.0, use_speculative=True)
 
     assert spec_greedy["completion_ids"][0] == plain_greedy["completion_ids"][0]
-    lp_diff = max(
-        abs(a - b) for a, b in zip(spec_greedy["logprobs"][0], plain_greedy["logprobs"][0], strict=True)
-    )
+    lp_diff = max(abs(a - b) for a, b in zip(spec_greedy["logprobs"][0], plain_greedy["logprobs"][0], strict=True))
     assert lp_diff < 1e-5
 
     # 3. Sampled rollout logprobs match fresh uncached scoring via grpo_step (logprob_gap < 5e-3).
-    sampled = trainer.generate_rollouts([prompt, prompt + [4]], max_new_tokens=12, temperature=1.0, use_speculative=True)
+    sampled = trainer.generate_rollouts(
+        [prompt, prompt + [4]], max_new_tokens=12, temperature=1.0, use_speculative=True
+    )
     step_check = trainer.grpo_step(
         sequences=sampled["sequences"],
         prompt_lens=sampled["prompt_lens"],
@@ -402,6 +404,7 @@ def test_unbiased_nvfp4_and_mxfp8_stochastic_rounding(tiny_loop_fixture: TinyLoo
     lr_nv = 0.02
     n_trials = 64
     acc_nv = torch.zeros_like(w0_nv)
+
     def _clone_bank(bank: FrozenExpertBank) -> FrozenExpertBank:
         return FrozenExpertBank(
             bank.quant_format,
@@ -517,11 +520,17 @@ def test_rl_runner_passes_halo_rl_metrics_validator(tiny_loop_fixture: TinyLoopF
         cand_logs.append(rl_metrics.read_run_log(rl_metrics.require_event_file(out_c)))
 
     base_res = [
-        {**rl_metrics.build_result(log, "grpo-online", gpus=1, measured_from_step=2, sync=True), "config_sha256": "test"}
+        {
+            **rl_metrics.build_result(log, "grpo-online", gpus=1, measured_from_step=2, sync=True),
+            "config_sha256": "test",
+        }
         for log in base_logs
     ]
     cand_res = [
-        {**rl_metrics.build_result(log, "grpo-online", gpus=1, measured_from_step=2, sync=True), "config_sha256": "test"}
+        {
+            **rl_metrics.build_result(log, "grpo-online", gpus=1, measured_from_step=2, sync=True),
+            "config_sha256": "test",
+        }
         for log in cand_logs
     ]
     assert rl_metrics.check_workload(base_res, cand_res)["pass"]
@@ -540,6 +549,7 @@ def test_rl_runner_passes_halo_rl_metrics_validator(tiny_loop_fixture: TinyLoopF
 def test_swa_ring_buffer_lossless_and_fp8_kv_compaction_and_l2_clip(tiny_loop_fixture: TinyLoopFixture):
     """Verify 4.56x lossless SWA ring-buffer KV compaction (0.0 ULP drift across wrap-arounds), 7.3x FP8 KV decode,
     autoregressive 1-pass Floodgates Loop Skipping, and fused ``inkling2_l2_clip`` / ``inkling2_sink_scale_transpose``."""
+
     # 1. Analytical 40-sliding / 8-full Inkling-2-Mini KV compaction ratios at L=16384:
     class _MiniLikeCfg:
         num_hidden_layers = 24
@@ -551,15 +561,18 @@ def test_swa_ring_buffer_lossless_and_fp8_kv_compaction_and_l2_clip(tiny_loop_fi
         hidden_size = 2304
         sconv_kernel_size = 4
         sliding_window_size = 1024
-        layer_types = [
-            "hybrid" if (i in (5, 11, 17, 23)) else "hybrid_sliding" for i in range(24)
-        ]
+        layer_types = ["hybrid" if (i in (5, 11, 17, 23)) else "hybrid_sliding" for i in range(24)]
 
     dense_kv = StaticInkling2Cache(
         _MiniLikeCfg(), max_batch_size=1, max_seq_len=16384, device=torch.device("cpu"), compact_swa_ring=False
     )
     ring_kv = StaticInkling2Cache(
-        _MiniLikeCfg(), max_batch_size=1, max_seq_len=16384, device=torch.device("cpu"), max_draft_q=16, compact_swa_ring=True
+        _MiniLikeCfg(),
+        max_batch_size=1,
+        max_seq_len=16384,
+        device=torch.device("cpu"),
+        max_draft_q=16,
+        compact_swa_ring=True,
     )
     fp8_kv = StaticInkling2Cache(
         _MiniLikeCfg(),
@@ -584,7 +597,13 @@ def test_swa_ring_buffer_lossless_and_fp8_kv_compaction_and_l2_clip(tiny_loop_fi
     prompt = [1, 7, 13, 19, 25]
     max_seq = 64  # > tiny model's sliding_window (16) + max_draft_q (4) = 20 -> wraps ring multiple times!
     c_dense = StaticInkling2Cache(
-        trainer.text_model.config, 1, max_seq, torch.device("cpu"), torch.float32, max_draft_q=4, compact_swa_ring=False
+        trainer.text_model.config,
+        1,
+        max_seq,
+        torch.device("cpu"),
+        torch.float32,
+        max_draft_q=4,
+        compact_swa_ring=False,
     )
     c_ring = StaticInkling2Cache(
         trainer.text_model.config, 1, max_seq, torch.device("cpu"), torch.float32, max_draft_q=4, compact_swa_ring=True

@@ -631,7 +631,9 @@ if HAS_TRITON:
         dy_val = tl.load(DY_ptr + (bt * num_heads + h) * HEAD_DIM + d_offs, mask=d_mask, other=0.0).to(tl.float32)
 
         dout_val = dy_val * sig
-        tl.store(DOut_ptr + bt * stride_om + h * stride_oh + d_offs, dout_val.to(DOut_ptr.dtype.element_ty), mask=d_mask)
+        tl.store(
+            DOut_ptr + bt * stride_om + h * stride_oh + d_offs, dout_val.to(DOut_ptr.dtype.element_ty), mask=d_mask
+        )
 
         dot_dy_out = tl.sum(dy_val * out_val, axis=0)
         du = dot_dy_out * sig * (1.0 - sig)
@@ -771,10 +773,18 @@ if HAS_TRITON:
         ch_offs = h * head_dim + d_offs
 
         dw_base = (bt * num_heads + h) * 4
-        w0 = tl.load(SW_ptr + 0 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(DW_ptr + dw_base + 0).to(tl.float32)
-        w1 = tl.load(SW_ptr + 1 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(DW_ptr + dw_base + 1).to(tl.float32)
-        w2 = tl.load(SW_ptr + 2 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(DW_ptr + dw_base + 2).to(tl.float32)
-        w3 = tl.load(SW_ptr + 3 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(DW_ptr + dw_base + 3).to(tl.float32)
+        w0 = tl.load(SW_ptr + 0 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(
+            DW_ptr + dw_base + 0
+        ).to(tl.float32)
+        w1 = tl.load(SW_ptr + 1 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(
+            DW_ptr + dw_base + 1
+        ).to(tl.float32)
+        w2 = tl.load(SW_ptr + 2 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(
+            DW_ptr + dw_base + 2
+        ).to(tl.float32)
+        w3 = tl.load(SW_ptr + 3 * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) + tl.load(
+            DW_ptr + dw_base + 3
+        ).to(tl.float32)
 
         x0 = tl.load(X_ptr + (b * seq_len + t) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32)
         pos_t = tl.load(Pos_ptr + t).to(tl.int64) if HAS_POS else t
@@ -855,19 +865,34 @@ if HAS_TRITON:
                 if t + 1 < seq_len:
                     p1 = tl.load(Pos_ptr + (t + 1)).to(tl.int64) if HAS_POS else (t + 1)
                     if p1 >= 1:
-                        g1 = tl.load(DY_ptr + (b * seq_len + (t + 1)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) * inv_s
+                        g1 = (
+                            tl.load(DY_ptr + (b * seq_len + (t + 1)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(
+                                tl.float32
+                            )
+                            * inv_s
+                        )
                         dw1_n = tl.load(DW_ptr + (((b * seq_len + (t + 1)) * num_heads + h) * 4) + 1).to(tl.float32)
                         dx += g1 * (sw1 + dw1_n)
                 if t + 2 < seq_len:
                     p2 = tl.load(Pos_ptr + (t + 2)).to(tl.int64) if HAS_POS else (t + 2)
                     if p2 >= 2:
-                        g2 = tl.load(DY_ptr + (b * seq_len + (t + 2)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) * inv_s
+                        g2 = (
+                            tl.load(DY_ptr + (b * seq_len + (t + 2)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(
+                                tl.float32
+                            )
+                            * inv_s
+                        )
                         dw2_n = tl.load(DW_ptr + (((b * seq_len + (t + 2)) * num_heads + h) * 4) + 2).to(tl.float32)
                         dx += g2 * (sw2 + dw2_n)
                 if t + 3 < seq_len:
                     p3 = tl.load(Pos_ptr + (t + 3)).to(tl.int64) if HAS_POS else (t + 3)
                     if p3 >= 3:
-                        g3 = tl.load(DY_ptr + (b * seq_len + (t + 3)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32) * inv_s
+                        g3 = (
+                            tl.load(DY_ptr + (b * seq_len + (t + 3)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(
+                                tl.float32
+                            )
+                            * inv_s
+                        )
                         dw3_n = tl.load(DW_ptr + (((b * seq_len + (t + 3)) * num_heads + h) * 4) + 3).to(tl.float32)
                         dx += g3 * (sw3 + dw3_n)
             else:
@@ -878,17 +903,23 @@ if HAS_TRITON:
             if t >= 1 and pos_t >= 1:
                 m1 = (tl.load(Mask_ptr + b * seq_len + (t - 1)) != 0) if HAS_MASK else True
                 if m1:
-                    x1 = tl.load(X_ptr + (b * seq_len + (t - 1)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    x1 = tl.load(X_ptr + (b * seq_len + (t - 1)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(
+                        tl.float32
+                    )
                     ddw1 += tl.sum(g0 * x1, axis=0)
             if t >= 2 and pos_t >= 2:
                 m2 = (tl.load(Mask_ptr + b * seq_len + (t - 2)) != 0) if HAS_MASK else True
                 if m2:
-                    x2 = tl.load(X_ptr + (b * seq_len + (t - 2)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    x2 = tl.load(X_ptr + (b * seq_len + (t - 2)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(
+                        tl.float32
+                    )
                     ddw2 += tl.sum(g0 * x2, axis=0)
             if t >= 3 and pos_t >= 3:
                 m3 = (tl.load(Mask_ptr + b * seq_len + (t - 3)) != 0) if HAS_MASK else True
                 if m3:
-                    x3 = tl.load(X_ptr + (b * seq_len + (t - 3)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    x3 = tl.load(X_ptr + (b * seq_len + (t - 3)) * c_dim + ch_offs, mask=d_mask, other=0.0).to(
+                        tl.float32
+                    )
                     ddw3 += tl.sum(g0 * x3, axis=0)
 
         tl.store(DDW_f32_ptr + dw_t_base + 0, ddw0)
@@ -1628,9 +1659,7 @@ class _Inkling2L2ClipFn(Function):
             n_rows = xc.numel() // n_cols
             dx = torch.empty_like(xc)
             comp_ds = needs_s and sc is not None
-            ds_f32 = (
-                torch.zeros((group_rows * scale_cols,), device=xc.device, dtype=torch.float32) if comp_ds else xc
-            )
+            ds_f32 = torch.zeros((group_rows * scale_cols,), device=xc.device, dtype=torch.float32) if comp_ds else xc
             num_progs = min(n_rows, 256)
             block_n = triton.next_power_of_2(n_cols)
             _l2_clip_bwd_kernel[(num_progs,)](

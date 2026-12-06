@@ -280,9 +280,7 @@ def frozen_bank_mm_fwd(
         avail = _available_vram(mat_a.device)
         # Cache all 12 looped core layers (3x/step) when >=20 GiB free; also cache non-looped layers on <=4k steps
         # when >=28 GiB free so 2k×1 and 4k×1 run zero dequants after step 1.
-        should_cache = (is_loop_repeat and avail > 20 * (1024**3)) or (
-            m_rows <= 4096 * 8 and avail > 28 * (1024**3)
-        )
+        should_cache = (is_loop_repeat and avail > 20 * (1024**3)) or (m_rows <= 4096 * 8 and avail > 28 * (1024**3))
         if should_cache:
             weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
             _loop_bank_cache[key] = weight_ekn
