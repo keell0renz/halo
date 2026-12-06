@@ -201,3 +201,8 @@ def online_grpo_auto_fuse_pass() -> bool:
 def online_grpo_auto_chunked_logprobs() -> bool:
     """Whether online GRPO automatically enables chunked vocab log-probs on large-vocab models (>=65536)."""
     return env_flag("HALO_ONLINE_GRPO_AUTO_CHUNKED_LOGPROBS", True)
+
+
+def incremental_weight_sync() -> bool:
+    """Whether persistent ``WeightSyncClientBase`` pushes skip clean EP layers and clean dense co-load groups."""
+    return env_flag("HALO_INCREMENTAL_WEIGHT_SYNC", True)
