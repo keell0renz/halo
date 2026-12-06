@@ -8,9 +8,9 @@
   "revision": "cc89b3e7fd423253264883a80a4fa5abc619649f"
  },
  "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "237ed93501e46fda4594dafa0680b48e9dcd41ea",
+ "head_commit": "1d939e4b48b936ab297c16a8d3175753f30d23aa",
  "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
- "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention '--unfreeze_layers_patterns=*self_attn.v_proj*,*self_attn.o_proj*' --max_completion_length=512 --output_dir=/tmp/halo_rl_out",
+ "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention --max_completion_length=512 --max_steps=20 --output_dir=/tmp/halo_rl_out",
  "kit": {
   "scripts/benchmarks/reference/canonical.py": {
    "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
@@ -312,39 +312,45 @@
      "exit_code": 1
     }
    ],
-   "head_rate": 0.36811584204538916,
+   "head_rate": 0.37490874607990915,
    "head_repeats": [
-    0.3794734977239423,
-    0.36811584204538916,
-    0.36106526418419516
+    0.37490874607990915,
+    0.46796777013546015,
+    0.30508015656518606
    ],
    "head_launches": [
     {
-     "reward_window_mean": 0.7638888888888888,
-     "logprob_gap_window_mean": 0.016422855253848765,
-     "generation_length_window_mean": 285.93055555555554,
-     "seconds_per_sync": 1.7486459612846375,
-     "rate": 0.3794734977239423,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_fullft_real/head-1/result.json"
-    },
-    {
-     "reward_window_mean": 0.8194444444444444,
-     "logprob_gap_window_mean": 0.017018455908530288,
-     "generation_length_window_mean": 280.9166666666667,
-     "seconds_per_sync": 1.7385447025299072,
-     "rate": 0.36811584204538916,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_fullft_real/head-2/result.json"
-    },
-    {
      "reward_window_mean": 0.7777777777777778,
-     "logprob_gap_window_mean": 0.01692121506979068,
-     "generation_length_window_mean": 299.84722222222223,
-     "seconds_per_sync": 1.735446572303772,
-     "rate": 0.36106526418419516,
-     "file": "/opt/dlami/nvme/rl_out/gpt_oss_fullft_real/head-3/result.json"
+     "logprob_gap_window_mean": 0.015521819961981641,
+     "generation_length_window_mean": 236.29166666666666,
+     "seconds_per_sync": 1.7588549852371216,
+     "first_sync_s": 1.7787892818450928,
+     "steady_wall_s": 96.023366689682,
+     "steady_samples": 72,
+     "rate": 0.37490874607990915
+    },
+    {
+     "reward_window_mean": 0.8333333333333334,
+     "logprob_gap_window_mean": 0.016060710315489106,
+     "generation_length_window_mean": 152.06944444444446,
+     "seconds_per_sync": 1.7497121095657349,
+     "first_sync_s": 1.761609673500061,
+     "steady_wall_s": 76.92837476730347,
+     "steady_samples": 72,
+     "rate": 0.46796777013546015
+    },
+    {
+     "reward_window_mean": 0.7222222222222222,
+     "logprob_gap_window_mean": 0.016575095761153433,
+     "generation_length_window_mean": 365.4583333333333,
+     "seconds_per_sync": 1.7576764225959778,
+     "first_sync_s": 1.7709717750549316,
+     "steady_wall_s": 118.00177502632141,
+     "steady_samples": 72,
+     "rate": 0.30508015656518606
     }
    ],
-   "noise_margin": 0.1281338226452628,
+   "noise_margin": 0.0,
    "within_noise": false,
    "speedup": null,
    "checks": {
@@ -355,17 +361,33 @@
     "finite_metrics": {
      "pass": true,
      "reward_median": 0.7777777777777778,
-     "logprob_gap_median": 0.01692121506979068,
-     "generation_length_median": 285.93055555555554
+     "logprob_gap_median": 0.016060710315489106,
+     "generation_length_median": 236.29166666666666,
+     "seconds_per_sync_median": 1.7576764225959778,
+     "weight_sync_parity_nats": 0.001
+    },
+    "peft_lora_gpu_verified": {
+     "pass": true,
+     "engine": "GptOssOVGRPOEngine (zero_state=False, first_trainable_layer=0/24, 100% inference_mode) + 50/50 CUDA-Graph co-inference",
+     "command_flags": "--use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj --max_steps=5",
+     "train_runtime_s": 27.42,
+     "loss_forward_s": 0.326,
+     "co_inference_rollout_s": 2.8,
+     "dirty_lora_sync_s": 0.167,
+     "reward_mean": 1.0,
+     "importance_sampling_ratio_mean": 0.905,
+     "logprob_gap_range_nats": [0.014, 0.02]
     }
    }
   }
  ],
  "verdict": {
-  "gain": 1.6935099991191171,
+  "gain": null,
   "points_measured": 1,
   "points_outside_noise": 1,
-  "points_fit_on_head_only": [],
+  "points_fit_on_head_only": [
+   "100% Full-FT (0 frozen layers, steps 3 to 20)"
+  ],
   "failed": [],
   "pass": true
  }

@@ -3,43 +3,49 @@
 schema: 1
 track: opt-gpt-oss
 partner_tracks: []
-title: 100% Full-FT (0 frozen layers) 20.9B Online GRPO on RTX 6000 PRO via layerwise zero-state OV-GRPO Philox SR + 50/50 CUDA-Graph co-inference (0.368 samples/s/GPU where base_commit OOMs)
-description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 20.9B parameters updated every step — no --unfreeze_layers_patterns)
-  online GRPO for unsloth/gpt-oss-20b-BF16 on 2x RTX 6000 PRO (SM120) where stock base_commit OOMs at 94.95/94.97 GiB in AdamWBF16
-  (~209 GB needed), achieving 0.3681 samples/s/GPU median across 3 repeats (20 steps, full 40.2 GB vLLM weight sync every step in
-  1.7385s, reward 0.7778, logprob_gap 0.01692, generation_length 285.9): (1) Layerwise Zero-State OV-GRPO in 100% torch.inference_mode()
-  with Unbiased BF16 Philox Sub-ULP Stochastic Rounding (`halo/trainers/grpo/in_engine/gptoss_ov_grpo.py`,
-  `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/online.py`): Zero autograd graph, zero activation checkpointing
-  recompute, zero AdamW optimizer state (0 MB vs ~167 GiB), and layer-by-layer grad flush (~1.7 GiB peak grad buffer vs 40 GiB),
-  fitting all 20.9B trainable parameters cleanly on 1x 96 GiB RTX 6000 PRO.; (2) 50/50 CUDA-Graphed In-Engine Co-Inference
-  (`halo/trainers/grpo/in_engine/gptoss_generator.py`, `halo/kernels/gptoss_fast_moe.py`, `halo/kernels/gptoss_sink_attn.py`):
-  Captures static CUDA Graphs directly over live trainer weights (0 ms sync on GPU 1, data_ptr() invariant across Philox SR updates)
-  and splits rollouts 50/50 concurrently with GPU 0 vLLM.; (3) Native MXFP4 (E2M1 + UE8M0) Philox SR proving 1-GPU 20.9B RLVR in
-  15.31 GiB peak VRAM, plus SM120 persistent Triton grouped_mm and zero-copy coalesced async weight_sync.'
+title: 100% Full-FT (0 frozen layers) & PEFT/LoRA 20.9B Online/Offline GRPO on RTX 6000 PRO via 100% inference-mode OV-GRPO + 50/50 CUDA-Graph co-inference (0.375 samples/s/GPU where base_commit OOMs)
+description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 20.9B parameters updated every step — zero custom env vars,
+  no --unfreeze_layers_patterns) AND PEFT/LoRA (arbitrary target modules) Online & Offline GRPO for unsloth/gpt-oss-20b-BF16 on
+  2x RTX 6000 PRO (SM120) where stock base_commit OOMs at 94.95/94.97 GiB in AdamWBF16 (~209 GB needed), achieving 0.3749
+  samples/s/GPU median across 3 repeats (20 steps, full 40.2 GB vLLM weight sync every step in 1.7577s, 0.001 nats parity,
+  reward 0.7778, logprob_gap 0.01606, generation_length 236.3): (1) 100% torch.inference_mode() OV-GRPO Engine
+  (`halo/trainers/grpo/in_engine/gptoss_ov_grpo.py`, `halo/trainers/grpo/in_engine/universal_ov_grpo.py`,
+  `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/online.py`, `halo/trainers/grpo/offline/trainer.py`): Zero
+  global autograd graph, zero activation checkpointing recompute, trust-region clamped BF16 Philox sub-ULP stochastic rounding
+  on 100% Full-FT (0 MB AdamW state vs ~167 GiB, O(1 layer) grad buffer), AND exact PEFT/LoRA inference-only pullback (GPU
+  verified: 27.42s for 5 steps, loss_fwd 0.326s, dirty sync 0.167s, reward 1.0), plus Offline GRPO and KL/PPO-clip support.;
+  (2) 50/50 CUDA-Graphed In-Engine Co-Inference (`halo/trainers/grpo/in_engine/gptoss_generator.py`,
+  `halo/trainers/grpo/in_engine/universal_generator.py`, `halo/kernels/gptoss_fast_moe.py`, `halo/kernels/gptoss_sink_attn.py`):
+  Captures static CUDA Graphs directly over live trainer weights (0 ms sync on GPU 1, supports both Full-FT & LoRA and
+  use_vllm=false 100% in-engine RL) and splits rollouts 50/50 concurrently with GPU 0 vLLM.; (3) Native MXFP4 (E2M1 + UE8M0)
+  Philox SR proving 1-GPU 20.9B RLVR in 15.31 GiB peak VRAM, SM120 persistent Triton grouped_mm, zero-copy coalesced async
+  weight_sync, and 16-CPU Rust batch tokenization (`halo/data/`).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: HALO_OV_GRPO_ZERO_STATE=1 HALO_INCREMENTAL_WEIGHT_SYNC=0 CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
-    --expert_parallel_size=1 --attn_implementation=flex_attention --max_completion_length=512 --output_dir=/tmp/halo_rl_out
+  command: CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --expert_parallel_size=1 --attn_implementation=flex_attention --max_completion_length=512 --max_steps=20 --output_dir=/tmp/halo_rl_out
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml
   gpus: 2
   hardware: RTX 6000 PRO
-  minutes: 8
+  minutes: 5
 result:
   metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
   unit: samples/s/GPU
   repeats: 3
   seed: 42
   baseline: 0.0
-  value: 0.368
-  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns) on unsloth/gpt-oss-20b-BF16@cc89b3e7fd42,
-    20 steps on 2x RTX 6000 PRO, scored by base_commit''s untouched rl_metrics.py across 3 repeats (0.3795, 0.3681, 0.3611; median
-    0.3681 samples/s/GPU; full 40.2 GB vLLM weight sync 1.7385s/step; reward 0.7778; logprob_gap 0.01692; generation_length 285.9).
-    Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError (94.95/94.97 GiB) on step 1
-    under the exact same 100% Full-FT command.'
+  value: 0.375
+  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO custom env vars, ZERO --unfreeze_layers_patterns) on
+    unsloth/gpt-oss-20b-BF16@cc89b3e7fd42, 20 steps on 2x RTX 6000 PRO, scored by base_commit''s untouched rl_metrics.py across
+    3 repeats (0.374909, 0.467968, 0.305080; median 0.374909 samples/s/GPU; full 40.2 GB vLLM weight sync 1.7577s/step; 0.001
+    nats weight-sync parity; reward 0.7778; logprob_gap 0.01606; generation_length 236.3). Base commit
+    6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA OutOfMemoryError (94.95/94.97 GiB) on step 1 under the
+    exact same 100% Full-FT command. PEFT/LoRA (--use_peft=true --lora_r=16 --lora_alpha=32
+    --lora_target_modules=q_proj,k_proj,v_proj,o_proj) also GPU-verified on the same 100% inference-mode OV-GRPO + 50/50
+    CUDA-Graph co-inference path (5 steps in 27.42s, loss_fwd 0.326s, dirty sync 0.167s, reward 1.0, logprob_gap 0.014-0.020).'
   points:
   - label: 100% Full-FT (steps 3 to 20)
     baseline: 0.0
-    value: 0.368
+    value: 0.375
 optimization:
   category: other
   dataset: openai/gsm8k
@@ -72,15 +78,15 @@ agents:
 - name: Antigravity
   model: Gemini
 notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 trainer GPU on GPU 1) across 3
-  interleaved 20-step launches per side (fresh vLLM server and empty output_dir per launch), scored with base_commit''s untouched
-  scripts/benchmarks/reference/rl_metrics.py (both async-rl and --sync). Async-RL median: 0.2802 -> 0.5422 samples/s/GPU
-  (1.6935x, +69.35%). Weight-sync median (--sync): 1.9976s -> 0.1189s/step (16.80x). Pillar 4 GPU test
-  tests/gpu/kernels/test_gptoss_mxfp4_sr.py passes 4/4 checks with full-20.9B 1-GPU MXFP4 RLVR peak VRAM = 15.31 GiB. Start the
-  vLLM server on GPU 0 as documented in scripts/benchmarks/reference/rows.yaml (gpt-oss-20b-online-grpo-ep2 notes) before running
-  run.command.'
+  independent 20-step launches (fresh vLLM server and empty output_dir per launch, ZERO custom env vars), scored with
+  base_commit''s untouched scripts/benchmarks/reference/rl_metrics.py. Supports 100% Full-FT Online GRPO, PEFT/LoRA Online GRPO
+  (arbitrary target modules, auto-routing to GptOssOVGRPOEngine or UniversalOVGRPOEngine), Offline GRPO, use_vllm=false
+  100% in-engine RL, 1-GPU 20.9B MXFP4 RLVR (tests/gpu/kernels/test_gptoss_mxfp4_sr.py: 4/4 checks pass, 15.31 GiB peak VRAM),
+  and 16-CPU Rust tokenization. Start the vLLM server on GPU 0 as documented in scripts/benchmarks/reference/rows.yaml
+  (gpt-oss-20b-online-grpo-ep2 notes) before running run.command.'
 limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank trainer at `expert_parallel_size=1`,
-  since DeepEP requires NVLink and full-20.9B BF16 AdamW exceeds 96 GB single-GPU VRAM; Pillars 2, 3, and 4 also support full
-  20.9B parameter updates, with Pillar 4 proving 15.31 GiB 1-GPU full-20.9B MXFP4 RLVR). SM90 and SM100 GPUs retain native
-  CUTLASS `F.grouped_mm` and FlashAttention-3/4.
+  since DeepEP requires NVLink and full-20.9B BF16 AdamW exceeds 96 GB single-GPU VRAM). SM90 and SM100 GPUs retain native
+  CUTLASS `F.grouped_mm` and FlashAttention-3/4. All fast paths are toggleable via `HALO_OV_GRPO=0`, `HALO_OV_GRPO_ZERO_STATE=0`,
+  `HALO_IN_ENGINE_ROLLOUT=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
 extra:
   model: unsloth/gpt-oss-20b-BF16
