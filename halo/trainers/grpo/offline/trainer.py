@@ -359,17 +359,28 @@ class OfflineGRPOTrainer(
     def _can_use_universal_ov_grpo(self, model, inputs: dict) -> bool:
         if not (ov_grpo_inference_mode() and torch.cuda.is_available()):
             return False
-        if self._pp_runner is not None or self._live_min_log_prob is not None:
+        if self._pp_runner is not None:
             return False
         pc = self.parallelism_config
-        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
             return False
         if self.beta != 0.0 and REF_PER_TOKEN_LOGPS_COLUMN not in inputs:
             return False
-        if not all(k in inputs for k in ("prompt_input_ids", "prompt_attention_mask", "completion_input_ids", "completion_attention_mask", "advantage")):
+        if forwards_rows_alone(self.args, pc, getattr(model, "config", None)):
+            return False
+        if not all(
+            k in inputs
+            for k in (
+                "prompt_input_ids",
+                "prompt_attention_mask",
+                "completion_input_ids",
+                "completion_attention_mask",
+                "advantage",
+            )
+        ):
             return False
         unwrapped = self.accelerator.unwrap_model(model)
-        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+        if any(hasattr(p, "to_local") for p in unwrapped.parameters()):
             return False
         return (
             hidden_state_backbone(unwrapped) is not None
@@ -377,19 +388,14 @@ class OfflineGRPOTrainer(
             and unwrapped.get_output_embeddings() is not None
         )
 
-    def training_step(self, model, inputs, num_items_in_batch=None):
-        """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
-        if num_items_in_batch is None and self._pp_runner is None:
-            raise RuntimeError(
-                "OfflineGRPOTrainer received a training micro-batch without its share of the optimizer step's loss "
-                "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
-                "a transformers release that renames or bypasses that hook needs the override moved with it."
-            )
+    def _fast_in_engine_training_step(self, model, inputs, num_items_in_batch=None):
         if isinstance(inputs, dict) and self._can_use_universal_ov_grpo(model, inputs):
             from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
             from halo.trainers.grpo.objective.offline_loss import resolve_loss_divisor  # noqa: PLC0415
 
             model.train()
+            if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
+                self.optimizer.train()
             inputs = self._prepare_inputs(inputs)
             if self._universal_ov_grpo is None:
                 self._universal_ov_grpo = UniversalOVGRPOEngine(self.accelerator.unwrap_model(model))
@@ -402,6 +408,7 @@ class OfflineGRPOTrainer(
                 row_denom = group_sizes * comp_mask.float().sum(dim=1).clamp_min(1.0) * divisor
             else:
                 row_denom = group_sizes * divisor
+            live_min_lp = self._live_min_log_prob
             ov_out = self._universal_ov_grpo.run_microbatch(
                 prompt_ids=inputs["prompt_input_ids"],
                 prompt_mask=inputs["prompt_attention_mask"],
@@ -412,12 +419,22 @@ class OfflineGRPOTrainer(
                 temperature=float(getattr(self, "temperature", 1.0)),
                 beta=float(self.beta),
                 loss_type=str(self.loss_type),
-                pg_formulation=str(self.policy_gradient_formulation),
+                pg_formulation=str(self.args.policy_gradient_formulation),
                 offline_row_denom=row_denom,
+                min_log_prob=live_min_lp,
                 grad_accum_steps=int(getattr(self.args, "gradient_accumulation_steps", 1)),
                 sync_grads=bool(self.accelerator.sync_gradients),
                 lr_zero_state=lr_zero,
+                autocast_ctx=lambda: peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
             )
+            with torch.no_grad():
+                _, sample_values = self._token_objective(
+                    ov_out["logps_2d"],
+                    inputs["advantage"],
+                    inputs.get(REF_PER_TOKEN_LOGPS_COLUMN),
+                    live_min_lp,
+                )
+                self._record_sign_metrics(sample_values, inputs["advantage"], comp_mask)
             return ov_out["loss"]
 
         if self._zero_state_sr is None:
@@ -429,9 +446,19 @@ class OfflineGRPOTrainer(
             lr_zero = float(getattr(self.args, "learning_rate", 1e-6)) / float(grad_accum)
             self._zero_state_sr.begin_step(lr=lr_zero, sync_grads=bool(self.accelerator.sync_gradients))
             try:
-                return super().training_step(model, inputs, num_items_in_batch)
+                return Trainer.training_step(self, model, inputs, num_items_in_batch)
             finally:
                 self._zero_state_sr.end_step()
+        return None
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
+        if num_items_in_batch is None and self._pp_runner is None:
+            raise RuntimeError(
+                "OfflineGRPOTrainer received a training micro-batch without its share of the optimizer step's loss "
+                "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
+                "a transformers release that renames or bypasses that hook needs the override moved with it."
+            )
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):

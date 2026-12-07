@@ -27,6 +27,7 @@ def effective_weight_sync_chunk_bytes(device: torch.device | None) -> int:
             return _COALESCED_CHUNK_MULTIPLIER * PACKED_BUFFER_BYTES
     return WEIGHT_SYNC_CHUNK_BYTES
 
+
 # A block-FP8 weight and its scale are one co-load group of two, found by dtype and name, as the engine re-derives a
 # layer's kernel tensors only once both have landed.
 _FP8_PAIR_GROUP = -1

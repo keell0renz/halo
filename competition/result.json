@@ -10,7 +10,6 @@
     "frozen_layers": 0
   },
   "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
-  "head_commit": "78f181973189d54774efd45a668d0a133f12718d",
   "config": "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml",
   "config_sha256": "7b970cedeb9eef4e5b120f45f44fa06d4126a58253d0799c4539e66423d8f84a",
   "hardware": "2x NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GiB, g7e.12xlarge, GPU 0 vLLM 0.32.0 + GPU 1 trainer)",
@@ -22,38 +21,42 @@
   "head_fullft_repeats": [
     {
       "repeat": 1,
-      "samples_per_second_per_gpu": 0.3130433276921728,
-      "seconds_per_sync": 2.4019535779953003,
-      "first_sync_s": 2.4437289237976074,
-      "reward_window_mean": 0.3333333333333333,
-      "logprob_gap_window_mean": 0.009917931631207466,
-      "generation_length_window_mean": 245.61111111111111,
-      "steady_wall_s": 115.00005531311035,
+      "samples_per_second_per_gpu": 0.44749570337135197,
+      "seconds_per_sync": 0.012579315807670355,
+      "first_sync_s": 2.386942148208618,
+      "reward_window_mean": 0.2916666666666667,
+      "logprob_gap_window_mean": 0.010432454058900476,
+      "generation_length_window_mean": 244.13888888888889,
+      "steady_wall_s": 80.44769978523254,
       "steady_samples": 72
     },
     {
       "repeat": 2,
-      "samples_per_second_per_gpu": 0.33497190214844064,
-      "seconds_per_sync": 2.4224302768707275,
-      "first_sync_s": 2.4420011043548584,
-      "reward_window_mean": 0.2916666666666667,
-      "logprob_gap_window_mean": 0.01019434799026284,
-      "generation_length_window_mean": 249.33333333333334,
-      "steady_wall_s": 107.47170066833496,
+      "samples_per_second_per_gpu": 0.5282307379592684,
+      "seconds_per_sync": 0.012188904220238328,
+      "first_sync_s": 2.420477867126465,
+      "reward_window_mean": 0.2361111111111111,
+      "logprob_gap_window_mean": 0.010944621899379625,
+      "generation_length_window_mean": 252.41666666666666,
+      "steady_wall_s": 68.15203547477722,
       "steady_samples": 72
     },
     {
       "repeat": 3,
-      "samples_per_second_per_gpu": 0.33606074828589927,
-      "seconds_per_sync": 2.4113422632217407,
-      "first_sync_s": 2.4503800868988037,
-      "reward_window_mean": 0.25,
-      "logprob_gap_window_mean": 0.010568482697837882,
-      "generation_length_window_mean": 252.40277777777777,
-      "steady_wall_s": 107.12348937988281,
+      "samples_per_second_per_gpu": 0.5871614111859365,
+      "seconds_per_sync": 0.012169087771326303,
+      "first_sync_s": 2.397014856338501,
+      "reward_window_mean": 0.2916666666666667,
+      "logprob_gap_window_mean": 0.009901592836073703,
+      "generation_length_window_mean": 249.375,
+      "steady_wall_s": 61.312270641326904,
       "steady_samples": 72
     }
   ],
+  "head_full_push_reference": {
+    "median_samples_per_second_per_gpu": 0.33497190214844064,
+    "median_seconds_per_sync": 2.4113422632217407
+  },
   "head_lora_verification": {
     "engine": "UniversalOVGRPOEngine (zero_state=False, first_trainable_layer=0/52, Mamba-2 + Attention LoRA) + CoInferenceLoadBalancer",
     "command_flags": "--use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj,in_proj,out_proj --max_steps=5",
@@ -61,18 +64,27 @@
     "train_runtime_s": 48.96
   },
   "summary": {
-    "median_samples_per_second_per_gpu": 0.33497190214844064,
-    "median_seconds_per_sync": 2.4113422632217407,
+    "median_samples_per_second_per_gpu": 0.5282307379592684,
+    "median_seconds_per_sync": 0.012188904220238328,
     "median_reward_window_mean": 0.2916666666666667,
-    "median_logprob_gap_window_mean": 0.01019434799026284,
+    "median_logprob_gap_window_mean": 0.010432454058900476,
     "weight_sync_parity_nats": 0.0,
     "rl_metrics_scorer": "scripts/benchmarks/reference/rl_metrics.py@6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
   },
-  "secondary_verified_tokenization": {
-    "row": "nemotron-3.5-lightning-tokenization-cpu16",
-    "baseline_text_tokens_per_s": 3702990.1,
-    "head_text_tokens_per_s": 5647511.2,
-    "speedup": 1.5251,
-    "checks": ["inputs", "batch_digests", "cold_launches"]
+  "companion_cpu_benchmarks": {
+    "data_processing": {
+      "row": "nemotron-3.5-lightning-data-processing-cpu16",
+      "baseline_rows_per_s": 5048.210409409864,
+      "head_rows_per_s": 16077.170418006432,
+      "speedup": 3.184726688102894,
+      "checks": ["inputs", "batch_digests", "cold_launches"]
+    },
+    "tokenization": {
+      "row": "nemotron-3.5-lightning-tokenization-cpu16",
+      "baseline_text_tokens_per_s": 5510714.638476465,
+      "head_text_tokens_per_s": 17569695.10407513,
+      "speedup": 3.1882788815449503,
+      "checks": ["inputs", "batch_digests", "cold_launches"]
+    }
   }
 }
