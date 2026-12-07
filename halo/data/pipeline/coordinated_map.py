@@ -29,7 +29,7 @@ from halo.data.pipeline.map_cache_key import (
     transform_cache_name,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
-from halo.data.preprocessed._fast_prep_cpp import pack_bfd_table_fast
+from halo.data.preprocessed.fast_text_pack import pack_bfd_table_fast
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int, fast_text_preparation
 from halo.hardware import available_cpu_count
