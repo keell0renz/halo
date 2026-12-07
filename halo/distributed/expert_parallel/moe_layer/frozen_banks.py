@@ -30,23 +30,6 @@ class EPFrozenBankMixin:
     expert_start: int
     expert_end: int
 
-    def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
-        slots = self.FAMILY.frozen_expert_slots
-        # The frozen loader registers every slot's scales; a bf16 container holds none.
-        if slots[0].scale not in experts._buffers:
-            super()._adopt_expert_params(experts, weights_already_sharded=weights_already_sharded)
-            return
-        banks = build_frozen_banks(
-            experts, slots, self.expert_start, self.expert_end, already_sharded=weights_already_sharded
-        )
-        self._frozen_formats = {name: bank.quant_format for name, bank in banks.items()}
-        self._frozen_bank_grad_callbacks: dict[str, Callable[[torch.Tensor], None]] = {}
-        for name, bank in banks.items():
-            # Not persistent: a bank reloads from the release, and no checkpoint of this layer may carry it.
-            for part, tensor in zip(_FROZEN_PARTS, (bank.data, bank.scales, bank.global_scale), strict=True):
-                if tensor is not None:
-                    self.register_buffer(f"{name}{part}", tensor, persistent=False)
-
     @property
     def has_frozen_banks(self) -> bool:
         return bool(getattr(self, "_frozen_formats", None))
@@ -88,6 +71,23 @@ class EPFrozenBankMixin:
                 f"sync exports. Save the adapters, or train from a bf16 checkpoint without frozen_quantized_experts."
             )
         return super().start_gather_expert_state_dict(**kwargs)
+
+    def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
+        slots = self.FAMILY.frozen_expert_slots
+        # The frozen loader registers every slot's scales; a bf16 container holds none.
+        if slots[0].scale not in experts._buffers:
+            super()._adopt_expert_params(experts, weights_already_sharded=weights_already_sharded)
+            return
+        banks = build_frozen_banks(
+            experts, slots, self.expert_start, self.expert_end, already_sharded=weights_already_sharded
+        )
+        self._frozen_formats = {name: bank.quant_format for name, bank in banks.items()}
+        self._frozen_bank_grad_callbacks: dict[str, Callable[[torch.Tensor], None]] = {}
+        for name, bank in banks.items():
+            # Not persistent: a bank reloads from the release, and no checkpoint of this layer may carry it.
+            for part, tensor in zip(_FROZEN_PARTS, (bank.data, bank.scales, bank.global_scale), strict=True):
+                if tensor is not None:
+                    self.register_buffer(f"{name}{part}", tensor, persistent=False)
 
     @property
     def _stores_fused_glu(self) -> bool:

@@ -22,10 +22,10 @@ from halo.kernels.fused.prompt_lookup import prompt_lookup_draft_batch
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.trainers.grpo.in_engine.universal_generator import (
-    _accepts_kwarg,
-    _normalize_stop_ids,
-    _resolve_pad_token_id,
-    _sample_batch_tokens,
+    resolve_pad_token_id,
+    resolve_stop_ids,
+    sample_batch_tokens,
+    supports_forward_kwarg,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,11 +48,11 @@ class MuseSparkGenerator:
         self.config = getattr(self.base_model, "config", getattr(model, "config", None))
         self.text_cfg = text_config(self.config)
         self.device = next(model.parameters()).device
-        self._pad_token_id = _resolve_pad_token_id(pad_token_id, self.text_cfg or self.config)
+        self._pad_token_id = resolve_pad_token_id(pad_token_id, self.text_cfg or self.config)
         self._ep_group = ep_group
         self._num_draft_tokens = max(0, int(num_draft_tokens))
-        self._supports_logits_to_keep = _accepts_kwarg(self.base_model.forward, "logits_to_keep")
-        self._supports_position_ids = _accepts_kwarg(self.base_model.forward, "position_ids")
+        self._supports_logits_to_keep = supports_forward_kwarg(self.base_model.forward, "logits_to_keep")
+        self._supports_position_ids = supports_forward_kwarg(self.base_model.forward, "position_ids")
         self._last_spec_stats: dict[str, int] = {"verify_calls": 0, "draft_accepted": 0, "tokens_emitted": 0}
 
     @property
@@ -79,7 +79,7 @@ class MuseSparkGenerator:
         if bsz == 0 or max_new_tokens <= 0:
             return {"completion_ids": [[] for _ in range(bsz)], "logprobs": [[] for _ in range(bsz)]}
 
-        stop_set = _normalize_stop_ids(eos_token_ids, self.text_cfg or self.config)
+        stop_set = resolve_stop_ids(eos_token_ids, self.text_cfg or self.config)
         gen_seed = self._agree_seed(seed)
         rng = torch.Generator(device=self.device).manual_seed(gen_seed)
 
@@ -379,7 +379,7 @@ class MuseSparkGenerator:
         is_leader = (not is_dist) or (dist.get_rank() == src_rank)
 
         if is_leader:
-            toks, lps = _sample_batch_tokens(
+            toks, lps = sample_batch_tokens(
                 logits=logits,
                 temperature=temperature,
                 top_p=top_p,

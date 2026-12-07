@@ -34,15 +34,15 @@ from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import (
     has_trainable_nvfp4_banks,
 )
 from halo.trainers.grpo.in_engine.universal_ov_grpo import (
-    _extract_linear_and_lora,
-    _find_final_norm,
-    _restore_gradient_checkpointing,
-    _suspend_gradient_checkpointing,
-    _tensor_data,
-    _to_regular,
-    _ZeroStateHookHandle,
+    ZeroStateHookHandle,
     compute_gpu_boundary_cache_budget,
+    extract_linear_and_lora,
+    find_final_norm,
+    get_raw_tensor_data,
+    resolve_regular_tensors,
+    restore_gradient_checkpointing,
     should_enable_universal_zero_state,
+    suspend_gradient_checkpointing,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ class UniversalSFTEngine:
         if self.lm_head is None:
             raise ValueError(f"{type(self.base_model).__name__} exposes no output embedding (lm_head).")
         self.embed_mod = model.get_input_embeddings()
-        self.final_norm = _find_final_norm(self.layer_backbone)
+        self.final_norm = find_final_norm(self.layer_backbone)
         self.embed_norm = getattr(self.layer_backbone, "embed_norm", None)
 
         if head_transform is not None:
@@ -272,7 +272,7 @@ class UniversalSFTEngine:
         ctx_fn: Any,
     ) -> dict[str, torch.Tensor]:
         """Regime A: 1.0x autograd backbone forward (checkpointing suspended) + 16k-tiled head + 1.0x backward."""
-        saved_gc = _suspend_gradient_checkpointing(self.layer_backbone)
+        saved_gc = suspend_gradient_checkpointing(self.layer_backbone)
         try:
             with torch.enable_grad(), ctx_fn():
                 bump_forward_generation()
@@ -281,7 +281,7 @@ class UniversalSFTEngine:
                     backbone_out.last_hidden_state if hasattr(backbone_out, "last_hidden_state") else backbone_out[0]
                 )  # [B, S_full, D]
         finally:
-            _restore_gradient_checkpointing(saved_gc)
+            restore_gradient_checkpointing(saved_gc)
 
         s_full = int(last_hidden.shape[1])
         lbl_len = int(labels.shape[1])
@@ -361,7 +361,7 @@ class UniversalSFTEngine:
         if m_active > 0:
             for li in range(first_li, self.num_layers):
 
-                def _make_layer_pre_hook(idx: int):
+                def _build_layer_pre_hook(idx: int):
                     def _pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
                         kw_snap = dict(kwargs)
                         if "shared_kv_states" in kw_snap and isinstance(kw_snap["shared_kv_states"], dict):
@@ -384,7 +384,7 @@ class UniversalSFTEngine:
 
                     return _pre_hook
 
-                handles.append(self.layers[li].register_forward_pre_hook(_make_layer_pre_hook(li), with_kwargs=True))
+                handles.append(self.layers[li].register_forward_pre_hook(_build_layer_pre_hook(li), with_kwargs=True))
 
             if self.final_norm is not None:
 
@@ -583,9 +583,9 @@ class UniversalSFTEngine:
                         else src_t
                     )
                     h_in_reg = h_gpu.clone().detach().requires_grad_(True)
-                    rest_args = tuple(_to_regular(a, reg_memo) for a in args_inf[1:])
+                    rest_args = tuple(resolve_regular_tensors(a, reg_memo) for a in args_inf[1:])
                     layer_args: tuple[Any, ...] = (h_in_reg, *rest_args)
-                    layer_kwargs = _to_regular(kwargs_inf, reg_memo)
+                    layer_kwargs = resolve_regular_tensors(kwargs_inf, reg_memo)
                 else:
                     src_t = kwargs_inf["hidden_states"]
                     h_gpu = (
@@ -594,8 +594,8 @@ class UniversalSFTEngine:
                         else src_t
                     )
                     h_in_reg = h_gpu.clone().detach().requires_grad_(True)
-                    layer_args = tuple(_to_regular(a, reg_memo) for a in args_inf)
-                    layer_kwargs = _to_regular(kwargs_inf, reg_memo)
+                    layer_args = tuple(resolve_regular_tensors(a, reg_memo) for a in args_inf)
+                    layer_kwargs = resolve_regular_tensors(kwargs_inf, reg_memo)
                     layer_kwargs["hidden_states"] = h_in_reg
 
                 skv_tracked: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -620,7 +620,7 @@ class UniversalSFTEngine:
                     if (self._zero_state and self._nvfp4_sr is not None)
                     else None
                 )
-                saved_gc = _suspend_gradient_checkpointing(layer_mod) if tok_count < 16384 else []
+                saved_gc = suspend_gradient_checkpointing(layer_mod) if tok_count < 16384 else []
                 try:
                     with torch.enable_grad(), ctx_fn():
                         bump_forward_generation()
@@ -649,7 +649,7 @@ class UniversalSFTEngine:
                 finally:
                     if nvfp4_cleanup is not None:
                         nvfp4_cleanup()
-                    _restore_gradient_checkpointing(saved_gc)
+                    restore_gradient_checkpointing(saved_gc)
                     for hh in layer_hooks:
                         hh.remove()
                     del layer_args, layer_kwargs, h_in_reg, skv_tracked, local_skv
@@ -711,15 +711,15 @@ class UniversalSFTEngine:
         """Exact 16k-vocab-tiled ``HeadTransform`` CE, ``argmax`` accuracy, Shannon entropy, and ``lm_head`` VJP."""
         m_act, hidden_d = h_active.shape
         device = h_active.device
-        base_w, base_b, lm_lora = _extract_linear_and_lora(self.lm_head)
+        base_w, base_b, lm_lora = extract_linear_and_lora(self.lm_head)
         compute_lm_w = bool(base_w.requires_grad)
         compute_lm_b = bool(base_b is not None and base_b.requires_grad)
         compute_lm_lora = bool(lm_lora is not None and (lm_lora[0].requires_grad or lm_lora[1].requires_grad))
 
         with torch.inference_mode():
             h_scaled = self.head_transform.scale_hidden(h_active)  # [M, D]
-            w_raw = _tensor_data(base_w)
-            b_raw = _tensor_data(base_b) if base_b is not None else None
+            w_raw = get_raw_tensor_data(base_w)
+            b_raw = get_raw_tensor_data(base_b) if base_b is not None else None
             w_kept, b_kept = self.head_transform.kept_rows(w_raw, b_raw)
             vocab_n = int(w_kept.shape[0])
 
@@ -932,7 +932,7 @@ class UniversalSFTEngine:
             det_idx = self._param_index_map.get(id(param), p_idx)
             param._halo_zero_state_hooked = True  # type: ignore[attr-defined]
 
-            def _make_hook(idx: int, _ep_info: tuple[Any, int] | None = ep_info):
+            def _build_hook(idx: int, _ep_info: tuple[Any, int] | None = ep_info):
                 def _on_grad(p: nn.Parameter) -> None:
                     g = p.grad
                     if g is None:
@@ -961,8 +961,8 @@ class UniversalSFTEngine:
 
                 return _on_grad
 
-            raw_handle = param.register_post_accumulate_grad_hook(_make_hook(det_idx))
-            hooks.append(_ZeroStateHookHandle(param, raw_handle))
+            raw_handle = param.register_post_accumulate_grad_hook(_build_hook(det_idx))
+            hooks.append(ZeroStateHookHandle(param, raw_handle))
         return hooks
 
 

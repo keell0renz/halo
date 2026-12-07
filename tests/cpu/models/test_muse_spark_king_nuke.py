@@ -19,7 +19,7 @@ from peft import get_peft_model
 from transformers import AutoConfig, MuseSparkForConditionalGeneration
 
 from halo.configs.script_arguments import ModelArguments
-from halo.data.preprocessed import _fast_prep_cpp
+from halo.data.preprocessed import fast_text_pack
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import DeepEPBackend
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
@@ -505,7 +505,6 @@ def _gloo_ep2_worker(rank: int, world_size: int, port: int, release_dir: str, re
         dist.destroy_process_group()
 
 
-@pytest.mark.cpu
 def test_ep2_gloo_muse_spark_king_nuke_end_to_end():
     """Full EP=2 Gloo test covering Pillars 1-5: mixed NVFP4/BF16 loader parity, capacity preflight,
     lockstep MuseSparkGenerator + PromptLookup losslessness, LoRA (attn+expert), and Full-Param Factored-RMS SR."""
@@ -527,7 +526,6 @@ def test_ep2_gloo_muse_spark_king_nuke_end_to_end():
         assert res["ok"], res
 
 
-@pytest.mark.cpu
 def test_fused_ops_prompt_lookup_and_factored_nvfp4_sr_math():
     """Unit checks for Muse Spark fused ops parity, PromptLookup exact match, and 0.15 GiB/GPU Factored-RMS budget."""
     torch.manual_seed(0)
@@ -581,16 +579,15 @@ def test_fused_ops_prompt_lookup_and_factored_nvfp4_sr_math():
     assert int((packed != 0).sum().item()) > 0 and fstate.step == 1
 
 
-@pytest.mark.cpu
 def test_wave_a_regression_guard():
     """Verify Wave-A Muse-Glimmer-30B and C++17 data-processing/tokenization paths stay intact."""
     assert "MuseGlimmerForConditionalGeneration" in MuseHeadTransform.HF_MODULE_NAMES
     assert "MuseSparkForConditionalGeneration" in MuseHeadTransform.HF_MODULE_NAMES
-    assert callable(_fast_prep_cpp.try_build_verified_gigatoken)
-    assert callable(_fast_prep_cpp.get_fast_prep_lib)
+    assert callable(fast_text_pack.find_verified_gigatoken)
+    assert callable(fast_text_pack.get_fast_prep_lib)
     repo_root = Path(__file__).resolve().parents[3]
     tok_src = (repo_root / "halo" / "data" / "preprocessed" / "tokenization.py").read_text()
-    assert "try_build_verified_gigatoken" in tok_src
+    assert "find_verified_gigatoken" in tok_src
     wp_src = (repo_root / "halo" / "trainers" / "grpo" / "rollout" / "weight_push.py").read_text()
     assert "def sync_trainer_weights" in wp_src
     assert planned_device_bytes(torch.nn.Module(), {}, torch.bfloat16, set()) == 0

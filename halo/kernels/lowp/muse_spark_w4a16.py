@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
+from importlib import util as _import_util
 from pathlib import Path
 from typing import Any
 
@@ -52,8 +53,6 @@ def compile_muse_spark_w4a16() -> Any:
     _compile_attempted = True
     if not _CSRC_PATH.is_file():
         return None
-    from importlib import util as _import_util  # noqa: PLC0415
-
     from torch.utils.cpp_extension import load  # noqa: PLC0415
 
     major, minor = torch.cuda.get_device_capability()

@@ -138,7 +138,7 @@ class NVFP4FactoredSRController:
                 order = self._bank_order[key]
                 loop_buf: list[torch.Tensor | None] = [None]
 
-                def _make_cb(
+                def _build_grad_callback(
                     _mod: EPMoELayerBase = mod,
                     _name: str = name,
                     _state: FactoredRMSState = state,
@@ -175,7 +175,7 @@ class NVFP4FactoredSRController:
 
                     return _on_grad
 
-                mod.set_frozen_bank_grad_callback(name, _make_cb())
+                mod.set_frozen_bank_grad_callback(name, _build_grad_callback())
 
         def _finalize_and_clear() -> None:
             for mod, name, grad_enk in pending_loop_grads:
