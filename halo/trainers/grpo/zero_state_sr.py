@@ -13,6 +13,7 @@ import torch.nn as nn
 
 from halo.env import env_flag
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import has_trainable_nvfp4_banks
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +24,9 @@ def ov_grpo_zero_state() -> bool:
 
 
 def should_enable_zero_state_sr(model: nn.Module) -> bool:
-    """Return True when explicitly requested or when Full-FT (>=10B trainable BF16 params) would OOM AdamW on <=120 GiB GPU."""
-    if ov_grpo_zero_state():
+    """Return True when explicitly requested, training full-parameter NVFP4 banks, or when Full-FT (>=10B trainable
+    BF16 params) would OOM AdamW on <=120 GiB GPU."""
+    if ov_grpo_zero_state() or has_trainable_nvfp4_banks(model):
         return True
     if not torch.cuda.is_available():
         return False

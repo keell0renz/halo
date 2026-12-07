@@ -6,6 +6,7 @@ stochastic rounding formulations.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -330,26 +331,90 @@ def batched_sr_mxfp8_rms_step_(
     _batched_mxfp8_sr_fallback_(u8_data, u8_scales, g_f32, rms_per_e, lr_step, seed, eps)
 
 
+@dataclass
+class FactoredRMSState:
+    """Adafactor-style row/col FP32 second-moment EMA (``r_ema [E, N]`` + ``c_ema [E, K]`` = 0.15 GiB/GPU on 822B EP8)."""
+
+    r_ema: torch.Tensor
+    c_ema: torch.Tensor
+    step: int = 0
+    beta2: float = 0.99
+
+    @classmethod
+    def zeros(
+        cls, num_experts: int, n_rows: int, k_cols: int, *, device: torch.device, beta2: float = 0.99
+    ) -> FactoredRMSState:
+        return cls(
+            r_ema=torch.zeros((num_experts, n_rows), device=device, dtype=torch.float32),
+            c_ema=torch.zeros((num_experts, k_cols), device=device, dtype=torch.float32),
+            step=0,
+            beta2=beta2,
+        )
+
+    @torch.no_grad()
+    def update_and_inv_sqrt(self, grad: torch.Tensor, eps: float = 1e-12) -> tuple[torch.Tensor, torch.Tensor]:
+        """Update row/col EMAs from ``grad [E, N, K]`` in 4-expert L2-friendly slices (0.5 GiB vs 8.0 GiB transient)."""
+        num_e, n_rows, k_cols = grad.shape
+        row_ms = torch.empty((num_e, n_rows), device=grad.device, dtype=torch.float32)
+        col_ms = torch.zeros((num_e, k_cols), device=grad.device, dtype=torch.float32)
+        chunk = 4
+        for e0 in range(0, num_e, chunk):
+            e1 = min(num_e, e0 + chunk)
+            g_sq = grad[e0:e1].float().square()
+            row_ms[e0:e1] = g_sq.mean(dim=-1)
+            col_ms[e0:e1] = g_sq.mean(dim=-2)
+        self.step += 1
+        if self.step == 1:
+            self.r_ema.copy_(row_ms)
+            self.c_ema.copy_(col_ms)
+        else:
+            alpha = 1.0 - self.beta2
+            self.r_ema.lerp_(row_ms, alpha)
+            self.c_ema.lerp_(col_ms, alpha)
+        r_mean = self.r_ema.mean(dim=-1, keepdim=True).clamp_min(eps)
+        r_norm = self.r_ema / r_mean
+        inv_r_sqrt = torch.rsqrt(r_norm.clamp_min(eps))
+        inv_c_sqrt = torch.rsqrt(self.c_ema.clamp_min(eps))
+        return inv_r_sqrt.contiguous(), inv_c_sqrt.contiguous()
+
+
 @torch.no_grad()
 def batched_sr_nvfp4_rms_step_(
     packed_u8: torch.Tensor,  # [E, N, K // 2] uint8 packed E2M1 nibbles (modified in-place)
-    scales_f8: torch.Tensor,  # [E, N, K // 16] float8_e4m3fn or uint8 (read-only)
-    global_scale: torch.Tensor,  # [E] float32 per-expert outer scale (read-only)
+    scales_f8: torch.Tensor,  # [E, N, K // 16] float8_e4m3fn or uint8 (modified in-place on overflow)
+    global_scale: torch.Tensor,  # [E] or [E, G] float32 per-expert/group outer scale (read-only)
     grad: torch.Tensor,  # [E, N, K] bf16 or fp32
     lr_step: float,
     seed: int,
     eps: float = 1e-20,
+    *,
+    factored_state: FactoredRMSState | None = None,
 ) -> None:
-    """Zero-sync batched 3D sub-ULP Philox stochastic rounding over all ``E`` NVFP4 experts in one launch."""
+    """Zero-sync batched 3D sub-ULP Philox stochastic rounding over all ``E`` NVFP4 experts (``[E]`` or ``[E, G]``
+    global scales) with optional Factored row/col RMS preconditioning and dynamic E4M3 block-scale overflow bumps."""
     if lr_step == 0.0 or packed_u8.numel() == 0:
         return
     num_e, n_rows, half_k = packed_u8.shape
     k_cols = half_k * 2
-    g_f32 = grad.float()
-    rms_per_e = g_f32.reshape(num_e, -1).square().mean(dim=1).sqrt()  # [E] on GPU
 
     scales_e4m3 = scales_f8.view(torch.float8_e4m3fn)
     gscale_f32 = global_scale.float().contiguous()
+    scale_groups = gscale_f32.shape[1] if gscale_f32.dim() == 2 else 1
+    rows_per_scale = n_rows // scale_groups
+
+    if factored_state is not None:
+        inv_r_sqrt, inv_c_sqrt = factored_state.update_and_inv_sqrt(grad, eps=max(eps, 1e-12))
+        rms_per_e = torch.ones((num_e,), device=packed_u8.device, dtype=torch.float32)
+        use_factored = True
+    else:
+        rms_chunks = [
+            grad[e0 : min(num_e, e0 + 4)].float().reshape(min(num_e, e0 + 4) - e0, -1).square().mean(dim=1).sqrt()
+            for e0 in range(0, num_e, 4)
+        ]
+        rms_per_e = torch.cat(rms_chunks, dim=0)
+        inv_r_sqrt = rms_per_e
+        inv_c_sqrt = rms_per_e
+        use_factored = False
 
     if (
         HAS_TRITON
@@ -359,22 +424,40 @@ def batched_sr_nvfp4_rms_step_(
         and grad.is_contiguous()
     ):
         k_blocks = k_cols // 16
-        total_blocks = num_e * n_rows * k_blocks
-        _batched_nvfp4_sr_kernel[(total_blocks,)](
+        blks_per_prog = 16 if k_blocks >= 16 else max(1, triton.next_power_of_2(k_blocks))
+        grid = (num_e * n_rows, triton.cdiv(k_blocks, blks_per_prog))
+        _batched_nvfp4_sr_kernel[grid](
             packed_u8,
             scales_e4m3.view(torch.uint8),
             gscale_f32,
             grad,
             rms_per_e,
+            inv_r_sqrt,
+            inv_c_sqrt,
             float(lr_step),
             float(eps),
             int(seed) & 0x7FFFFFFF,
-            n_rows * k_blocks,
+            n_rows,
+            k_blocks,
+            rows_per_scale,
+            USE_FACTORED=use_factored,
+            BLOCKS_PER_PROG=blks_per_prog,
         )
         torch.autograd.graph.increment_version(packed_u8)
         return
 
-    _batched_nvfp4_sr_fallback_(packed_u8, scales_e4m3, gscale_f32, g_f32, rms_per_e, lr_step, seed, eps)
+    _batched_nvfp4_sr_fallback_(
+        packed_u8,
+        scales_e4m3,
+        gscale_f32,
+        grad.float(),
+        rms_per_e,
+        lr_step,
+        seed,
+        eps,
+        inv_r_sqrt=inv_r_sqrt if use_factored else None,
+        inv_c_sqrt=inv_c_sqrt if use_factored else None,
+    )
 
 
 def warm_stochastic_rounding_kernels() -> None:
@@ -407,6 +490,9 @@ def warm_stochastic_rounding_kernels() -> None:
     s_nv = torch.zeros((2, 4, 2), device=dev, dtype=torch.uint8).view(torch.float8_e4m3fn)
     gs_nv = torch.ones((2,), device=dev, dtype=torch.float32)
     batched_sr_nvfp4_rms_step_(d_nv, s_nv, gs_nv, g_mx, 1e-4, 1)
+    gs_nv2 = torch.ones((2, 2), device=dev, dtype=torch.float32)
+    f_state = FactoredRMSState.zeros(2, 4, 32, device=dev)
+    batched_sr_nvfp4_rms_step_(d_nv, s_nv, gs_nv2, g_mx, 1e-4, 2, factored_state=f_state)
 
 
 # --- internal ---
@@ -657,54 +743,98 @@ if HAS_TRITON:
         out_byte = (q_lo | (q_hi << 4)).to(tl.uint8)
         tl.store(PackedU8_ptr + byte_offs, out_byte)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["n_rows", "k_blocks", "rows_per_scale"])
     def _batched_nvfp4_sr_kernel(
         PackedU8_ptr,
         ScalesU8_ptr,
         GlobalScale_ptr,
         Grad_ptr,
         RMS_ptr,
+        InvR_ptr,
+        InvC_ptr,
         lr_step,
         eps,
         seed,
-        blocks_per_expert,
+        n_rows,
+        k_blocks,
+        rows_per_scale,
+        USE_FACTORED: tl.constexpr,
+        BLOCKS_PER_PROG: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        e_idx = pid // blocks_per_expert
-        rms = tl.load(RMS_ptr + e_idx).to(tl.float32)
-        if rms <= eps:
+        # 2D-vectorized [BLOCKS_PER_PROG, 8] bytes/program with int64 indexing (safe above 2B elements on EP=4 B300).
+        row_global = tl.program_id(0).to(tl.int64)
+        blk_base = tl.program_id(1).to(tl.int64) * BLOCKS_PER_PROG
+        e_idx = row_global // n_rows
+        if not USE_FACTORED:
+            rms = tl.load(RMS_ptr + e_idx).to(tl.float32)
+            if rms <= eps:
+                return
+        else:
+            rms = 1.0
+
+        g_idx = row_global // rows_per_scale
+        g_scale = tl.load(GlobalScale_ptr + g_idx).to(tl.float32)
+        if g_scale <= 1e-30:
             return
 
-        scale_u8 = tl.load(ScalesU8_ptr + pid).to(tl.uint32)
-        local_scale = _decode_e4m3_byte(scale_u8)
-        g_scale = tl.load(GlobalScale_ptr + e_idx).to(tl.float32)
-        eff_scale = local_scale * g_scale
-        if eff_scale <= 1e-30:
-            return
+        blk_offs = blk_base + tl.arange(0, BLOCKS_PER_PROG).to(tl.int64)  # [BPP]
+        blk_mask = blk_offs < k_blocks
+        scale_pids = row_global * k_blocks + blk_offs  # [BPP]
+        scale_u8 = tl.load(ScalesU8_ptr + scale_pids, mask=blk_mask, other=0).to(tl.uint32)
+        local_scale = _decode_e4m3_byte(scale_u8)  # [BPP]
+        eff_scale = local_scale * g_scale  # [BPP]
 
-        byte_lanes = tl.arange(0, 8)
-        byte_offs = pid * 8 + byte_lanes
-        packed = tl.load(PackedU8_ptr + byte_offs).to(tl.uint32)
+        byte_lanes = tl.arange(0, 8).to(tl.int64)  # [8]
+        byte_offs = scale_pids[:, None] * 8 + byte_lanes[None, :]  # [BPP, 8]
+        mask_2d = blk_mask[:, None]
+        packed = tl.load(PackedU8_ptr + byte_offs, mask=mask_2d, other=0).to(tl.uint32)
 
-        w_even = _decode_e2m1_nibble(packed & 0xF)
-        w_odd = _decode_e2m1_nibble((packed >> 4) & 0xF)
+        w_even = _decode_e2m1_nibble(packed & 0xF) * eff_scale[:, None]
+        w_odd = _decode_e2m1_nibble((packed >> 4) & 0xF) * eff_scale[:, None]
 
-        grad_even_offs = pid * 16 + byte_lanes * 2
+        grad_even_offs = scale_pids[:, None] * 16 + byte_lanes[None, :] * 2
         grad_odd_offs = grad_even_offs + 1
-        g_even = tl.load(Grad_ptr + grad_even_offs).to(tl.float32)
-        g_odd = tl.load(Grad_ptr + grad_odd_offs).to(tl.float32)
+        g_even = tl.load(Grad_ptr + grad_even_offs, mask=mask_2d, other=0.0).to(tl.float32)
+        g_odd = tl.load(Grad_ptr + grad_odd_offs, mask=mask_2d, other=0.0).to(tl.float32)
 
-        step_mult = lr_step / (rms * eff_scale)
-        new_even = w_even - step_mult * g_even
-        new_odd = w_odd - step_mult * g_odd
+        if USE_FACTORED:
+            inv_r = tl.load(InvR_ptr + row_global).to(tl.float32)
+            col_even = blk_offs[:, None] * 16 + byte_lanes[None, :] * 2
+            col_odd = col_even + 1
+            k_cols = k_blocks.to(tl.int64) * 16
+            inv_c_even = tl.load(InvC_ptr + e_idx * k_cols + col_even, mask=mask_2d, other=1.0).to(tl.float32)
+            inv_c_odd = tl.load(InvC_ptr + e_idx * k_cols + col_odd, mask=mask_2d, other=1.0).to(tl.float32)
+            d_even = tl.minimum(tl.maximum(g_even * inv_r * inv_c_even, -2.0), 2.0) * lr_step
+            d_odd = tl.minimum(tl.maximum(g_odd * inv_r * inv_c_odd, -2.0), 2.0) * lr_step
+        else:
+            d_even = tl.minimum(tl.maximum(g_even / rms, -2.0), 2.0) * lr_step
+            d_odd = tl.minimum(tl.maximum(g_odd / rms, -2.0), 2.0) * lr_step
 
-        u_even = tl.rand(seed, grad_even_offs)
-        u_odd = tl.rand(seed ^ 0x5A5A5A5A, grad_odd_offs)
+        t_even = w_even - d_even
+        t_odd = w_odd - d_odd
+
+        b_max = tl.maximum(tl.max(tl.abs(t_even), axis=1), tl.max(tl.abs(t_odd), axis=1))  # [BPP]
+        need_bump = blk_mask & ((b_max > (6.0 * eff_scale)) | ((eff_scale <= 1e-30) & (b_max > 0.0)))
+        target_local = tl.minimum(tl.maximum(b_max / (6.0 * g_scale), 2.0**-9), 448.0)
+        new_s_f8 = target_local.to(tl.float8e4nv)
+        tl.store(ScalesU8_ptr + scale_pids, new_s_f8.to(tl.uint8, bitcast=True), mask=need_bump)
+        eff_scale = tl.where(need_bump, new_s_f8.to(tl.float32) * g_scale, eff_scale)
+
+        safe_scale = tl.where(eff_scale > 1e-30, eff_scale, 1.0)
+        valid_2d = mask_2d & (eff_scale[:, None] > 1e-30)
+        new_even = t_even / safe_scale[:, None]
+        new_odd = t_odd / safe_scale[:, None]
+
+        # Mix int32 Philox counters cleanly without int32 overflow.
+        rng_key_e = (grad_even_offs & 0x7FFFFFFF).to(tl.int32) ^ ((grad_even_offs >> 31).to(tl.int32) * 0x45D9F3B)
+        rng_key_o = (grad_odd_offs & 0x7FFFFFFF).to(tl.int32) ^ ((grad_odd_offs >> 31).to(tl.int32) * 0x45D9F3B)
+        u_even = tl.rand(seed, rng_key_e)
+        u_odd = tl.rand(seed ^ 0x5A5A5A5A, rng_key_o)
 
         q_lo = _encode_e2m1_sr(new_even, u_even)
         q_hi = _encode_e2m1_sr(new_odd, u_odd)
         out_byte = (q_lo | (q_hi << 4)).to(tl.uint8)
-        tl.store(PackedU8_ptr + byte_offs, out_byte)
+        tl.store(PackedU8_ptr + byte_offs, out_byte, mask=valid_2d)
 
 
 def _bf16_apply_precomputed_rms_fallback_(
@@ -878,18 +1008,31 @@ def _batched_nvfp4_sr_fallback_(
     lr_step: float,
     seed: int,
     eps: float,
+    *,
+    inv_r_sqrt: torch.Tensor | None = None,
+    inv_c_sqrt: torch.Tensor | None = None,
 ) -> None:
     num_e, n_rows, half_k = packed_u8.shape
     k_cols = half_k * 2
     k_blocks = k_cols // 16
+    scale_groups = gscale_f32.shape[1] if gscale_f32.dim() == 2 else 1
+    rows_per_scale = n_rows // scale_groups
     grid = torch.tensor(_FP4_GRID_VALUES, device=packed_u8.device, dtype=torch.float32)
     gen = torch.Generator(device=packed_u8.device).manual_seed(int(seed) & 0x7FFFFFFF)
 
     for e_idx in range(num_e):
-        rms_v = float(rms_per_e[e_idx].item())
-        if rms_v <= eps:
-            continue
-        eff_scale = scales_e4m3[e_idx].float() * float(gscale_f32[e_idx].item())  # [N, K//16]
+        if inv_r_sqrt is None:
+            rms_v = float(rms_per_e[e_idx].item())
+            if rms_v <= eps:
+                continue
+        else:
+            rms_v = 1.0
+        g_row = (
+            gscale_f32[e_idx].reshape(-1, 1).repeat_interleave(rows_per_scale, dim=0)
+            if gscale_f32.dim() == 2
+            else torch.full((n_rows, 1), float(gscale_f32[e_idx].item()), device=packed_u8.device, dtype=torch.float32)
+        )  # [N, 1]
+        eff_scale = scales_e4m3[e_idx].float() * g_row  # [N, K//16]
         raw = packed_u8[e_idx]
         nib_lo = (raw & 0xF).to(torch.long)
         nib_hi = ((raw >> 4) & 0xF).to(torch.long)
@@ -899,10 +1042,28 @@ def _batched_nvfp4_sr_fallback_(
             return sgn * grid[nib & 7]
 
         w_full = torch.stack([_dec(nib_lo), _dec(nib_hi)], dim=-1).view(n_rows, k_blocks, 16)
-        g_cur = grad_f32[e_idx].view(n_rows, k_blocks, 16)
+        w_real = w_full * eff_scale.unsqueeze(-1)
+        g_cur = grad_f32[e_idx]  # [N, K]
+        if inv_r_sqrt is not None and inv_c_sqrt is not None:
+            delta = (g_cur * inv_r_sqrt[e_idx].unsqueeze(-1) * inv_c_sqrt[e_idx].unsqueeze(0)).clamp(
+                -2.0, 2.0
+            ) * lr_step
+        else:
+            delta = (g_cur / rms_v).clamp(-2.0, 2.0) * lr_step
+        t_cur = w_real - delta.view(n_rows, k_blocks, 16)
+
+        b_max = t_cur.abs().amax(dim=-1)  # [N, K//16]
+        valid_g = g_row > 1e-30
+        need_bump = valid_g & ((b_max > (6.0 * eff_scale)) | ((eff_scale <= 1e-30) & (b_max > 0.0)))
+        if bool(need_bump.any().item()):
+            safe_g = g_row.clamp_min(1e-30)
+            target_local = (b_max / (6.0 * safe_g)).clamp(min=2.0**-9, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+            scales_e4m3[e_idx].copy_(torch.where(need_bump, target_local, scales_e4m3[e_idx]))
+            eff_scale = scales_e4m3[e_idx].float() * g_row
+
         valid_s = eff_scale.unsqueeze(-1) > 1e-30
         safe_s = eff_scale.unsqueeze(-1).clamp_min(1e-30)
-        w_upd = torch.where(valid_s, w_full - (lr_step / rms_v) * (g_cur / safe_s), w_full).view(n_rows, k_cols)
+        w_upd = torch.where(valid_s, t_cur / safe_s, w_full).view(n_rows, k_cols)
 
         sgn_bit = torch.where(w_upd < 0.0, 8, 0)
         ax = w_upd.abs().clamp(max=6.0)

@@ -34,7 +34,8 @@ def _nvfp4_bank_kernel(
     data_ptr, scales_ptr, global_ptr, out_ptr, rows_per_expert, K: tl.constexpr, BLOCK_K: tl.constexpr
 ):
     """Row ``row`` of ``[E * N, K]``, columns ``[col0, col0 + BLOCK_K)``: low nibble first, a fp8 scale per 16
-    elements times the expert's fp32 global scale, as eager multiplies them."""
+    elements times the fp32 global scale of the row's group (``rows_per_expert`` rows per global-scale entry,
+    ``N // G`` for ``[E, G]`` contiguous), as eager multiplies them."""
     row = tl.program_id(0).to(tl.int64)
     col0 = tl.program_id(1) * BLOCK_K
     packed = tl.load(data_ptr + row * (K // 2) + col0 // 2 + tl.arange(0, BLOCK_K // 2)).to(tl.int32)
@@ -68,8 +69,8 @@ def dequantize_bank_triton(
     data: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor | None, quant_format: str
 ) -> torch.Tensor:
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
-    ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. Raises off
-    :func:`supports_fused_dequant`."""
+    ``scales`` (one per block along ``K``); NVFP4 takes its ``global_scale``, ``[E]`` or ``[E, G]`` over ``G`` equal
+    row groups. Raises off :func:`supports_fused_dequant`."""
     num_experts, rows_per_expert = data.shape[:2]
     in_features = data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if not supports_fused_dequant(data, in_features):
@@ -80,12 +81,13 @@ def dequantize_bank_triton(
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
     grid = (num_experts * rows_per_expert, in_features // FUSED_DEQUANT_BLOCK)
     if quant_format == "nvfp4":
+        scale_groups = global_scale.shape[1] if global_scale.dim() == 2 else 1
         _nvfp4_bank_kernel[grid](
             data.contiguous(),
             scales.contiguous(),
             global_scale.float().contiguous(),
             out,
-            rows_per_expert,
+            rows_per_expert // scale_groups,
             K=in_features,
             BLOCK_K=FUSED_DEQUANT_BLOCK,
         )

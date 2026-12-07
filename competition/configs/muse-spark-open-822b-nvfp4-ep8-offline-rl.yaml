@@ -1,0 +1,55 @@
+# Muse Spark Open 822B (unsloth/Muse-Spark-Open-816B-A42B-NVFP4) — EP=8 Offline GRPO on 1x 8x H200 (141 GiB/GPU).
+# Supports both PEFT/LoRA (text attention + native expert LoRA, default) and 100% Full-822B Factored-RMS NVFP4 SR (--use_peft=false).
+# Launch: torchrun --nproc_per_node=8 scripts/training/grpo/offline.py competition/configs/muse-spark-open-822b-nvfp4-ep8-offline-rl.yaml --dataset <offline_grpo.jsonl>
+
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
+model_revision: fc6908f53c6882d4ec48fca5ba144e41d21e1f92
+moe_balancing: none
+
+# --- Parallelism & NVFP4 Banks ---
+expert_parallel_size: 8
+frozen_quantized_experts: true
+fp32_router: true
+
+# --- LoRA (override with --use_peft=false for 100% Full-822B Factored-RMS NVFP4 SR) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules:
+- self_attn.q_proj
+- self_attn.k_proj
+- self_attn.v_proj
+- self_attn.o_proj
+- self_attn.gate_proj
+- gate_up_proj
+- down_proj
+
+# --- Offline GRPO ---
+dataset:
+- path/to/gsm8k_muse_spark_offline_grpo.jsonl
+test_size: 0.05
+loss_type: dapo
+initial_min_log_prob: -0.5
+use_chunked_grpo_logprobs: true
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+max_steps: 10
+learning_rate: 2.0e-05
+lr_scheduler_type: constant
+max_prompt_length: 512
+max_completion_length: 1024
+
+# --- Logging & Output ---
+output_dir: checkpoints/muse-spark-open-822b-nvfp4-ep8-offline-rl
+save_strategy: "no"
+eval_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: [tensorboard]
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- Chat template ---
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true

@@ -7,10 +7,10 @@ from halo.config_validation import ValidatedConfig, present, require_int
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
-from halo.env import env_str
+from halo.env import env_str, muse_full_nvfp4_sr_enabled
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
-from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES
+from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
 
 
 @dataclass
@@ -362,17 +362,16 @@ def _declared_forward_budget(trainer_cls, training_config, row_sources: tuple) -
 
 
 def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None:
-    """``frozen_quantized_experts`` trains a PEFT adapter, with or without expert adapters beside it: no save exports
-    the frozen banks, so a full fine-tune over them would fail at its first checkpoint, and expert adapters alone are
-    served by no engine and merged into no packed expert. Runs before ``split_expert_lora_targets`` peels the
-    expert targets."""
+    """``frozen_quantized_experts`` trains either PEFT/LoRA adapters (attention and/or native expert LoRA) or
+    100% full-parameter Factored-RMS NVFP4 stochastic rounding when ``HALO_MUSE_FULL_NVFP4_SR`` is active."""
     if not dist_args.frozen_quantized_experts:
         return
     if not getattr(model_config, "use_peft", False):
+        if muse_full_nvfp4_sr_enabled():
+            return
         raise ValueError(
-            "frozen_quantized_experts needs use_peft: true with LoRA targets: the frozen expert banks are exported by "
-            "no save, so a full fine-tune over them fails at its first checkpoint, while an adapter run saves its "
-            "adapters alone."
+            "frozen_quantized_experts needs use_peft: true with LoRA targets (or HALO_MUSE_FULL_NVFP4_SR=1 for "
+            "full-parameter NVFP4 stochastic rounding)."
         )
     targets = model_config.lora_target_modules
     if targets is not None and all(
@@ -380,10 +379,9 @@ def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None
     ):
         raise ValueError(
             "frozen_quantized_experts needs a LoRA target outside the routed experts, and lora_target_modules "
-            f"{targets!r} names none: expert targets train as native expert adapters with no PEFT model beside them, "
-            "which adapter sync and the export-engine-adapter tool serve only beside an attention adapter, and no "
-            "merge folds a delta into the packed experts. Add an attention target, such as the linear inside o_proj: "
-            f"lora_target_modules: [{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']}, gate_up_proj, down_proj]."
+            f"{targets!r} names none: add an attention target beside the expert targets, e.g. "
+            f"{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']} on Inkling 2 or '{MUSE_SPARK_ATTENTION_TARGETS}' on Muse "
+            "Spark."
         )
 
 

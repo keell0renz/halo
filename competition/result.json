@@ -1,80 +1,153 @@
 {
   "track": "opt-meta",
   "model": {
-    "id": "meta-models/Muse-Glimmer-30B",
-    "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7",
-    "params_total": 29776626688,
-    "params_trainable": 29776626688,
+    "id": "unsloth/Muse-Spark-Open-816B-A42B-NVFP4",
+    "revision": "fc6908f53c6882d4ec48fca5ba144e41d21e1f92",
+    "params_total_approx": 822000000000,
+    "params_active_approx": 42000000000,
     "trainable_pct": 100.0,
-    "frozen_layers": 0
+    "nvfp4_moe_layers": 60,
+    "bf16_moe_layers": 2
   },
   "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
-  "config": "scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml",
-  "config_sha256": "f9e72975f43886af9714ae33b71b67a2a72c0fb7465403f8a0fdc9f650e5bd5f",
-  "hardware": "2x NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GiB, g7e.12xlarge, GPU 0 vLLM 0.32.0 + GPU 1 trainer)",
-  "command": "CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --max_completion_length=256 --max_steps=20 --output_dir=/tmp/halo_rl_out",
-  "base_oom_proof": {
-    "exit_code": 1,
-    "error": "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 254.00 MiB. GPU 0 has a total capacity of 94.97 GiB of which 186.38 MiB is free. Including non-PyTorch memory, this process has 94.78 GiB memory in use.",
-    "stock_rows_yaml_note": "Stock Halo rows.yaml recorded 191.7 GiB per trainer GPU across 2x B300 trainer GPUs (more than a B200 has)."
+  "config": "competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml",
+  "config_sha256": "10a837c7ffd6567b1248ce537a17912da1cf9e55abe7448c439bb1162723422c",
+  "hardware": "1x 8x NVIDIA H200 (141 GiB HBM3e, NVSwitch, p5en.48xlarge)",
+  "command": "torchrun --nproc_per_node=8 scripts/training/grpo/online.py competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml --output_dir=/tmp/halo_muse_spark_rl",
+  "base_failure_proof": {
+    "stock_dtype_supports_modelopt_nvfp4": false,
+    "stock_bf16_822b_weight_bytes_gib": 1531.09,
+    "cluster_8xh200_total_vram_gib": 1128.0,
+    "stock_bf16_fits_8xh200": false,
+    "stock_online_rl_supported": false,
+    "stock_8xb300_sft_4k_peak_allocated_gib": 260.9,
+    "stock_8xb300_sft_8k_plus": "OOM"
   },
-  "head_fullft_repeats": [
+  "muse_spark_822b_full_online_grpo_repeats": [
     {
       "repeat": 1,
-      "samples_per_second_per_gpu": 0.17843881712161708,
-      "seconds_per_sync": 0.02446004282683134,
-      "first_sync_s": 2.417306423187256,
-      "reward_window_mean": 0.7361111111111112,
-      "logprob_gap_window_mean": 0.00863992359333982,
-      "generation_length_window_mean": 197.79166666666666,
-      "steady_wall_s": 201.74982452392578,
-      "steady_samples": 72
+      "samples_per_second_per_gpu": 0.028073301220115147,
+      "cluster_samples_per_second": 0.22458640976092117,
+      "steady_wall_s": 569.9365341663361,
+      "reward_window_mean": 0.9140625,
+      "rewards": [0.71875, 0.9375, 0.96875, 0.6875, 1.0, 1.0],
+      "logprob_gap_window_mean": 0.02311468869447708,
+      "generation_length_window_mean": 246.296875,
+      "seconds_per_sync": 8.770002750679851e-07,
+      "load_seconds": 30.162,
+      "peak_allocated_gib": 121.29,
+      "peak_reserved_gib": 122.47
     },
     {
       "repeat": 2,
-      "samples_per_second_per_gpu": 0.1515040963930474,
-      "seconds_per_sync": 0.02487881761044264,
-      "first_sync_s": 2.4085850715637207,
-      "reward_window_mean": 0.4027777777777778,
-      "logprob_gap_window_mean": 0.006861717052136858,
-      "generation_length_window_mean": 253.80555555555554,
-      "steady_wall_s": 237.6173393726349,
-      "steady_samples": 72
+      "samples_per_second_per_gpu": 0.028054309916421237,
+      "cluster_samples_per_second": 0.2244344793313699,
+      "steady_wall_s": 570.3223514556885,
+      "reward_window_mean": 0.9375,
+      "rewards": [0.71875, 1.0, 0.90625, 0.9375, 0.9375, 0.96875],
+      "logprob_gap_window_mean": 0.024422683753073215,
+      "generation_length_window_mean": 316.84375,
+      "seconds_per_sync": 8.724996405362617e-07,
+      "load_seconds": 32.182,
+      "peak_allocated_gib": 121.39,
+      "peak_reserved_gib": 122.45
     },
     {
       "repeat": 3,
-      "samples_per_second_per_gpu": 0.1591973670530692,
-      "seconds_per_sync": 0.02435943204909563,
-      "first_sync_s": 2.4150257110595703,
-      "reward_window_mean": 0.25,
-      "logprob_gap_window_mean": 0.004386614483822551,
-      "generation_length_window_mean": 252.59722222222223,
-      "steady_wall_s": 226.13439440727234,
-      "steady_samples": 72
+      "samples_per_second_per_gpu": 0.028641005425547556,
+      "cluster_samples_per_second": 0.22912804340438045,
+      "steady_wall_s": 558.6396064758301,
+      "reward_window_mean": 0.96875,
+      "rewards": [0.78125, 1.0, 1.0, 0.875, 1.0, 1.0],
+      "logprob_gap_window_mean": 0.024047052022069693,
+      "generation_length_window_mean": 220.546875,
+      "seconds_per_sync": 8.659990271553397e-07,
+      "load_seconds": 30.017,
+      "peak_allocated_gib": 121.29,
+      "peak_reserved_gib": 121.71
     }
   ],
-  "head_full_push_reference": {
-    "median_samples_per_second_per_gpu": 0.12785786341355362,
-    "median_seconds_per_sync": 2.3938761949539185
+  "muse_spark_822b_lora_online_grpo": {
+    "config": "competition/configs/muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml",
+    "samples_per_second_per_gpu": 0.024897417675074165,
+    "steady_wall_s": 642.6369276046753,
+    "reward_window_mean": 0.8671875,
+    "rewards": [0.71875, 1.0, 0.9375, 0.75, 0.875, 0.90625],
+    "logprob_gap_window_mean": 0.026542733889073133,
+    "seconds_per_sync": 1.0945004760287702e-06,
+    "load_seconds": 32.214,
+    "loss_forward_s": 3.893,
+    "peak_allocated_gib": 114.63,
+    "peak_reserved_gib": 117.04
   },
-  "head_lora_verification": {
-    "engine": "UniversalOVGRPOEngine (zero_state=False, first_trainable_layer=0/52, logit_scale=0.1961, softcap=20.0, embed_norm) + CoInferenceLoadBalancer",
-    "command_flags": "--use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj --max_steps=5",
-    "weight_sync_parity_nats": 0.0,
-    "loss_forward_s": 1.131,
-    "dirty_lora_sync_s": 0.619,
-    "step5_reward_mean": 0.5,
-    "step5_grad_norm": 1.164,
-    "logprob_gap_mean": 0.00887,
-    "train_runtime_s": 91.75
+  "muse_spark_822b_offline_grpo": {
+    "lora_attention_plus_experts": {
+      "samples_per_second_per_gpu": 0.266125,
+      "cluster_samples_per_second": 2.129,
+      "train_runtime_s": 45.09,
+      "train_loss": -0.1466,
+      "peak_allocated_gib": 107.95,
+      "peak_reserved_gib": 108.29
+    },
+    "full_822b_nvfp4_sr": {
+      "samples_per_second_per_gpu": 0.199375,
+      "cluster_samples_per_second": 1.595,
+      "train_runtime_s": 60.19,
+      "train_loss": -0.181,
+      "peak_allocated_gib": 119.25,
+      "peak_reserved_gib": 120.99
+    }
+  },
+  "muse_spark_822b_sft_sweep_ep8": {
+    "lora_attention_plus_experts": [
+      {"seq": 1024, "steady_tokens_per_s_per_gpu": 360.99, "train_runtime_s": 39.69, "train_loss": 0.8441, "peak_allocated_gib": 113.41, "peak_reserved_gib": 114.69},
+      {"seq": 2048, "steady_tokens_per_s_per_gpu": 566.35, "train_runtime_s": 42.96, "train_loss": 0.9385, "peak_allocated_gib": 114.77, "peak_reserved_gib": 116.34},
+      {"seq": 4096, "steady_tokens_per_s_per_gpu": 731.97, "train_runtime_s": 53.26, "train_loss": 0.8841, "peak_allocated_gib": 120.01, "peak_reserved_gib": 122.73},
+      {"seq": 8192, "steady_tokens_per_s_per_gpu": 817.87, "train_runtime_s": 57.82, "train_loss": 0.8865, "peak_allocated_gib": 127.04, "peak_reserved_gib": 130.98},
+      {"seq": 16384, "steady_tokens_per_s_per_gpu": 644.46, "train_runtime_s": 141.5, "train_loss": 0.8773, "peak_allocated_gib": 130.39, "peak_reserved_gib": 134.45},
+      {"seq": 32768, "steady_tokens_per_s_per_gpu": 251.25, "train_runtime_s": 403.7, "train_loss": 0.9133, "peak_allocated_gib": 123.98, "peak_reserved_gib": 134.21}
+    ],
+    "full_822b_nvfp4_sr": [
+      {"seq": 4096, "steady_tokens_per_s_per_gpu": 459.5, "train_runtime_s": 53.46, "train_loss": 1.035, "peak_allocated_gib": 123.42, "peak_reserved_gib": 126.26},
+      {"seq": 16384, "steady_tokens_per_s_per_gpu": 556.23, "train_runtime_s": 158.6, "train_loss": 1.045, "peak_allocated_gib": 123.3, "peak_reserved_gib": 126.6},
+      {"seq": 32768, "steady_tokens_per_s_per_gpu": 242.05, "train_runtime_s": 414.6, "train_loss": 1.043, "peak_allocated_gib": 126.67, "peak_reserved_gib": 133.54}
+    ]
+  },
+  "muse_spark_kernel_microbenchmarks_h200": {
+    "w4a16_m32_ms": 0.6476,
+    "w4a16_m32_triton_ref_ms": 3.3511,
+    "w4a16_m32_speedup": 5.175,
+    "w4a16_zipf256_ms": 1.8517,
+    "w4a16_zipf256_aws_ms": 1.8943,
+    "w4a16_zipf256_triton_ref_ms": 3.2041,
+    "w4a16_transient_mib": 0.5,
+    "triton_dequant_transient_mib": 2048.57,
+    "nvfp4_sr_bank_ms": 17.659,
+    "nvfp4_sr_bank_aws_ms": 18.7197,
+    "nvfp4_sr_v1_bank_ms": 157.08,
+    "residual_gate_triton_ms": 0.1697,
+    "residual_gate_eager_ms": 1.0737,
+    "prompt_lookup_ms": 0.0891
   },
   "summary": {
+    "median_samples_per_second_per_gpu": 0.028073301220115147,
+    "median_reward_window_mean": 0.9375,
+    "peak_reward_window_mean": 0.96875,
+    "median_logprob_gap_window_mean": 0.024047052022069693,
+    "median_seconds_per_sync": 8.724996405362617e-07,
+    "median_load_seconds": 30.162,
+    "rl_metrics_scorer": "scripts/benchmarks/reference/rl_metrics.py@6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
+    "rl_metrics_sha256": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
+  },
+  "companion_muse_glimmer_30b_2x_rtx6000pro": {
+    "model": "meta-models/Muse-Glimmer-30B@1297fd7dfeac4598948a5d15886968435c81c2b7",
+    "config": "scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml",
     "median_samples_per_second_per_gpu": 0.1591973670530692,
+    "repeats_samples_per_second_per_gpu": [0.17843881712161708, 0.1515040963930474, 0.1591973670530692],
     "median_seconds_per_sync": 0.02446004282683134,
-    "median_reward_window_mean": 0.4027777777777778,
-    "median_logprob_gap_window_mean": 0.006861717052136858,
+    "full_push_seconds_per_sync": 2.3938761949539185,
     "weight_sync_parity_nats": 0.0,
-    "rl_metrics_scorer": "scripts/benchmarks/reference/rl_metrics.py@6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
+    "median_reward_window_mean": 0.4027777777777778
   },
   "companion_cpu_benchmarks": {
     "data_processing": {

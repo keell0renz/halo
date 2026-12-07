@@ -25,6 +25,8 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
 
     def router_grad_hook(param):
+        if getattr(param, "_halo_zero_state_hooked", False):
+            return
         if param.grad is not None and should_sync_gradients():
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 

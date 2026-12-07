@@ -177,7 +177,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if not (sft_in_engine_enabled() and torch.cuda.is_available()):
             return False
         pc = self.parallelism_config
-        if pc.is_cp_mode or pc.is_pp_mode or pc.is_tp_mode or pc.has_ep_group:
+        if pc.is_cp_mode or pc.is_pp_mode or pc.is_tp_mode:
             return False
         if self.aux_loss_enabled or self.label_smoother is not None or self.compute_loss_func is not None:
             return False

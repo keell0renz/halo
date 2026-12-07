@@ -1,0 +1,63 @@
+# Muse Spark Open 822B (unsloth/Muse-Spark-Open-816B-A42B-NVFP4) — 100% Full-822B-Parameter Online GRPO on 1x 8x H200
+# via EP=8 direct ModelOpt NVFP4 + mixed BF16 (L0, L61) loader, SM90 W4A16 grouped MoE, distributed in-engine
+# MuseSparkGenerator (--use_vllm=false, 0-byte weight sync, lossless prompt-lookup verification), and 0.15 GiB/GPU
+# Factored-RMS Philox NVFP4 stochastic rounding.
+# Launch: torchrun --nproc_per_node=8 scripts/training/grpo/online.py <this config>
+
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
+model_revision: fc6908f53c6882d4ec48fca5ba144e41d21e1f92
+use_liger_kernel: false
+moe_balancing: none
+
+# --- Parallelism & NVFP4 Full-822B SR ---
+expert_parallel_size: 8
+frozen_quantized_experts: true
+fp32_router: true
+use_peft: false
+
+# --- Dataset & Verifiable Math Reward ---
+dataset: openai/gsm8k:main@train
+test_size: 0.01
+prompt_field: question
+system_prompt: Solve the problem step by step and put your final numeric answer in \boxed{}.
+rewards:
+- source: accuracy
+
+# --- In-Engine EP=8 Online GRPO (0-byte sync, --use_vllm=false) ---
+use_vllm: false
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: group
+num_generations: 4
+temperature: 1.0
+loss_type: grpo
+use_chunked_grpo_logprobs: true
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 1
+learning_rate: 1.0e-06
+max_prompt_length: 512
+max_completion_length: 448
+
+# --- Protocol & Logging ---
+max_steps: 6
+lr_scheduler_type: constant
+warmup_steps: 0
+seed: 42
+data_seed: 42
+eval_strategy: "no"
+eval_on_start: false
+save_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: [tensorboard]
+log_phase_times: true
+vllm_importance_sampling_correction: true
+log_completions: true
+num_completions_to_print: 2
+output_dir: checkpoints/muse-spark-open-822b-nvfp4-ep8-full-rl
+
+# --- Chat template ---
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true

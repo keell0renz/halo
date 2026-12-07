@@ -362,7 +362,7 @@ class OfflineGRPOTrainer(
         if self._pp_runner is not None:
             return False
         pc = self.parallelism_config
-        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
             return False
         if self.beta != 0.0 and REF_PER_TOKEN_LOGPS_COLUMN not in inputs:
             return False

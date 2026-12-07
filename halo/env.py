@@ -246,3 +246,23 @@ def fast_text_preparation() -> bool:
 def sft_in_engine_enabled() -> bool:
     """Whether SFT runs 100% inference_mode forward + active-target 16k-tiled head CE + single-layer reverse pullback."""
     return env_flag("HALO_SFT_IN_ENGINE", True)
+
+
+def muse_spark_w4a16_enabled() -> bool:
+    """Whether Muse Spark NVFP4 expert banks dispatch through the fused SM90 W4A16 grouped MoE kernel."""
+    return env_flag("HALO_MUSE_SPARK_W4A16", True)
+
+
+def muse_spark_fused_ops_enabled() -> bool:
+    """Whether Muse Spark uses fused FP32 residual-gate, post-expert norm, and QK-norm/RoPE kernels."""
+    return env_flag("HALO_MUSE_SPARK_FUSED_OPS", True)
+
+
+def muse_spec_lookup_enabled() -> bool:
+    """Whether distributed EP in-engine Muse Spark rollouts use lossless prompt-lookup speculative verification."""
+    return env_flag("HALO_MUSE_SPEC_LOOKUP", True)
+
+
+def muse_full_nvfp4_sr_enabled() -> bool:
+    """Whether full-parameter training over NVFP4 expert banks uses Factored-RMS Philox stochastic rounding."""
+    return env_flag("HALO_MUSE_FULL_NVFP4_SR", True)

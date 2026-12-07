@@ -1,0 +1,64 @@
+# Muse Spark Open 822B (unsloth/Muse-Spark-Open-816B-A42B-NVFP4) — EP=8 Long-Context SFT (1k..32k sweep) on 1x 8x H200
+# (141 GiB/GPU). Supports both PEFT/LoRA (attention + native expert LoRA, default) and 100% Full-822B Factored-RMS NVFP4
+# stochastic rounding (--use_peft=false).
+# Launch: torchrun --nproc_per_node=8 scripts/training/sft.py <this config>
+
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
+model_revision: fc6908f53c6882d4ec48fca5ba144e41d21e1f92
+moe_balancing: none
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+test_size: 0.01
+
+# --- Parallelism & NVFP4 Banks ---
+expert_parallel_size: 8
+frozen_quantized_experts: true
+fp32_router: true
+
+# --- LoRA (override with --use_peft=false for 100% Full-822B Factored-RMS NVFP4 SR) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- self_attn.q_proj
+- self_attn.k_proj
+- self_attn.v_proj
+- self_attn.o_proj
+- self_attn.gate_proj
+- gate_up_proj
+- down_proj
+
+# --- Sequence & Packing (override --max_length=1024..32768) ---
+max_length: 4096
+packing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Training schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 4
+max_steps: 10
+
+# --- Optimizer & LR ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 2
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+eval_strategy: "no"
+save_strategy: "no"
+report_to: none
+remove_unused_columns: false
+dataloader_num_workers: 2
+output_dir: checkpoints/muse-spark-open-822b-nvfp4-ep8-sft
+
+# --- Chat template ---
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true
+assistant_message_template: "<|start|>assistant"

@@ -18,6 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
+from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.hardware import available_host_ram_bytes
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
@@ -25,6 +26,13 @@ from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, HeadTransform, r
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import (
+    NVFP4FactoredSRController,
+    ep_dp_hooked_param_ids,
+    ep_sharded_param_groups,
+    ep_sweep_reduces_world,
+    has_trainable_nvfp4_banks,
+)
 from halo.trainers.grpo.in_engine.universal_ov_grpo import (
     _extract_linear_and_lora,
     _find_final_norm,
@@ -32,12 +40,13 @@ from halo.trainers.grpo.in_engine.universal_ov_grpo import (
     _suspend_gradient_checkpointing,
     _tensor_data,
     _to_regular,
+    _ZeroStateHookHandle,
+    compute_gpu_boundary_cache_budget,
     should_enable_universal_zero_state,
 )
 
 logger = logging.getLogger(__name__)
 
-_GPU_BOUNDARY_CACHE_BUDGET_BYTES = 10 * (1024**3)  # 10 GiB max GPU boundary cache in Regime B
 _DIRECT_HEADROOM_RESERVE_BYTES = 10 * (1024**3)  # 10 GiB safety cushion for Regime A
 _EXCLUDED_BACKBONE_KEYS = frozenset({"labels", "return_loss", "_prediction_loss_only", "num_items_in_batch"})
 
@@ -51,6 +60,7 @@ class UniversalSFTEngine:
         *,
         vocab_tile: int = 16384,
         head_transform: HeadTransform | None = None,
+        force_zero_state: bool | None = None,
     ) -> None:
         self.model = model
         self.base_model = base_transformers_model(model)
@@ -86,10 +96,20 @@ class UniversalSFTEngine:
         )
         self.device = next(model.parameters()).device
         self.vocab_tile = int(vocab_tile)
+        self._force_zero_state = force_zero_state
         self._accepted_backbone_params = _resolve_accepted_kwargs(self.backbone.forward)
         self._step_counter = 0
         self._first_trainable_layer = 0
         self._zero_state = False
+        self._param_index_map: dict[int, int] = {id(p): idx for idx, p in enumerate(model.parameters())}
+        self._ep_sharded_params: dict[int, tuple[Any, int]] = ep_sharded_param_groups(model)
+        self._ep_dp_hooked_params: set[int] = ep_dp_hooked_param_ids(model)
+        self._ep_sweep_reduces_world: bool = ep_sweep_reduces_world(model)
+        self._nvfp4_sr: NVFP4FactoredSRController | None = (
+            NVFP4FactoredSRController(model) if has_trainable_nvfp4_banks(model) else None
+        )
+        self._gpu_boundary_budget_bytes = compute_gpu_boundary_cache_budget(model, self.device)
+        self._offloaded_frozen_mm = False
         self.refresh_trainability()
 
     @property
@@ -101,14 +121,22 @@ class UniversalSFTEngine:
         return self._zero_state
 
     def refresh_trainability(self) -> None:
-        """Scan live ``requires_grad`` flags across base weights and PEFT/LoRA adapters."""
-        self._zero_state = should_enable_universal_zero_state(self.model)
+        """Scan live ``requires_grad`` flags across base weights, NVFP4 banks, and PEFT/LoRA adapters."""
+        self._zero_state = (
+            bool(self._force_zero_state)
+            if self._force_zero_state is not None
+            else should_enable_universal_zero_state(self.model)
+        )
         embed_trainable = self.embed_mod is not None and any(p.requires_grad for p in self.embed_mod.parameters())
         if embed_trainable:
             self._first_trainable_layer = 0
             return
         for li in range(self.num_layers):
-            if any(p.requires_grad for p in self.layers[li].parameters()):
+            layer_mod = self.layers[li]
+            has_bank = self._nvfp4_sr is not None and any(
+                isinstance(m, EPFrozenBankMixin) and m.has_frozen_banks for m in layer_mod.modules()
+            )
+            if has_bank or any(p.requires_grad for p in layer_mod.parameters()):
                 self._first_trainable_layer = li
                 return
         self._first_trainable_layer = self.num_layers
@@ -126,6 +154,31 @@ class UniversalSFTEngine:
     ) -> dict[str, torch.Tensor]:
         """Execute 1 SFT forward + active-target 16k-tiled head CE + backward, returning loss & metric numerators."""
         self._step_counter += 1
+        if (
+            not self._offloaded_frozen_mm
+            and self.device.type == "cuda"
+            and "pixel_values" not in inputs
+            and "input_values" not in inputs
+            and "audio_values" not in inputs
+        ):
+            self._offloaded_frozen_mm = True
+            moved_mm = False
+            for holder in (self.base_model, getattr(self.base_model, "model", None)):
+                if holder is None:
+                    continue
+                for mm_attr in ("vision_tower", "multi_modal_projector", "audio_tower", "audio_projector"):
+                    sub = getattr(holder, mm_attr, None)
+                    if isinstance(sub, nn.Module):
+                        params = list(sub.parameters())
+                        if (
+                            params
+                            and all(not p.requires_grad and not hasattr(p, "to_local") for p in params)
+                            and any(p.is_cuda for p in params)
+                        ):
+                            sub.to("cpu")
+                            moved_mm = True
+            if moved_mm:
+                torch.cuda.empty_cache()
         labels: torch.Tensor = inputs["labels"]  # [B, S]
         input_ids: torch.Tensor = inputs["input_ids"]  # [B, S]
         bsz, seq_len = input_ids.shape
@@ -285,7 +338,12 @@ class UniversalSFTEngine:
         tok_count = int(input_ids.numel())
         per_layer_bytes = tok_count * self.hidden_size * 2
         n_cap = max(0, self.num_layers - first_li)
-        gpu_keep_layers = max(2, _GPU_BOUNDARY_CACHE_BUDGET_BYTES // max(per_layer_bytes, 1))
+        eff_budget = (
+            min(self._gpu_boundary_budget_bytes, 1 * (1024**3))
+            if tok_count >= 8192
+            else self._gpu_boundary_budget_bytes
+        )
+        gpu_keep_layers = max(2, eff_budget // max(per_layer_bytes, 1))
         need_offload = (
             torch.cuda.is_available()
             and self.device.type == "cuda"
@@ -338,6 +396,59 @@ class UniversalSFTEngine:
 
         was_training = self.model.training
         self.model.eval()
+        fwd_parked_head: list[tuple[nn.Parameter, torch.Tensor]] = []
+        fwd_parked_last: list[tuple[nn.Parameter, torch.Tensor]] = []
+        fwd_parked_first: list[tuple[nn.Parameter, torch.Tensor]] = []
+        if tok_count >= 24576 and self.device.type == "cuda":
+            torch.cuda.empty_cache()
+            for p in self.lm_head.parameters():
+                if (
+                    p.is_cuda
+                    and p.grad is None
+                    and not hasattr(p, "to_local")
+                    and (not p.requires_grad or self._zero_state)
+                ):
+                    c_head = p.data.to("cpu")
+                    p.data = c_head
+                    fwd_parked_head.append((p, c_head))
+            if self.num_layers >= 2:
+                for p in self.layers[self.num_layers - 1].parameters():
+                    if (
+                        p.is_cuda
+                        and p.grad is None
+                        and not hasattr(p, "to_local")
+                        and (not p.requires_grad or self._zero_state)
+                        and p.numel() * p.element_size() >= 128 * 1024 * 1024
+                    ):
+                        c_last = p.data.to("cpu")
+                        p.data = c_last
+                        fwd_parked_last.append((p, c_last))
+
+                def _park_l0_after_fwd(_mod: nn.Module, _inp: Any, _out: Any) -> None:
+                    with torch.inference_mode(False):
+                        for p0 in self.layers[0].parameters():
+                            if (
+                                p0.is_cuda
+                                and p0.grad is None
+                                and not hasattr(p0, "to_local")
+                                and (not p0.requires_grad or self._zero_state)
+                                and p0.numel() * p0.element_size() >= 128 * 1024 * 1024
+                            ):
+                                c0 = p0.data.to("cpu")
+                                p0.data = c0
+                                fwd_parked_first.append((p0, c0))
+
+                def _restore_last_before_fwd(_mod: nn.Module, _args: Any) -> None:
+                    with torch.inference_mode(False):
+                        for pl, cl in fwd_parked_last:
+                            if not pl.is_cuda:
+                                pl.data = cl.to(self.device)
+                        fwd_parked_last.clear()
+
+                handles.append(self.layers[0].register_forward_hook(_park_l0_after_fwd))
+                handles.append(self.layers[self.num_layers - 1].register_forward_pre_hook(_restore_last_before_fwd))
+            if fwd_parked_head or fwd_parked_last:
+                torch.cuda.empty_cache()
         try:
             with torch.inference_mode(), ctx_fn():
                 bump_forward_generation()
@@ -348,6 +459,12 @@ class UniversalSFTEngine:
         finally:
             for h in handles:
                 h.remove()
+            for p, c_t in (*fwd_parked_last, *fwd_parked_first, *fwd_parked_head):
+                if not p.is_cuda:
+                    p.data = c_t.to(self.device)
+            fwd_parked_last.clear()
+            fwd_parked_first.clear()
+            fwd_parked_head.clear()
             if was_training:
                 self.model.train()
 
@@ -405,84 +522,145 @@ class UniversalSFTEngine:
         reg_memo: dict[int, torch.Tensor] = {}
         d_shared_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
-        for li in range(self.num_layers - 1, first_li - 1, -1):
-            snap = cap_layer_inputs[li]
-            cap_layer_inputs[li] = None
-            if snap is None:
-                continue
-            args_inf, kwargs_inf = snap
-            layer_mod = self.layers[li]
+        # Ultra-long context (>=24k..32k+): park idle >=128 MiB weights (lm_head, embed_tokens, inactive decoder layers)
+        # in host RAM during the single-layer pullback sweep, freeing ~35 GiB HBM3e with 0 bit drift.
+        park_large_idle = tok_count >= 24576 and self.device.type == "cuda"
+        min_park_bytes = 128 * 1024 * 1024
+        parked_global: list[tuple[nn.Parameter, torch.Tensor]] = []
+        parked_layers: dict[int, list[tuple[nn.Parameter, torch.Tensor]]] = {}
 
-            h_in_is_pos = len(args_inf) > 0 and isinstance(args_inf[0], torch.Tensor)
-            if h_in_is_pos:
-                src_t = args_inf[0]
-                h_gpu = (
-                    src_t.to(self.device, non_blocking=True)
-                    if not src_t.is_cuda and self.device.type == "cuda"
-                    else src_t
-                )
-                h_in_reg = h_gpu.clone().detach().requires_grad_(True)
-                rest_args = tuple(_to_regular(a, reg_memo) for a in args_inf[1:])
-                layer_args: tuple[Any, ...] = (h_in_reg, *rest_args)
-                layer_kwargs = _to_regular(kwargs_inf, reg_memo)
-            else:
-                src_t = kwargs_inf["hidden_states"]
-                h_gpu = (
-                    src_t.to(self.device, non_blocking=True)
-                    if not src_t.is_cuda and self.device.type == "cuda"
-                    else src_t
-                )
-                h_in_reg = h_gpu.clone().detach().requires_grad_(True)
-                layer_args = tuple(_to_regular(a, reg_memo) for a in args_inf)
-                layer_kwargs = _to_regular(kwargs_inf, reg_memo)
-                layer_kwargs["hidden_states"] = h_in_reg
+        def _park_module_params(mod: nn.Module | None) -> list[tuple[nn.Parameter, torch.Tensor]]:
+            entries: list[tuple[nn.Parameter, torch.Tensor]] = []
+            if mod is None:
+                return entries
+            seen_p: set[int] = set()
+            for p in mod.parameters():
+                pid = id(p)
+                if pid in seen_p:
+                    continue
+                seen_p.add(pid)
+                if (
+                    p.is_cuda
+                    and p.grad is None
+                    and not hasattr(p, "to_local")
+                    and (not p.requires_grad or self._zero_state)
+                    and p.numel() * p.element_size() >= min_park_bytes
+                ):
+                    cpu_copy = p.data.to("cpu")
+                    p.data = cpu_copy
+                    entries.append((p, cpu_copy))
+            return entries
 
-            skv_tracked: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            local_skv: dict[int, Any] | None = None
-            if "shared_kv_states" in layer_kwargs and isinstance(layer_kwargs["shared_kv_states"], dict):
-                local_skv = {}
-                for sk_idx, sk_val in layer_kwargs["shared_kv_states"].items():
-                    if isinstance(sk_val, tuple) and len(sk_val) == 2 and isinstance(sk_val[0], torch.Tensor):
-                        k_r = sk_val[0].clone().detach().requires_grad_(True)
-                        v_r = sk_val[1].clone().detach().requires_grad_(True)
-                        local_skv[sk_idx] = (k_r, v_r)
-                        skv_tracked[sk_idx] = (k_r, v_r)
-                    else:
-                        local_skv[sk_idx] = sk_val
-                layer_kwargs["shared_kv_states"] = local_skv
+        def _restore_entries(entries: list[tuple[nn.Parameter, torch.Tensor]]) -> None:
+            for p, cpu_copy in entries:
+                if not p.is_cuda:
+                    p.data = cpu_copy.to(self.device)
 
-            layer_hooks = self._arm_layer_zero_state_hooks(layer_mod, lr_zero=lr_eff, sync_grads=sync_grads)
-            saved_gc = _suspend_gradient_checkpointing(layer_mod)
-            try:
-                with torch.enable_grad(), ctx_fn():
-                    bump_forward_generation()
-                    layer_out = layer_mod(*layer_args, **layer_kwargs)
-                    y_h = layer_out[0] if isinstance(layer_out, tuple) else layer_out
-                    bwd_tensors: list[torch.Tensor] = [y_h]
-                    bwd_grads: list[torch.Tensor] = [d_h.to(y_h.dtype)]
+        if park_large_idle:
+            parked_global.extend(_park_module_params(self.lm_head))
+            parked_global.extend(_park_module_params(self.embed_mod))
+            for k in range(first_li, self.num_layers - 1):
+                parked_layers[k] = _park_module_params(self.layers[k])
+            torch.cuda.empty_cache()
 
-                    if local_skv is not None and li in d_shared_kv and li in local_skv:
-                        kv_out = local_skv[li]
-                        if isinstance(kv_out, tuple) and len(kv_out) == 2 and kv_out[0].requires_grad:
-                            dk_in, dv_in = d_shared_kv.pop(li)
-                            bwd_tensors.extend([kv_out[0], kv_out[1]])
-                            bwd_grads.extend([dk_in.to(kv_out[0].dtype), dv_in.to(kv_out[1].dtype)])
+        try:
+            for li in range(self.num_layers - 1, first_li - 1, -1):
+                if li in parked_layers:
+                    _restore_entries(parked_layers.pop(li))
+                snap = cap_layer_inputs[li]
+                cap_layer_inputs[li] = None
+                if snap is None:
+                    continue
+                args_inf, kwargs_inf = snap
+                layer_mod = self.layers[li]
 
-                    torch.autograd.backward(bwd_tensors, bwd_grads)
+                h_in_is_pos = len(args_inf) > 0 and isinstance(args_inf[0], torch.Tensor)
+                if h_in_is_pos:
+                    src_t = args_inf[0]
+                    h_gpu = (
+                        src_t.to(self.device, non_blocking=True)
+                        if not src_t.is_cuda and self.device.type == "cuda"
+                        else src_t
+                    )
+                    h_in_reg = h_gpu.clone().detach().requires_grad_(True)
+                    rest_args = tuple(_to_regular(a, reg_memo) for a in args_inf[1:])
+                    layer_args: tuple[Any, ...] = (h_in_reg, *rest_args)
+                    layer_kwargs = _to_regular(kwargs_inf, reg_memo)
+                else:
+                    src_t = kwargs_inf["hidden_states"]
+                    h_gpu = (
+                        src_t.to(self.device, non_blocking=True)
+                        if not src_t.is_cuda and self.device.type == "cuda"
+                        else src_t
+                    )
+                    h_in_reg = h_gpu.clone().detach().requires_grad_(True)
+                    layer_args = tuple(_to_regular(a, reg_memo) for a in args_inf)
+                    layer_kwargs = _to_regular(kwargs_inf, reg_memo)
+                    layer_kwargs["hidden_states"] = h_in_reg
 
-                d_h = h_in_reg.grad.detach() if h_in_reg.grad is not None else d_h
-                for sk_idx, (k_r, v_r) in skv_tracked.items():
-                    if k_r.grad is not None and v_r.grad is not None:
-                        if sk_idx in d_shared_kv:
-                            pk, pv = d_shared_kv[sk_idx]
-                            d_shared_kv[sk_idx] = (pk + k_r.grad.detach(), pv + v_r.grad.detach())
+                skv_tracked: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                local_skv: dict[int, Any] | None = None
+                if "shared_kv_states" in layer_kwargs and isinstance(layer_kwargs["shared_kv_states"], dict):
+                    local_skv = {}
+                    for sk_idx, sk_val in layer_kwargs["shared_kv_states"].items():
+                        if isinstance(sk_val, tuple) and len(sk_val) == 2 and isinstance(sk_val[0], torch.Tensor):
+                            k_r = sk_val[0].clone().detach().requires_grad_(True)
+                            v_r = sk_val[1].clone().detach().requires_grad_(True)
+                            local_skv[sk_idx] = (k_r, v_r)
+                            skv_tracked[sk_idx] = (k_r, v_r)
                         else:
-                            d_shared_kv[sk_idx] = (k_r.grad.detach(), v_r.grad.detach())
-            finally:
-                _restore_gradient_checkpointing(saved_gc)
-                for hh in layer_hooks:
-                    hh.remove()
-                del layer_args, layer_kwargs, h_in_reg, skv_tracked, local_skv
+                            local_skv[sk_idx] = sk_val
+                    layer_kwargs["shared_kv_states"] = local_skv
+
+                layer_hooks = self._arm_layer_zero_state_hooks(layer_mod, lr_zero=lr_eff, sync_grads=sync_grads)
+                nvfp4_cleanup = (
+                    self._nvfp4_sr.arm_layer(
+                        layer_mod, lr_zero=lr_eff, step_id=self._step_counter, sync_grads=sync_grads
+                    )
+                    if (self._zero_state and self._nvfp4_sr is not None)
+                    else None
+                )
+                saved_gc = _suspend_gradient_checkpointing(layer_mod) if tok_count < 16384 else []
+                try:
+                    with torch.enable_grad(), ctx_fn():
+                        bump_forward_generation()
+                        layer_out = layer_mod(*layer_args, **layer_kwargs)
+                        y_h = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+                        bwd_tensors: list[torch.Tensor] = [y_h]
+                        bwd_grads: list[torch.Tensor] = [d_h.to(y_h.dtype)]
+
+                        if local_skv is not None and li in d_shared_kv and li in local_skv:
+                            kv_out = local_skv[li]
+                            if isinstance(kv_out, tuple) and len(kv_out) == 2 and kv_out[0].requires_grad:
+                                dk_in, dv_in = d_shared_kv.pop(li)
+                                bwd_tensors.extend([kv_out[0], kv_out[1]])
+                                bwd_grads.extend([dk_in.to(kv_out[0].dtype), dv_in.to(kv_out[1].dtype)])
+
+                        torch.autograd.backward(bwd_tensors, bwd_grads)
+
+                    d_h = h_in_reg.grad.detach() if h_in_reg.grad is not None else d_h
+                    for sk_idx, (k_r, v_r) in skv_tracked.items():
+                        if k_r.grad is not None and v_r.grad is not None:
+                            if sk_idx in d_shared_kv:
+                                pk, pv = d_shared_kv[sk_idx]
+                                d_shared_kv[sk_idx] = (pk + k_r.grad.detach(), pv + v_r.grad.detach())
+                            else:
+                                d_shared_kv[sk_idx] = (k_r.grad.detach(), v_r.grad.detach())
+                finally:
+                    if nvfp4_cleanup is not None:
+                        nvfp4_cleanup()
+                    _restore_gradient_checkpointing(saved_gc)
+                    for hh in layer_hooks:
+                        hh.remove()
+                    del layer_args, layer_kwargs, h_in_reg, skv_tracked, local_skv
+                    if park_large_idle:
+                        parked_layers[li] = _park_module_params(layer_mod)
+        finally:
+            if park_large_idle:
+                for k in sorted(parked_layers):
+                    _restore_entries(parked_layers.pop(k))
+                _restore_entries(parked_global)
+                parked_global.clear()
 
         if first_li == 0 and self.embed_mod is not None and any(p.requires_grad for p in self.embed_mod.parameters()):
             emb_hooks = self._arm_layer_zero_state_hooks(self.embed_mod, lr_zero=lr_eff, sync_grads=sync_grads)
@@ -501,12 +679,16 @@ class UniversalSFTEngine:
                     hh.remove()
 
         world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
-        if not self._zero_state and sync_grads and world_size > 1:
+        if not self._zero_state and sync_grads and not self._ep_sweep_reduces_world and world_size > 1:
             ws = float(world_size)
             for p in self.model.parameters():
-                if p.requires_grad and p.grad is not None and not hasattr(p, "to_local"):
-                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-                    p.grad.div_(ws)
+                if not (p.requires_grad and p.grad is not None and not hasattr(p, "to_local")):
+                    continue
+                pid = id(p)
+                if pid in self._ep_sharded_params or pid in self._ep_dp_hooked_params:
+                    continue
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad.div_(ws)
 
         return {
             "loss": head_res["loss"],
@@ -705,16 +887,17 @@ class UniversalSFTEngine:
             return
         g = grad.clone()
         world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
-        if sync_grads and world_size > 1 and not hasattr(param, "to_local"):
-            dist.all_reduce(g, op=dist.ReduceOp.SUM)
-            g.div_(float(world_size))
         if self._zero_state:
+            if world_size > 1 and not hasattr(param, "to_local"):
+                dist.all_reduce(g, op=dist.ReduceOp.SUM)
+                g.div_(float(world_size))
+            p_idx = self._param_index_map.get(id(param), 0)
             if param.data.dtype in (torch.bfloat16, torch.float32):
                 stochastic_rms_step_bf16_(
                     param.data,
                     g,
                     lr_step=lr_zero,
-                    seed=0x5A17_0000 ^ (self._step_counter * 1000003) ^ (id(param) & 0xFFFF),
+                    seed=0x5A17_0000 ^ (self._step_counter * 1000003) ^ (p_idx * 65537),
                 )
             else:
                 g_f = g.float()
@@ -722,6 +905,7 @@ class UniversalSFTEngine:
                 param.data.add_((-lr_zero / rms) * g_f.to(param.data.dtype))
             param.grad = None
         else:
+            del sync_grads
             g_cast = g.to(dtype=param.dtype)
             if param.grad is None:
                 param.grad = g_cast
@@ -737,21 +921,31 @@ class UniversalSFTEngine:
     ) -> list[Any]:
         if not self._zero_state:
             return []
+        del sync_grads
         hooks: list[Any] = []
         world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
         step_id = self._step_counter
         for p_idx, param in enumerate(module.parameters()):
             if not param.requires_grad or hasattr(param, "to_local"):
                 continue
+            ep_info = self._ep_sharded_params.get(id(param))
+            det_idx = self._param_index_map.get(id(param), p_idx)
+            param._halo_zero_state_hooked = True  # type: ignore[attr-defined]
 
-            def _make_hook(idx: int):
+            def _make_hook(idx: int, _ep_info: tuple[Any, int] | None = ep_info):
                 def _on_grad(p: nn.Parameter) -> None:
                     g = p.grad
                     if g is None:
                         return
-                    if sync_grads and world_size > 1:
-                        dist.all_reduce(g, op=dist.ReduceOp.SUM)
-                        g.div_(float(world_size))
+                    if world_size > 1:
+                        if _ep_info is not None:
+                            dp_group, dp_size = _ep_info
+                            if dp_size > 1 and dp_group is not None:
+                                dist.all_reduce(g, op=dist.ReduceOp.SUM, group=dp_group)
+                                g.div_(float(dp_size))
+                        else:
+                            dist.all_reduce(g, op=dist.ReduceOp.SUM)
+                            g.div_(float(world_size))
                     if p.data.dtype in (torch.bfloat16, torch.float32):
                         stochastic_rms_step_bf16_(
                             p.data,
@@ -767,7 +961,8 @@ class UniversalSFTEngine:
 
                 return _on_grad
 
-            hooks.append(param.register_post_accumulate_grad_hook(_make_hook(p_idx)))
+            raw_handle = param.register_post_accumulate_grad_hook(_make_hook(det_idx))
+            hooks.append(_ZeroStateHookHandle(param, raw_handle))
         return hooks
 
 

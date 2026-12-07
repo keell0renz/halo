@@ -8,18 +8,26 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
+from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import muse_spark_fused_ops_enabled
+from halo.kernels.fused.muse_spark_ops import muse_spark_post_expert_norm_scale
+from halo.kernels.lowp.muse_spark_w4a16 import warm_muse_spark_w4a16
 from halo.models.moe.family_specs import MUSE_SPARK
+from halo.runtime.collectives import barrier
+from halo.runtime.ranks import get_local_rank
 
 
-class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
+class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     """EP layer for ``MuseSparkMoE``. ``MuseSparkTopkRouter`` scales its fp32 logits by ``output_multiplier``, selects
     top-k on ``sigmoid`` plus ``e_score_correction_bias`` and renormalizes the unbiased scores: the group-limited template
     at one group. Routing reads the hidden state; ``pre_expert_proj`` and ``pre_expert_norm`` take it to the latent the
     wire and the experts run at, and ``post_expert_proj`` takes the combine back. ``experts.post_expert_norm``, one weight
     shared by every expert, normalizes each (token, expert) output before its routing weight. It keeps its hub path under
-    an ``experts`` container of its own, which holds nothing else."""
+    an ``experts`` container of its own, which holds nothing else. Experts are bf16 parameters, or, under
+    ``frozen_quantized_experts``, frozen banks in the NVFP4 release's layout."""
 
     HF_MODULE_NAMES = ("MuseSparkMoE",)
     FAMILY = MUSE_SPARK
@@ -33,9 +41,9 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
-        """The latent ``gate_up_proj [E, 2M, H_moe]`` reads; the router's input width is the hidden state's, which
-        never reaches the wire."""
-        return cls._require_fused_experts(experts).gate_up_proj.shape[2]
+        """The latent ``down_proj [E, H_moe, M]`` writes, whose width a packed bank (``[E, H_moe, M/2]``) keeps; the
+        router's input width is the hidden state's, which never reaches the wire."""
+        return cls._require_fused_experts(experts).down_proj.shape[1]
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         super()._adopt_expert_compute(original_layer, experts)
@@ -52,7 +60,46 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
         return logits * self.gate.output_multiplier
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
-        return self.experts.post_expert_norm(super()._glu_ffn(x, proj))
+        norm = self.experts.post_expert_norm
+        if not torch.is_grad_enabled():
+            out = super()._glu_ffn(x, proj)
+            if muse_spark_fused_ops_enabled() and out.is_cuda and out.dtype == torch.bfloat16:
+                eps = float(getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-5)))
+                return muse_spark_post_expert_norm_scale(out, norm.weight, eps=eps)
+            return norm(out)
+        if x.shape[0] <= 16384:
+            return norm(super()._glu_ffn(x, proj))
+        # Long-context (>=8k..32k, M=65k..350k expanded tokens): chunk SwiGLU and FP32 post_expert_norm in 16k-row
+        # L2-friendly slices so 5x FP32 [M, 4096] norm intermediates take 0.6 GiB transient instead of 15..31 GiB.
+        chunk = 16384
+        if self._stores_fused_glu:
+            gate_up = proj(x, "gate_up_proj")
+            act = torch.cat(
+                [
+                    checkpoint(self._glu_combine_packed, gate_up[i : i + chunk], use_reentrant=False)
+                    for i in range(0, gate_up.shape[0], chunk)
+                ],
+                dim=0,
+            )
+            del gate_up
+            out = proj(act, "down_proj")
+            del act
+        else:
+            out = super()._glu_ffn(x, proj)
+        return torch.cat(
+            [checkpoint(norm, out[i : i + chunk], use_reentrant=False) for i in range(0, out.shape[0], chunk)],
+            dim=0,
+        )
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        if not self._expert_kernels_warmed and self.has_frozen_banks and device.type == "cuda":
+            if get_local_rank() == 0:
+                warm_muse_spark_w4a16(device)
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                barrier()
+            if get_local_rank() != 0:
+                warm_muse_spark_w4a16(device)
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

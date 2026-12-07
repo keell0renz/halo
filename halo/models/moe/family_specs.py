@@ -66,25 +66,56 @@ class EngineLoadedBuffers:
 
 
 @dataclass(frozen=True)
+class FrozenSidecarScheme:
+    """How a packed release stores a projection's sidecars on disk: block scale suffix, global scale suffix,
+    optional scalar denominator suffix, and unread activation-scale suffixes."""
+
+    quant_method: str
+    block_scale: str
+    block_scale_target: str
+    global_scale: str
+    global_denominator: str | None = None
+    unread: tuple[str, ...] = ()
+
+
+MODELOPT_QUANT_METHOD = "modelopt"
+AMAX_DENOMINATOR_SIDECARS = FrozenSidecarScheme(
+    MODELOPT_QUANT_METHOD, "_scale", "_scale_inv", "_amax", global_denominator="_outer_scale_denominator"
+)
+MODELOPT_SIDECARS = FrozenSidecarScheme(
+    MODELOPT_QUANT_METHOD, "_weight_scale", "_weight_scale", "_weight_scale_2", unread=("_input_scale",)
+)
+
+
+@dataclass(frozen=True)
 class FrozenExpertSlot:
-    """One projection of a release's packed (NVFP4/MXFP8) expert layout: the live weight name, which the packed data
-    takes, and the release's stem for NVFP4's sidecars. The block scales sit under transformers'
-    ``<weight>_scale_inv`` conversion target."""
+    """One projection of a release's packed (NVFP4/MXFP8) expert layout: live weight name, hub stem, and sidecar
+    scheme."""
 
     weight: str
     hub_stem: str
+    sidecars: FrozenSidecarScheme = AMAX_DENOMINATOR_SIDECARS
 
     @property
     def scale(self) -> str:
-        return f"{self.weight}_scale_inv"
+        return f"{self.weight}{self.sidecars.block_scale_target}"
+
+    @property
+    def global_scale(self) -> str:
+        return f"{self.hub_stem}{self.sidecars.global_scale}"
+
+    @property
+    def global_denominator(self) -> str | None:
+        denominator = self.sidecars.global_denominator
+        return None if denominator is None else f"{self.hub_stem}{denominator}"
 
     @property
     def amax(self) -> str:
-        return f"{self.hub_stem}_amax"
+        return self.global_scale
 
     @property
-    def denominator(self) -> str:
-        return f"{self.hub_stem}_outer_scale_denominator"
+    def denominator(self) -> str | None:
+        return self.global_denominator
 
 
 @dataclass(frozen=True, eq=False)
@@ -267,7 +298,10 @@ INKLING2 = MoEFamilySpec(
     shared_expert_attrs=("shared_experts",),
     hub_conversion_keys=("inkling2",),
     # ``w13_weight`` is the interleaved gate/up, ``w2_weight`` the down projection.
-    frozen_expert_slots=(FrozenExpertSlot("gate_up_proj", "w13_weight"), FrozenExpertSlot("down_proj", "w2_weight")),
+    frozen_expert_slots=(
+        FrozenExpertSlot("gate_up_proj", "w13_weight", AMAX_DENOMINATOR_SIDECARS),
+        FrozenExpertSlot("down_proj", "w2_weight", AMAX_DENOMINATOR_SIDECARS),
+    ),
     # Every attention layer adds a learned relative-logits bias and a query-conditioned sink, which only the eager
     # path and this kernel carry. The short convolutions read the document starts of a packed row through the
     # family's patches (halo/models/families/inkling2.py).
@@ -371,6 +405,10 @@ MISTRAL4 = MoEFamilySpec(
 MUSE_SPARK = MoEFamilySpec(
     model_types=("muse_spark", "muse_spark_text"),
     balancing_slot=_E_SCORE_CORRECTION_BIAS,
+    frozen_expert_slots=(
+        FrozenExpertSlot("gate_up_proj", "gate_up_proj", MODELOPT_SIDECARS),
+        FrozenExpertSlot("down_proj", "down_proj", MODELOPT_SIDECARS),
+    ),
     expert_tp_refusal=(
         "each expert's output passes experts.post_expert_norm, an RMS norm over the whole latent, before its routing "
         "weight, so a norm over one expert-TP shard's partial output is not the norm of their sum"
@@ -380,6 +418,7 @@ MUSE_SPARK = MoEFamilySpec(
         "projector, so nothing shows an image row would train the function the release computes"
     ),
 )
+MUSE_SPARK_ATTENTION_TARGETS = r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)"
 # Gateless experts on a latent, stored per expert; no ``per_expert_keys``, as there is no gate half to name. Both engines
 # parse the release's own config schema (``llm_config``, ``vit_hidden_size``), which transformers absorbs at load.
 NEMOTRON_H = MoEFamilySpec(
@@ -577,10 +616,10 @@ def experts_container_attrs() -> tuple[str, ...]:
 
 @lru_cache(maxsize=1)
 def frozen_expert_sidecar_attrs() -> tuple[str, ...]:
-    """The per-expert sidecars of every declared frozen slot (block scales, NVFP4 ``amax``), which shard on the expert
-    axis with their weight; the scalar denominator replicates."""
+    """The per-expert sidecars of every declared frozen slot (block scales, NVFP4's global scale), which shard on the
+    expert axis with their weight; a scalar denominator replicates."""
     slots = (slot for spec in MOE_FAMILY_SPECS for slot in spec.frozen_expert_slots)
-    return tuple(dict.fromkeys(name for slot in slots for name in (slot.scale, slot.amax)))
+    return tuple(dict.fromkeys(name for slot in slots for name in (slot.scale, slot.global_scale)))
 
 
 @lru_cache(maxsize=1)

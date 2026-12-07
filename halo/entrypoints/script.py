@@ -292,7 +292,13 @@ def run_trainer(
         for line in extra_start_log or ():
             logger.info(f"  {line}")
 
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    if torch.cuda.is_available() and is_global_main_process():
+        peak_alloc_gib = torch.cuda.max_memory_allocated() / (1024**3)
+        peak_res_gib = torch.cuda.max_memory_reserved() / (1024**3)
+        logger.info(f"Peak CUDA memory (rank 0): allocated={peak_alloc_gib:.2f} GiB, reserved={peak_res_gib:.2f} GiB")
 
     trainer.cleanup_ep()
 

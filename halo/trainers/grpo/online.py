@@ -2,6 +2,7 @@
 installed in the training environment (ABI-incompatible extensions, older transformers than the image)."""
 
 import contextlib
+import inspect
 import logging
 import time
 import types
@@ -13,7 +14,6 @@ import torch
 import torch.distributed as dist
 import trl.generation.vllm_client as _trl_vllm_client
 import trl.generation.vllm_generation as _trl_vllm_generation
-from accelerate.utils import gather_object
 from trl import GRPOTrainer
 
 from halo.callbacks.phase_timer_callback import MICRO_STEP_END
@@ -27,6 +27,7 @@ from halo.env import (
 )
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
+from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -71,6 +72,14 @@ from halo.trainers.metrics.token_metrics import effective_loss_mask
 from halo.trainers.metrics.world_metrics import world_sums
 
 logger = logging.getLogger(__name__)
+
+_TRL_SINGLE_TURN_RETURNS_MASK = "sampling_mask" in inspect.getsource(GRPOTrainer._generate_single_turn)
+
+
+def _pack_single_turn_result(completion_ids: list[list[int]], logprobs: list[list[float]]):
+    if _TRL_SINGLE_TURN_RETURNS_MASK:
+        return completion_ids, logprobs, None
+    return completion_ids, logprobs
 
 
 class DistributedOnlineGRPOTrainer(
@@ -417,7 +426,9 @@ class DistributedOnlineGRPOTrainer(
         if not torch.cuda.is_available():
             return False
         pc = self.parallelism_config
-        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
+            return False
+        if pc.has_ep_group and self.use_vllm:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
         if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
@@ -444,6 +455,7 @@ class DistributedOnlineGRPOTrainer(
     def _ensure_universal_engines(self) -> None:
         if self._universal_ov_grpo is not None:
             return
+        from halo.trainers.grpo.in_engine.muse_spark_rollout import MuseSparkGenerator  # noqa: PLC0415
         from halo.trainers.grpo.in_engine.universal_generator import (  # noqa: PLC0415
             CoInferenceLoadBalancer,
             UniversalInEngineGenerator,
@@ -451,7 +463,13 @@ class DistributedOnlineGRPOTrainer(
         from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
 
         unwrapped = self.accelerator.unwrap_model(self.model)
-        self._universal_generator = UniversalInEngineGenerator(unwrapped, pad_token_id=self.pad_token_id)
+        if self.parallelism_config.has_ep_group:
+            ep_group = self.parallelism_config.ep_config().dispatch_ep_group
+            self._universal_generator = MuseSparkGenerator(
+                unwrapped, pad_token_id=self.pad_token_id, ep_group=ep_group
+            )
+        else:
+            self._universal_generator = UniversalInEngineGenerator(unwrapped, pad_token_id=self.pad_token_id)
         self._universal_ov_grpo = UniversalOVGRPOEngine(unwrapped)
         self._co_inf_balancer = CoInferenceLoadBalancer()
         if is_global_main_process():
@@ -490,8 +508,14 @@ class DistributedOnlineGRPOTrainer(
         rank = self.accelerator.process_index
         local_n = len(local_prompt_ids)
 
-        all_prompt_ids = gather_object(local_prompt_ids) if world_size > 1 else list(local_prompt_ids)
-        all_prompt_ids = [list(p) for p in all_prompt_ids]
+        if world_size > 1:
+            all_prompt_ids = combine_across_ranks(
+                [list(p) for p in local_prompt_ids],
+                lambda parts: [p for sub in parts for p in sub],
+                what="co-inference prompts",
+            )
+        else:
+            all_prompt_ids = [list(p) for p in local_prompt_ids]
         total_n = len(all_prompt_ids)
 
         n_vllm = self._co_inf_balancer.choose_vllm_count(total_n, world_size)
@@ -605,7 +629,7 @@ class DistributedOnlineGRPOTrainer(
             rank_comp_ids.append(c_ids)
             rank_logprobs.append(lps)
 
-        return rank_comp_ids, rank_logprobs
+        return _pack_single_turn_result(rank_comp_ids, rank_logprobs)
 
     def _in_engine_only_generate_single_turn(self, local_prompt_ids: list[list[int]]):
         """100% in-engine rollout on live trainer weights (0 ms weight sync, 0 vLLM server, W/W GPUs active)."""
@@ -623,6 +647,32 @@ class DistributedOnlineGRPOTrainer(
         min_p = 0.0 if raw_min_p is None else float(raw_min_p)
         rep_pen = float(getattr(self, "repetition_penalty", 1.0) or 1.0)
         max_tokens = int(getattr(self, "max_completion_length", 512) or 512)
+        if self.parallelism_config.has_ep_group and self.accelerator.num_processes > 1:
+            # Lockstep EP rollout: gather all ranks' prompts via ring-safe combine_across_ranks (zero NCCL P2P buffers).
+            local_prompts = [list(p) for p in local_prompt_ids]
+            all_prompts, rank_counts = combine_across_ranks(
+                local_prompts,
+                lambda parts: ([p for sub in parts for p in sub], [len(sub) for sub in parts]),
+                what="EP rollout prompts",
+            )
+            gen_out = self._universal_generator.generate(
+                all_prompts,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=local_top_k,
+                min_p=min_p,
+                repetition_penalty=rep_pen,
+                eos_token_ids=self._collect_stop_ids(),
+                seed=None,
+            )
+            rank_idx = self.accelerator.process_index
+            start = sum(rank_counts[:rank_idx])
+            end = start + rank_counts[rank_idx]
+            return _pack_single_turn_result(
+                list(gen_out["completion_ids"][start:end]), list(gen_out["logprobs"][start:end])
+            )
+
         gen_out = self._universal_generator.generate(
             [list(p) for p in local_prompt_ids],
             max_new_tokens=max_tokens,
@@ -634,7 +684,7 @@ class DistributedOnlineGRPOTrainer(
             eos_token_ids=self._collect_stop_ids(),
             seed=None,
         )
-        return list(gen_out["completion_ids"]), list(gen_out["logprobs"])
+        return _pack_single_turn_result(list(gen_out["completion_ids"]), list(gen_out["logprobs"]))
 
     def _calculate_rewards(self, *args, **kwargs):
         """Stash TRL's gathered per-function rewards, so the advantage hooks see the full group set."""

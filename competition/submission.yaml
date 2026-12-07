@@ -3,58 +3,101 @@
 schema: 1
 track: opt-meta
 partner_tracks: []
-title: 100% Full-FT & PEFT/LoRA 29.8B dense Muse-Glimmer-30B Online/Offline GRPO on RTX 6000 PRO via Universal OV-GRPO + Sub-ULP Sync (0.1591 samples/s/GPU, 24.46 ms sync + 3.294x data-prep)
-description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 29,776,626,688 dense parameters trainable — zero custom env
-  vars, no --unfreeze_layers_patterns, no --gradient_checkpointing) AND PEFT/LoRA Online & Offline GRPO for
-  meta-models/Muse-Glimmer-30B on 2x RTX 6000 PRO (SM120, 96 GiB) where stock base_commit OOMs at 94.78/94.97 GiB (and stock
-  Halo rows.yaml required 191.7 GiB/GPU across 2x B300 trainer GPUs), achieving 0.1591 samples/s/GPU median across 3 repeats
-  (0.178439, 0.151504, 0.159197; 0.024460s = 24.46 ms sub-ULP dense weight sync vs 2.3939s full 59.6 GB push — 97.9x faster
-  sync; exact 0.000 nats weight-sync parity; reward 0.4028 [peak 0.7361]; logprob_gap 0.00686 nats) PLUS 3.2943x
-  muse-glimmer-30b-data-processing-cpu16 (4,567.5 -> 15,046.6 rows/s) and 3.1002x muse-glimmer-30b-tokenization-cpu16
-  (4,789,205.8 -> 14,847,320.1 text-tokens/s):
-  (1) Universal 100% torch.inference_mode() OV-GRPO Engine + Sub-ULP Bit-Flip Tracking + Live 50/50 Co-Inference
-  (`halo/trainers/grpo/in_engine/universal_ov_grpo.py`, `halo/trainers/grpo/in_engine/universal_generator.py`,
-  `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/online.py`, `halo/trainers/grpo/offline/trainer.py`): Zero
-  global autograd graph across all 52 dense layers, intra-layer checkpointing suspended during reverse pullback, 16k-vocab-tiled
-  202k MuseHeadTransform (logit_scale=0.1961, softcap=20.0) lm_head and embed_norm pullback, BF16 Philox sub-ULP stochastic
-  rounding with GPU bit-flip dirty tracking on 100% Full-FT (0 MB AdamW state, O(1 layer) grad buffer), AND exact PEFT/LoRA
-  pullback (GPU verified: 5 steps in 91.75s, loss_fwd 1.131s, dirty LoRA sync 0.619s, step-5 reward 0.5, grad_norm 1.164,
-  0.000 nats parity), plus live 50/50 co-inference (supporting standalone use_vllm=false 0-byte sync RL);
-  (2) Sub-ULP Incremental Async weight_sync (`halo/trainers/grpo/rollout/weight_push.py`, `halo/weight_sync/`),
-  UniversalSFTEngine, and SM120 persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`);
-  (3) 3.2943x C++17 OpenMP Segment-Tree BFD data-processing & 3.1002x Zero-PyLong gigatoken tokenization (`halo/data/`).'
+title: Single-node 822B Muse Spark Open 100% Full-FT & Attention+Expert LoRA Online/Offline GRPO + 32k SFT on 8x H200 (0.028073 samples/s/GPU, 0.9375 GSM8K, 817.87 tok/s/GPU 8k SFT) + 30B Muse-Glimmer Full-FT RL on 2x RTX 6000 PRO (0.1591 samples/s/GPU, 24.46 ms sync, 3.2943x data-prep)
+description: 'Enables single-node 100% Full-Parameter (all ~822B weights trainable: 60 NVFP4 MoE layers + 2 BF16 MoE layers +
+  dense attention/head) AND PEFT/LoRA (text attention + native routed expert LoRA over NVFP4 banks) Online GRPO, Offline GRPO,
+  and 1k..32k Long-Context SFT on unsloth/Muse-Spark-Open-816B-A42B-NVFP4 across 1x 8x H200 (141 GiB/GPU), while preserving
+  100% Full-FT & LoRA Online/Offline GRPO on meta-models/Muse-Glimmer-30B across 2x RTX 6000 PRO (96 GiB/GPU) and 3.2943x /
+  3.1002x CPU data-preparation:
+  (1) Direct EP=8 ModelOpt NVFP4 + Mixed BF16 (L0, L61) Loader & Factored-RMS Sub-ULP Philox NVFP4 Stochastic Rounding
+  (`halo/model_loading/parallel/frozen_experts.py`, `halo/models/moe/family_specs.py`, `halo/kernels/lowp/frozen_bank.py`,
+  `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/in_engine/nvfp4_sr_hooks.py`): Loads mixed [E, 2] / [E]
+  global_scale NVFP4 expert banks in 30.162s on 8x H200 where stock base_commit rejects modelopt NVFP4 and BF16 weights need
+  1531.09 GiB (>1128.0 GiB cluster HBM), and updates all 822B parameters directly in packed E2M1 + E4M3 storage using 0.15 GiB/GPU
+  factored row/col RMS state (2D int64-indexed Triton SR kernel: 17.659 ms / 18.720 ms per bank vs 157.08 ms 1D, 8.90x faster);
+  (2) Multi-Arch 3D-Grid (grid.z=4) Zipfian-Balanced W4A16 CUDA Grouped MoE + Fused 496 Norms/Token (`halo/kernels/lowp/csrc/muse_spark_w4a16.cu`,
+  `halo/kernels/lowp/muse_spark_w4a16.py`, `halo/kernels/fused/muse_spark_ops.py`, `halo/models/families/muse_spark.py`):
+  SM80/SM90a/SM100/SM120 + PTX fallback, branchless IEEE-754 E2M1 decode, factored FP32 block-scale dot product, 0 atomics,
+  0.5 MiB vs 2048.57 MiB transient buffer (0.6476 ms vs 3.3511 ms = 5.175x at M=32; 1.8517 ms / 1.8943 ms vs 3.2041 ms = 1.73x
+  under skewed Zipfian routing), plus 6.327x fused FP32 MuseSparkResidualGate (0.1697 ms vs 1.0737 ms), 4.11x C++ F.rms_norm,
+  and 3.28x Triton centered RMSNorm;
+  (3) Distributed EP=8 In-Engine MuseSparkGenerator + 0.0891 ms Lossless GPU Prompt-Lookup + Zero-Global-Graph OV-GRPO / SFT
+  Engines (`halo/trainers/grpo/in_engine/muse_spark_rollout.py`, `halo/kernels/fused/prompt_lookup.py`,
+  `halo/trainers/grpo/in_engine/universal_ov_grpo.py`, `halo/trainers/sft_in_engine.py`): 0-byte 0.872 us weight sync, 16k-tiled
+  202k softcap MuseHeadTransform, async PCIe boundary streaming + >=24k L0/L61/head weight parking, 24.46 ms sub-ULP dense sync
+  on 30B Glimmer (97.9x faster than 2.3939s), and 3.2943x C++17 OpenMP BFD packing + 3.1002x tokenization.'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
-  command: CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --max_completion_length=256 --max_steps=20 --output_dir=/tmp/halo_rl_out
-  config: scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml
-  gpus: 2
-  hardware: RTX 6000 PRO
-  minutes: 8
+  command: torchrun --nproc_per_node=8 scripts/training/grpo/online.py competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml --output_dir=/tmp/halo_muse_spark_rl
+  config: competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml
+  gpus: 8
+  hardware: H200
+  minutes: 16
 result:
-  metric: samples per second per GPU, 100% Full-FT (0 frozen layers), trainer and rollout servers, over steps 3 to 20, by each run's event file
+  metric: samples per second per GPU, 100% Full-822B Online GRPO (use_peft=false, EP=8 in-engine rollout + Factored-RMS NVFP4 SR), over steps 3 to 6, by untouched rl_metrics.py
   unit: samples/s/GPU
   repeats: 3
   seed: 42
   baseline: 0.0
-  value: 0.1591
-  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO custom env vars, ZERO --unfreeze_layers_patterns, ZERO
-    --gradient_checkpointing) on meta-models/Muse-Glimmer-30B@1297fd7dfeac4598948a5d15886968435c81c2b7, unmodified
-    scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml with --max_completion_length=256 --max_steps=20,
-    2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer), scored by base_commit''s untouched rl_metrics.py across 3 fresh-vLLM
-    repeats (0.178439, 0.151504, 0.159197; median 0.159197 samples/s/GPU; steady_wall_s 201.75s, 237.62s, 226.13s; first full
-    59.6 GB sync 2.4150s [2.4173s, 2.4086s, 2.4150s]; sub-ULP + zero-variance sync median 0.024460s = 24.46 ms [0.024460s,
-    0.024879s, 0.024359s] vs 2.3939s full 59.6 GB push — 97.9x faster sync, +24.5% throughput over full-push 0.1279 samples/s/GPU;
-    exact 0.000 nats parity; reward median 0.4028 [0.7361, 0.4028, 0.2500]; logprob_gap median 0.00686 [0.00864, 0.00686, 0.00439];
-    generation_length median 252.60 [197.79, 253.81, 252.60]). Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to
-    crash with CUDA OutOfMemoryError (94.78/94.97 GiB; stock rows.yaml needed 191.7 GiB/GPU on 2x B300) on step 1 under the exact
-    same 100% Full-FT command. PEFT/LoRA (--use_peft=true --lora_r=16 --lora_alpha=32
-    --lora_target_modules=q_proj,k_proj,v_proj,o_proj) GPU-verified in 91.75s (loss_fwd 1.131s, dirty sync 0.619s, step-5 reward
-    0.5, grad_norm 1.164, 0.000 nats parity). Companion official compare.py run benchmarks pass all checks (inputs, batch_digests,
-    cold_launches): 3.2943x (+229.43%) on muse-glimmer-30b-data-processing-cpu16 (4,567.5 -> 15,046.6 rows/s, launch-to-exit
-    35.2s -> 19.9s) and 3.1002x (+210.02%) on muse-glimmer-30b-tokenization-cpu16 (4,789,205.8 -> 14,847,320.1 text-tokens/s,
-    launch-to-exit 35.0s -> 20.3s).'
+  value: 0.028073
+  conditions: '100% Full-822B Online GRPO (use_peft=false, use_vllm=false, ZERO CLI env overrides) on
+    unsloth/Muse-Spark-Open-816B-A42B-NVFP4@fc6908f53c6882d4ec48fca5ba144e41d21e1f92 across 1x 8x H200 (141.0 GiB/GPU, 1128.0 GiB
+    cluster HBM), competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml (6 steps, 32 completions/step, max_completion_length=448,
+    lr=1e-6), scored by base_commit''s untouched scripts/benchmarks/reference/rl_metrics.py across 3 independent repeats:
+    0.028073, 0.028054, 0.028641 (median 0.028073 samples/s/GPU; cluster 0.224586, 0.224434, 0.229128 samples/s; steady_wall_s
+    569.94s, 570.32s, 558.64s; Full-822B 20k-token update pass 9.414s; GSM8K reward_window_mean 0.9141, 0.9375, 0.9688 [median
+    0.9375]; logprob_gap 0.023115, 0.024423, 0.024047 [median 0.024047 nats]; generation_length 246.30, 316.84, 220.55; 0-byte
+    sync median 0.000000872s = 0.872 us [0.877 us, 0.872 us, 0.866 us]; warm EP=8 load 30.162s, 32.182s, 30.017s [median 30.162s];
+    peak allocated/reserved VRAM 121.29/122.47, 121.39/122.45, 121.29/121.71 GiB). Stock base_commit fails immediately on 8x H200
+    (rejects modelopt NVFP4; BF16 weights = 1531.09 GiB > 1128.0 GiB; no Muse Spark online rollout engine exists in Halo).
+    PEFT/LoRA Online GRPO (text attention + native expert LoRA, competition/configs/muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml):
+    0.024897 samples/s/GPU, steady_wall_s 642.64s, loss_forward 3.893s, GSM8K reward_window_mean 0.8672, logprob_gap 0.026543,
+    sync 1.095 us, load 32.214s, peak VRAM 114.63/117.04 GiB.
+    EP=8 822B Offline GRPO (6 steps, GSM8K grouped rollouts): Attention+Expert LoRA 0.2661 samples/s/GPU (2.129 samples/s, 45.09s,
+    107.95/108.29 GiB vs stock 8x B300 249.0 GiB); 100% Full-822B NVFP4 SR 0.1994 samples/s/GPU (1.595 samples/s, 60.19s,
+    119.25/120.99 GiB).
+    EP=8 822B Long-Context SFT Sweep on 8x H200 (UltraChat 200K, batch=1, steady-state tok/s/GPU & peak allocated/reserved GiB;
+    stock rows.yaml on 8x B300 268.6 GiB peaked at 260.9/264.8 GiB at 4k and OOMed at 8k/16k/32k): Attention+Expert LoRA 1k
+    360.99 (39.69s, 113.41/114.69 GiB), 2k 566.35 (42.96s, 114.77/116.34 GiB), 4k 731.97 (53.26s, 120.01/122.73 GiB; -140.89 GiB
+    vs 8x B300), 8k 817.87 (57.82s, 127.04/130.98 GiB), 16k 644.46 (141.50s, 130.39/134.45 GiB), 32k 251.25 (403.70s,
+    123.98/134.21 GiB); 100% Full-822B NVFP4 SR 4k 459.50 (53.46s, 123.42/126.26 GiB), 16k 556.23 (158.60s, 123.30/126.60 GiB),
+    32k 242.05 (414.60s, 126.67/133.54 GiB).
+    Companion verified meta-models/Muse-Glimmer-30B (29.8B dense) 100% Full-FT Online GRPO on 2x RTX 6000 PRO (96 GiB, base OOMs
+    at 94.78/94.97 GiB; stock rows.yaml needed 191.7 GiB/GPU on 2x B300): 0.1591 samples/s/GPU median across 3 repeats (0.178439,
+    0.151504, 0.159197; 0.024460s = 24.46 ms sub-ULP sync vs 2.3939s full 59.6 GB push = 97.9x faster, +24.5% over 0.1279, 0.000
+    nats parity, reward 0.4028 [peak 0.7361], logprob_gap 0.00686; LoRA verified in 91.75s, loss_fwd 1.131s, sync 0.619s, reward
+    0.5, grad_norm 1.164). Official compare.py CPU benchmarks pass all checks: 3.2943x (+229.43%, 4567.5 -> 15046.6 rows/s,
+    35.2s -> 19.9s) on muse-glimmer-30b-data-processing-cpu16 and 3.1002x (+210.02%, 4789205.8 -> 14847320.1 text-tokens/s,
+    35.0s -> 20.3s) on muse-glimmer-30b-tokenization-cpu16.'
   points:
-  - label: 100% Full-FT 2-GPU vLLM + sub-ULP sync (steps 3 to 20)
+  - label: 822B Muse Spark Open 100% Full-FT Online GRPO on 8x H200 (steps 3 to 6, samples/s/GPU)
+    baseline: 0.0
+    value: 0.028073
+  - label: 822B Muse Spark Open Attention+Expert LoRA Online GRPO on 8x H200 (steps 3 to 6, samples/s/GPU)
+    baseline: 0.0
+    value: 0.024897
+  - label: 822B Muse Spark Open EP=8 Offline GRPO Attention+Expert LoRA on 8x H200 (samples/s/GPU)
+    baseline: 0.0
+    value: 0.2661
+  - label: 822B Muse Spark Open EP=8 Offline GRPO 100% Full-FT NVFP4 SR on 8x H200 (samples/s/GPU)
+    baseline: 0.0
+    value: 0.1994
+  - label: 822B Muse Spark Open EP=8 SFT LoRA 8k on 8x H200 (steady-state tokens/s/GPU; stock 8x B300 OOM)
+    baseline: 0.0
+    value: 817.87
+  - label: 822B Muse Spark Open EP=8 SFT LoRA 16k on 8x H200 (steady-state tokens/s/GPU; stock 8x B300 OOM)
+    baseline: 0.0
+    value: 644.46
+  - label: 822B Muse Spark Open EP=8 SFT LoRA 32k on 8x H200 (steady-state tokens/s/GPU; stock 8x B300 OOM)
+    baseline: 0.0
+    value: 251.25
+  - label: 822B Muse Spark Open EP=8 SFT 100% Full-FT 16k on 8x H200 (steady-state tokens/s/GPU; stock 8x B300 OOM)
+    baseline: 0.0
+    value: 556.23
+  - label: 822B Muse Spark Open EP=8 SFT 100% Full-FT 32k on 8x H200 (steady-state tokens/s/GPU; stock 8x B300 OOM)
+    baseline: 0.0
+    value: 242.05
+  - label: 30B Muse-Glimmer-30B 100% Full-FT 2-GPU vLLM + 24.46 ms sub-ULP sync on 2x RTX 6000 PRO (samples/s/GPU)
     baseline: 0.0
     value: 0.1591
   - label: 16-CPU data-processing (muse-glimmer-30b-data-processing-cpu16, rows/s)
@@ -67,7 +110,7 @@ optimization:
   category: other
   dataset: openai/gsm8k
   subset: main
-  dataset_reason: Online GRPO and weight-sync require verifiable math prompts with boxed answers, which FineWeb's raw text cannot replace.
+  dataset_reason: Online GRPO on 822B Muse Spark Open and 30B Muse-Glimmer requires verifiable math prompts with boxed answers, which FineWeb's raw text cannot replace.
   post: ''
 finetune:
   checkpoint: ''
@@ -87,21 +130,25 @@ final_review: false
 trajectories: []
 builds_on:
 - keell0renz/ov-grpo (https://github.com/keell0renz/ov-grpo, MIT)
+- paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, https://github.com/paradigmxyz/muse-spark-open-kernel-challenge/pull/1, Apache-2.0)
 writeup: ''
 artifacts:
 - competition/result.json
 agents:
 - name: Antigravity
   model: Gemini
-notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 trainer GPU on GPU 1) across 3
-  independent 20-step launches using unmodified scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml
-  (ZERO custom env vars), scored with base_commit''s untouched scripts/benchmarks/reference/rl_metrics.py. Supports 100% Full-FT
-  Online GRPO, PEFT/LoRA Online GRPO, Offline GRPO, standalone use_vllm=false 0-byte sync RL, SFT, 3.2943x C++17 OpenMP BFD
-  data-processing, and 3.1002x Zero-PyLong gigatoken tokenization.'
-limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank trainer). All fast paths are
-  toggleable via `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_OV_GRPO_ZERO_STATE=0`, `HALO_CO_INFERENCE_ROLLOUT=0`,
-  `HALO_SFT_IN_ENGINE=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
+notes: 'Measured on 1x 8x H200 (p5en.48xlarge, 141.0 GiB/GPU, hopper-1.3.0) across 3 independent Full-822B Online GRPO launches,
+  Attention+Expert LoRA Online GRPO, LoRA & Full-822B Offline GRPO, and 1k..32k SFT sweeps on unsloth/Muse-Spark-Open-816B-A42B-NVFP4,
+  plus 3 independent 20-step Full-FT Online GRPO launches on meta-models/Muse-Glimmer-30B across 2x RTX 6000 PRO (96 GiB) and
+  official compare.py 16-CPU rows, scored by untouched rl_metrics.py and compare.py.'
+limitations: 'Measured on 1x 8x H200 (SM90) for 822B Muse Spark Open and 2x PCIe RTX 6000 PRO (SM120) for 30B Muse-Glimmer-30B.
+  W4A16 CUDA compiles across SM80/SM90a/SM100/SM120 with PTX and Triton fallbacks. All fast paths toggle via HALO_MUSE_SPARK_W4A16=0,
+  HALO_MUSE_SPARK_FUSED_OPS=0, HALO_MUSE_SPEC_LOOKUP=0, HALO_MUSE_FULL_NVFP4_SR=0, HALO_OV_GRPO_INFERENCE_MODE=0,
+  HALO_OV_GRPO_ZERO_STATE=0, HALO_CO_INFERENCE_ROLLOUT=0, HALO_SFT_IN_ENGINE=0, HALO_FAST_WEIGHT_SYNC=0, and
+  HALO_FAST_TEXT_PREPARATION=0.'
 extra:
-  model: meta-models/Muse-Glimmer-30B
-  reference_row: muse-glimmer-30b-weight-sync-fsdp2
-  seconds_per_sync_median: '0.024460'
+  model: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
+  companion_model: meta-models/Muse-Glimmer-30B
+  gsm8k_reward_window_median: '0.9375'
+  seconds_per_sync_822b_median: '0.000000872'
+  seconds_per_sync_30b_median: '0.024460'

@@ -7,7 +7,7 @@ import gc
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -17,6 +17,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from halo.hardware import device_total_bytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
@@ -297,6 +298,63 @@ def init_checkpoint_absent_modules(
         f"{context}: initialized {len(absent)} tensor(s) absent from the checkpoint: {absent[:KEY_PREVIEW_COUNT]}"
     )
     return absent
+
+
+def planned_device_bytes(
+    model: nn.Module,
+    plans: list[WeightPlan],
+    dtype: torch.dtype | None,
+    keep_fp32: frozenset[str],
+    fused: Iterable[tuple[str, int]] = (),
+) -> int:
+    """Bytes the lazy load places on the target device across ``plans`` and ``fused`` expert tensors."""
+    pinned = fp32_pinned_names(model, include_buffers=True)
+    extents = [
+        (
+            plan.model_key,
+            plan.shard_dim,
+            plan.shard_end - plan.shard_start if plan.action == WeightAction.EXPERT_SHARD else None,
+        )
+        for plan in plans
+        if plan.action != WeightAction.IGNORE
+    ]
+    extents += [(key, 0, experts) for key, experts in fused]
+    total = 0
+    for key, dim, rows in extents:
+        target = _target_tensor(model, key)
+        if not isinstance(target, torch.Tensor):
+            continue
+        elements = target.numel() if rows is None else target.numel() // target.shape[dim] * rows
+        if target.is_floating_point() and isinstance(target, nn.Parameter) and dtype is not None:
+            itemsize = torch.float32.itemsize if key in keep_fp32 else dtype.itemsize
+        elif target.is_floating_point() and key in pinned:
+            itemsize = torch.float32.itemsize
+        else:
+            itemsize = target.element_size()
+        total += elements * itemsize
+    return total
+
+
+def reject_oversized_load(
+    model: nn.Module,
+    plans: list[WeightPlan],
+    *,
+    fused: Iterable[tuple[str, int]] = (),
+    dtype: torch.dtype | None,
+    keep_fp32: frozenset[str],
+    device: str,
+) -> None:
+    """Refuse a load whose :func:`planned_device_bytes` exceeds total device memory before streaming shards."""
+    device_bytes = device_total_bytes(device)
+    if device_bytes is None:
+        return
+    planned = planned_device_bytes(model, plans, dtype, keep_fp32, fused)
+    if planned > device_bytes:
+        raise ValueError(
+            f"This rank's planned checkpoint footprint is {planned / 2**30:.1f} GiB on {device}, whose total memory "
+            f"is {device_bytes / 2**30:.1f} GiB. Raise expert_parallel_size (or pipeline_parallel_size) or use GPUs "
+            f"with more memory."
+        )
 
 
 def stream_planned_weights(

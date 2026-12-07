@@ -23,6 +23,13 @@ def current_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
 
+def device_total_bytes(device: str) -> int | None:
+    """Total memory of a ``cuda:N`` device, or ``None`` on CPU or without CUDA."""
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(torch.device(device)).total_memory
+
+
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
@@ -126,6 +133,17 @@ GPU_PEAK_FLOPS = {
     "L40S": GpuPeak(
         aliases=("L40S",),
         flops={"bf16": 366.5e12, "fp16": 366.5e12, "tf32": 183.0e12, "fp32": 91.6e12},
+    ),
+    "RTX_PRO_6000": GpuPeak(
+        aliases=("RTX PRO 6000", "PRO 6000"),
+        flops={
+            "bf16": 503.8e12,
+            "fp16": 503.8e12,
+            "fp8": 1007.6e12,
+            "fp4": 2015.2e12,
+            "tf32": 251.9e12,
+            "fp32": 125.9e12,
+        },
     ),
 }
 PEAK_KEY_BY_DTYPE = {torch.bfloat16: "bf16", torch.float16: "fp16"}

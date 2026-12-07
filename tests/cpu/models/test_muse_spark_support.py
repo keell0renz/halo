@@ -739,12 +739,12 @@ def test_weight_sync_is_refused_off_the_config_and_on_the_built_model(backend):
         reject_unsyncable_model(model, backend)
 
 
-def test_text_only_and_frozen_quantized_experts_are_refused_by_name():
+def test_text_only_is_refused_by_name_and_frozen_quantized_experts_passes_the_family_gate():
     config = tiny_family_model(_FAMILY).config
     with pytest.raises(ValueError, match="text_only_model=True cannot load model_type='muse_spark'"):
         resolve_auto_model_class(config, text_only=True)
-    with pytest.raises(ValueError, match="this checkpoint is 'muse_spark'"):
-        reject_frozen_experts_family(config)
+    reject_frozen_experts_family(config)
+    reject_frozen_experts_family(config.text_config)
 
 
 def test_the_flex_sliding_model_matches_the_sdpa_model_at_fp64():

@@ -13,6 +13,7 @@ from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
+from halo.env import ov_grpo_inference_mode, sft_in_engine_enabled
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
@@ -25,6 +26,7 @@ from halo.trainers.construction.trainer_rules import (
     reject_ep_layers_under_accelerate,
     reject_fsdp_knobs_under_qlora,
 )
+from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import has_trainable_nvfp4_banks, model_has_frozen_banks
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 logger = logging.getLogger(__name__)
@@ -202,10 +204,34 @@ class ModeSetupMixin:
         )
 
     def _apply_ep_fsdp2(self) -> None:
-        """FSDP2 for the EP (and EP+CP) gradient sync: experts FSDP-ignored, everything else sharded."""
+        """FSDP2 for the EP (and EP+CP) gradient sync: experts FSDP-ignored, everything else sharded.
+        Skipped for frozen-bank EP runs under the tiled in-engine trainers and standalone in-engine EP rollouts
+        (use_vllm=False), keeping non-experts replicated with rank-0 broadcast sync and zero FSDP AllGathers."""
         config = self.parallelism_config
         # Rank-block width, not the global world (identical without PP).
         if config.stage_world_size <= 1:
+            return
+        unwrapped = self._top_level_model() if hasattr(self, "_top_level_model") else self.model
+        in_engine_frozen_ep = (
+            not config.is_cp_mode
+            and not config.is_pp_mode
+            and not config.is_tp_mode
+            and model_has_frozen_banks(unwrapped)
+            and (sft_in_engine_enabled() or ov_grpo_inference_mode())
+            and self._replicated_non_experts_fit_vram(unwrapped)
+        )
+        if (
+            has_trainable_nvfp4_banks(unwrapped)
+            or in_engine_frozen_ep
+            or (config.has_ep_group and not getattr(self, "use_vllm", True))
+        ):
+            synced = self._broadcast_replicated_non_expert_params()
+            if is_global_main_process():
+                logger.info(
+                    "Keeping non-expert weights replicated across EP ranks (%d tensors synced from rank 0; "
+                    "zero-AllGather in-engine EP).",
+                    synced,
+                )
             return
         self._apply_ep_aware_dp_fsdp2(
             self.model,
@@ -213,6 +239,42 @@ class ModeSetupMixin:
             fallback_dp_size=config.stage_world_size,
             dp_replicate_size=config.dp_replicate_size,
         )
+
+    def _replicated_non_experts_fit_vram(self, model: nn.Module) -> bool:
+        """Return True when resident weights + replicated non-experts fit within 85% of per-GPU VRAM
+        (True on 141 GiB H200 / 180 GiB B200 / 288 GiB B300 / 96 GiB RTX PRO 6000; shards on 80 GiB H100)."""
+        if not torch.cuda.is_available():
+            return True
+        first_tensor = next(model.parameters(), None)
+        if first_tensor is None or not first_tensor.is_cuda:
+            return True
+        dev_idx = 0 if first_tensor.device.index is None else first_tensor.device.index
+        total_bytes = torch.cuda.get_device_properties(dev_idx).total_memory
+        seen: set[int] = set()
+        resident_bytes = 0
+        for tensor in (*model.parameters(), *model.buffers()):
+            if hasattr(tensor, "to_local") or not tensor.is_cuda:
+                continue
+            ptr = tensor.untyped_storage().data_ptr()
+            if ptr not in seen:
+                seen.add(ptr)
+                resident_bytes += tensor.untyped_storage().nbytes()
+        return resident_bytes <= int(total_bytes * 0.85)
+
+    def _broadcast_replicated_non_expert_params(self) -> int:
+        """COLLECTIVE over the world: align replicated non-expert floating-point parameters from rank 0 so per-rank
+        adapter draws never diverge when FSDP2 is skipped."""
+        sharded_expert_ids = self._get_sharded_expert_param_ids()
+        params = [
+            p
+            for p in self._top_level_model().parameters()
+            if p.is_floating_point() and id(p) not in sharded_expert_ids
+        ]
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            with torch.no_grad():
+                for param in params:
+                    nccl_safe_broadcast(param.data, src=0)
+        return len(params)
 
     def _apply_ep_tp_fsdp2(self) -> None:
         """The EP+TP DP leg: the 2D (dp, tp) mesh with EP modules left out. Through the TP entry point, so it runs the
