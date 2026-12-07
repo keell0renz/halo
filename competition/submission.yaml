@@ -9,11 +9,11 @@ description: 'Accelerates Halo''s end-to-end 16-CPU raw-text data-processing bak
   by 3.1226x (+212.26%, 5,425,214.0 -> 16,940,877.2 text-tokens/s) with 100% bit-identical batch digests across all repeats,
   while adding Universal 100% inference-mode OV-GRPO, UniversalSFTEngine, and standalone use_vllm=false 0-byte sync Online
   GRPO for Mistral-Small-4 (where vLLM/SGLang refuse mistral4 weight sync):
-  (1) Zero-PyLong Arrow -> Awkward -> Gigatoken + C++17 Buffer Finalizer (`halo/data/preprocessed/_fast_prep_cpp.py`,
+  (1) Zero-PyLong Arrow -> Awkward -> Gigatoken + C++17 Buffer Finalizer (`halo/data/preprocessed/fast_text_pack.py`,
   `halo/data/preprocessed/tokenization.py`): Feeds PyArrow StringArray chunks zero-copy into probe-verified `gigatoken`
   across 16 threads and applies truncation, EOS append, and empty-row compaction directly on flat `uint32`/`int32` buffers
   in C++17 without allocating 104M boxed Python `int`s or `str`s;
-  (2) Parallel C++17 OpenMP Segment-Tree Best-Fit-Decreasing (`bfd` / `bfd_split`) Packer (`halo/data/preprocessed/_fast_prep_cpp.py`,
+  (2) Parallel C++17 OpenMP Segment-Tree Best-Fit-Decreasing (`bfd` / `bfd_split`) Packer (`halo/data/preprocessed/fast_text_pack.py`,
   `halo/data/pipeline/coordinated_map.py`): Exact bit-for-bit replica of `trl.data_utils._pack_bfd` (`SegmentTree` + stable
   descending sort + FIFO `space_to_bin` queues) compiled cold per process into a cleaned `TemporaryDirectory` (`warm-up/median
   = 1.01`) and overlapped with multithreaded PyArrow Parquet + tokenizer loading (`halo/data/sources/loading.py`,

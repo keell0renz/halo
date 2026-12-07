@@ -26,7 +26,9 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.grpo.in_engine.universal_ov_grpo import should_enable_universal_zero_state
 from halo.trainers.metrics.world_metrics import WorldMetrics
+from halo.trainers.sft_in_engine import UniversalSFTEngine
 
 logger = logging.getLogger(__name__)
 
@@ -154,8 +156,6 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def create_optimizer(self, model=None):
         if self.optimizer is None and sft_in_engine_enabled() and torch.cuda.is_available():
-            from halo.trainers.grpo.in_engine.universal_ov_grpo import should_enable_universal_zero_state  # noqa: PLC0415
-
             unwrapped = self._top_level_model()
             if (
                 not self.parallelism_config.is_cp_mode
@@ -202,8 +202,6 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     def _fast_in_engine_training_step(self, model, inputs, num_items_in_batch=None):
         if not self._can_use_sft_in_engine(inputs):
             return None
-        from halo.trainers.sft_in_engine import UniversalSFTEngine  # noqa: PLC0415
-
         model.train()
         if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
             self.optimizer.train()
