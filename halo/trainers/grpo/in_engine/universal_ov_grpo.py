@@ -4,6 +4,7 @@ Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -68,7 +69,7 @@ class UniversalOVGRPOEngine:
         if self.lm_head is None:
             raise ValueError(f"{type(self.base_model).__name__} exposes no output embedding (lm_head).")
         self.embed_mod = model.get_input_embeddings()
-        self.final_norm = _find_final_norm(self.layer_backbone)
+        self.final_norm = find_final_norm(self.layer_backbone)
         self.embed_norm = getattr(self.layer_backbone, "embed_norm", None)
 
         if head_transform is not None:
@@ -180,7 +181,7 @@ class UniversalOVGRPOEngine:
         # 1. Single 100% torch.inference_mode() backbone forward (ZERO global autograd graph, ZERO [B, T, V] logits).
         for li in range(first_li, self.num_layers):
 
-            def _make_layer_pre_hook(idx: int):
+            def _build_layer_pre_hook(idx: int):
                 def _pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
                     # Snapshot shallow kwargs (clone dict container so later layers mutating shared_kv_states
                     # don't overwrite the snapshot, while keeping the final dict reference for Gemma-4 KV lookup).
@@ -192,7 +193,7 @@ class UniversalOVGRPOEngine:
 
                 return _pre_hook
 
-            handles.append(self.layers[li].register_forward_pre_hook(_make_layer_pre_hook(li), with_kwargs=True))
+            handles.append(self.layers[li].register_forward_pre_hook(_build_layer_pre_hook(li), with_kwargs=True))
 
         if self.final_norm is not None:
 
@@ -202,9 +203,7 @@ class UniversalOVGRPOEngine:
 
             handles.append(self.final_norm.register_forward_pre_hook(_norm_pre_hook))
 
-        import contextlib as _contextlib  # noqa: PLC0415
-
-        ctx_fn = autocast_ctx if callable(autocast_ctx) else _contextlib.nullcontext
+        ctx_fn = autocast_ctx if callable(autocast_ctx) else contextlib.nullcontext
         was_training = self.model.training
         self.model.eval()
         try:
@@ -240,7 +239,7 @@ class UniversalOVGRPOEngine:
         ref_lp_tok = ref_per_token_logps.float()[row_idx, col_idx] if ref_per_token_logps is not None else None
         seq_comp_lens = comp_bool.float().sum(dim=1)  # [B]
 
-        base_w, base_b, lm_lora = _extract_linear_and_lora(self.lm_head)
+        base_w, base_b, lm_lora = extract_linear_and_lora(self.lm_head)
         inv_temp = 1.0 / max(float(temperature), 1e-6)
 
         with torch.inference_mode():
@@ -385,13 +384,13 @@ class UniversalOVGRPOEngine:
             h_in_is_pos = len(args_inf) > 0 and isinstance(args_inf[0], torch.Tensor)
             if h_in_is_pos:
                 h_in_reg = args_inf[0].clone().detach().requires_grad_(True)
-                rest_args = tuple(_to_regular(a, reg_memo) for a in args_inf[1:])
+                rest_args = tuple(resolve_regular_tensors(a, reg_memo) for a in args_inf[1:])
                 layer_args: tuple[Any, ...] = (h_in_reg, *rest_args)
-                layer_kwargs = _to_regular(kwargs_inf, reg_memo)
+                layer_kwargs = resolve_regular_tensors(kwargs_inf, reg_memo)
             else:
                 h_in_reg = kwargs_inf["hidden_states"].clone().detach().requires_grad_(True)
-                layer_args = tuple(_to_regular(a, reg_memo) for a in args_inf)
-                layer_kwargs = _to_regular(kwargs_inf, reg_memo)
+                layer_args = tuple(resolve_regular_tensors(a, reg_memo) for a in args_inf)
+                layer_kwargs = resolve_regular_tensors(kwargs_inf, reg_memo)
                 layer_kwargs["hidden_states"] = h_in_reg
 
             # Prepare isolated shared_kv_states dict (Gemma-4 trailing KV-shared layers) with exact cross-layer grads.
@@ -410,7 +409,7 @@ class UniversalOVGRPOEngine:
                 layer_kwargs["shared_kv_states"] = local_skv
 
             layer_hooks = self._arm_layer_zero_state_hooks(layer_mod, lr_zero=lr_eff, sync_grads=sync_grads)
-            saved_gc = _suspend_gradient_checkpointing(layer_mod)
+            saved_gc = suspend_gradient_checkpointing(layer_mod)
             try:
                 with torch.enable_grad(), ctx_fn():
                     bump_forward_generation()
@@ -439,7 +438,7 @@ class UniversalOVGRPOEngine:
                         else:
                             d_shared_kv[sk_idx] = (k_r.grad.detach(), v_r.grad.detach())
             finally:
-                _restore_gradient_checkpointing(saved_gc)
+                restore_gradient_checkpointing(saved_gc)
                 for hh in layer_hooks:
                     hh.remove()
                 # Immediately destroy this layer's entire local graph before moving to layer li - 1.
@@ -605,7 +604,7 @@ class UniversalOVGRPOEngine:
             if not param.requires_grad or hasattr(param, "to_local"):
                 continue
 
-            def _make_hook(idx: int):
+            def _build_hook(idx: int):
                 def _on_grad(p: nn.Parameter) -> None:
                     g = p.grad
                     if g is None:
@@ -631,14 +630,14 @@ class UniversalOVGRPOEngine:
 
                 return _on_grad
 
-            hooks.append(param.register_post_accumulate_grad_hook(_make_hook(p_idx)))
+            hooks.append(param.register_post_accumulate_grad_hook(_build_hook(p_idx)))
         return hooks
 
 
 # --- internal ---
 
 
-def _suspend_gradient_checkpointing(module: nn.Module) -> list[nn.Module]:
+def suspend_gradient_checkpointing(module: nn.Module) -> list[nn.Module]:
     """Temporarily disable intra-layer ``gradient_checkpointing`` flags since Stage 3 already isolates 1 layer."""
     toggled: list[nn.Module] = []
     for sub in module.modules():
@@ -648,12 +647,12 @@ def _suspend_gradient_checkpointing(module: nn.Module) -> list[nn.Module]:
     return toggled
 
 
-def _restore_gradient_checkpointing(toggled: list[nn.Module]) -> None:
+def restore_gradient_checkpointing(toggled: list[nn.Module]) -> None:
     for sub in toggled:
         sub.gradient_checkpointing = True  # type: ignore[assignment]
 
 
-def _find_final_norm(layer_backbone: nn.Module) -> nn.Module | None:
+def find_final_norm(layer_backbone: nn.Module) -> nn.Module | None:
     for attr in _FINAL_NORM_ATTRS:
         mod = getattr(layer_backbone, attr, None)
         if isinstance(mod, nn.Module) and not isinstance(mod, nn.Identity):
@@ -661,7 +660,7 @@ def _find_final_norm(layer_backbone: nn.Module) -> nn.Module | None:
     return None
 
 
-def _extract_linear_and_lora(
+def extract_linear_and_lora(
     mod: nn.Module,
 ) -> tuple[nn.Parameter, nn.Parameter | None, tuple[nn.Parameter, nn.Parameter, float] | None]:
     """Return ``(base_w, base_b, (lora_a, lora_b, scaling) | None)`` for plain or PEFT LoRA Linear."""
@@ -679,7 +678,7 @@ def _extract_linear_and_lora(
     return mod.weight, getattr(mod, "bias", None), None
 
 
-def _to_regular(obj: Any, memo: dict[int, torch.Tensor]) -> Any:
+def resolve_regular_tensors(obj: Any, memo: dict[int, torch.Tensor]) -> Any:
     """Recursively convert ``torch.inference_mode()`` tensors into regular detached tensors (memoized)."""
     if isinstance(obj, torch.Tensor):
         if not obj.is_inference():
@@ -689,15 +688,15 @@ def _to_regular(obj: Any, memo: dict[int, torch.Tensor]) -> Any:
             memo[oid] = obj.clone().detach()
         return memo[oid]
     if isinstance(obj, tuple):
-        return tuple(_to_regular(x, memo) for x in obj)
+        return tuple(resolve_regular_tensors(x, memo) for x in obj)
     if isinstance(obj, list):
-        return [_to_regular(x, memo) for x in obj]
+        return [resolve_regular_tensors(x, memo) for x in obj]
     if isinstance(obj, dict):
-        return {k: _to_regular(v, memo) for k, v in obj.items()}
+        return {k: resolve_regular_tensors(v, memo) for k, v in obj.items()}
     return obj
 
 
-def _tensor_data(t: torch.Tensor) -> torch.Tensor:
+def get_raw_tensor_data(t: torch.Tensor) -> torch.Tensor:
     return t.detach().full_tensor() if hasattr(t, "full_tensor") else t.data
 
 
@@ -716,8 +715,8 @@ def _tiled_head_logprobs(
     m_comp = h_pred.shape[0]
     device = h_pred.device
     h_scaled = head_transform.scale_hidden(h_pred)  # [M, D]
-    w_raw = _tensor_data(w_base)
-    b_raw = _tensor_data(b_base) if b_base is not None else None
+    w_raw = get_raw_tensor_data(w_base)
+    b_raw = get_raw_tensor_data(b_base) if b_base is not None else None
     w_kept, b_kept = head_transform.kept_rows(w_raw, b_raw)
     vocab_n = int(w_kept.shape[0])
 
@@ -786,8 +785,8 @@ def _tiled_head_pullback(
     m_comp, hidden_d = h_pred.shape
     device = h_pred.device
     h_scaled = head_transform.scale_hidden(h_pred)  # [M, D]
-    w_raw = _tensor_data(w_base)
-    b_raw = _tensor_data(b_base) if b_base is not None else None
+    w_raw = get_raw_tensor_data(w_base)
+    b_raw = get_raw_tensor_data(b_base) if b_base is not None else None
     w_kept, b_kept = head_transform.kept_rows(w_raw, b_raw)
     vocab_n = int(w_kept.shape[0])
 

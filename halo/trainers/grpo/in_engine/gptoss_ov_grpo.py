@@ -400,19 +400,6 @@ class GptOssOVGRPOEngine:
         self._first_trainable_layer = self._find_first_trainable_layer()
         self._zero_state = self._resolve_zero_state()
 
-    def _resolve_zero_state(self) -> bool:
-        if ov_grpo_zero_state():
-            return True
-        if not torch.cuda.is_available():
-            return False
-        has_fullft_experts = any(
-            lb.w_gate_param is not None and lb.w_gate_param.requires_grad and not hasattr(lb.w_gate_param, "to_local")
-            for lb in self.weights.layers
-        )
-        if not has_fullft_experts:
-            return False
-        return should_enable_universal_zero_state(self.model)
-
     @torch.inference_mode()
     def run_microbatch(
         self,
@@ -533,7 +520,7 @@ class GptOssOVGRPOEngine:
                 cap_topk_ids[li] = topk_ids.to(torch.int16)
                 cap_topk_wts[li] = topk_wts
 
-            mlp_out = _moe_grouped_forward(
+            mlp_out = moe_grouped_forward(
                 norm_mlp,
                 topk_ids,
                 topk_wts,
@@ -862,6 +849,19 @@ class GptOssOVGRPOEngine:
         }
 
     # --- internal ---
+
+    def _resolve_zero_state(self) -> bool:
+        if ov_grpo_zero_state():
+            return True
+        if not torch.cuda.is_available():
+            return False
+        has_fullft_experts = any(
+            lb.w_gate_param is not None and lb.w_gate_param.requires_grad and not hasattr(lb.w_gate_param, "to_local")
+            for lb in self.weights.layers
+        )
+        if not has_fullft_experts:
+            return False
+        return should_enable_universal_zero_state(self.model)
 
     def _find_first_trainable_layer(self) -> int:
         if self.weights.backbone.embed_tokens.weight.requires_grad:
@@ -1261,7 +1261,7 @@ def _clip_is_ratio(
     return torch.clamp(ratio, min=clip_min, max=clip_max)
 
 
-def _moe_grouped_forward(
+def moe_grouped_forward(
     x: torch.Tensor,  # [N, D] bf16
     topk_ids: torch.Tensor,  # [N, K]
     topk_wts: torch.Tensor,  # [N, K] fp32

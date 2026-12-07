@@ -40,6 +40,13 @@ from halo.trainers.grpo.grpo_rules import (
     reject_unshared_rollout_func,
     require_vllm_server_mode,
 )
+from halo.trainers.grpo.in_engine.gptoss_generator import GptOssInEngineGenerator
+from halo.trainers.grpo.in_engine.gptoss_ov_grpo import GptOssLiveWeightView, GptOssOVGRPOEngine
+from halo.trainers.grpo.in_engine.universal_generator import CoInferenceLoadBalancer, UniversalInEngineGenerator
+from halo.trainers.grpo.in_engine.universal_ov_grpo import (
+    UniversalOVGRPOEngine,
+    should_enable_universal_zero_state,
+)
 from halo.trainers.grpo.logprob_scoring import ChunkedGRPOLogprobsMixin, ProtectedTokenEntropyMixin
 from halo.trainers.grpo.loss_forward_seam import LOSS_FORWARD_KNOB
 from halo.trainers.grpo.objective.advantages import (
@@ -329,10 +336,6 @@ class DistributedOnlineGRPOTrainer(
         if ov_grpo_inference_mode() and (self._can_use_gptoss_ov_grpo() or self._can_use_universal_ov_grpo()):
             use_zero = ov_grpo_zero_state()
             if not use_zero and torch.cuda.is_available():
-                from halo.trainers.grpo.in_engine.universal_ov_grpo import (  # noqa: PLC0415
-                    should_enable_universal_zero_state,
-                )
-
                 use_zero = should_enable_universal_zero_state(unwrapped)
             if use_zero:
                 unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
@@ -485,11 +488,6 @@ class DistributedOnlineGRPOTrainer(
     def _ensure_universal_engines(self) -> None:
         if self._universal_ov_grpo is not None:
             return
-        from halo.trainers.grpo.in_engine.universal_generator import (  # noqa: PLC0415
-            CoInferenceLoadBalancer,
-            UniversalInEngineGenerator,
-        )
-        from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
 
         unwrapped = self.accelerator.unwrap_model(self.model)
         self._universal_generator = UniversalInEngineGenerator(unwrapped, pad_token_id=self.pad_token_id)
@@ -675,11 +673,6 @@ class DistributedOnlineGRPOTrainer(
     def _ensure_gptoss_engines(self) -> None:
         if self._gptoss_weight_view is not None:
             return
-        from halo.trainers.grpo.in_engine.gptoss_generator import GptOssInEngineGenerator  # noqa: PLC0415
-        from halo.trainers.grpo.in_engine.gptoss_ov_grpo import (  # noqa: PLC0415
-            GptOssLiveWeightView,
-            GptOssOVGRPOEngine,
-        )
 
         unwrapped = self.accelerator.unwrap_model(self.model)
         ep_grp = self.parallelism_config.ep_group if self.parallelism_config.has_ep_group else None

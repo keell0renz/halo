@@ -22,7 +22,7 @@ from halo.kernels.gptoss_fast_moe import (
     gptoss_indirect_moe_slots,
 )
 from halo.kernels.gptoss_sink_attn import gptoss_sink_flash_attention, gptoss_sink_kv_decode_attn
-from halo.trainers.grpo.in_engine.gptoss_ov_grpo import GptOssLiveWeightView, _moe_grouped_forward
+from halo.trainers.grpo.in_engine.gptoss_ov_grpo import GptOssLiveWeightView, moe_grouped_forward
 
 logger = logging.getLogger(__name__)
 
@@ -562,7 +562,7 @@ class GptOssInEngineGenerator:
             )
             topk_vals, topk_ids = torch.topk(router_logits, k=self.top_k, dim=-1)
             topk_wts = F.softmax(topk_vals.float(), dim=-1)
-            mlp_out = _moe_grouped_forward(
+            mlp_out = moe_grouped_forward(
                 norm_mlp_2d,
                 topk_ids,
                 topk_wts,

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from transformers import GptOssConfig, GptOssForCausalLM
 
@@ -58,8 +60,6 @@ def _check_kernel_cell(
 
 
 def _check_model_patch_under_gc() -> dict[str, bool]:
-    import os  # noqa: PLC0415
-
     torch.manual_seed(7)
     device = torch.device("cuda")
     cfg_kwargs = {
