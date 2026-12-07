@@ -1,30 +1,6 @@
-"""Universal zero-global-graph inference-only ``OV-GRPO`` engine for Full-FT and PEFT/LoRA.
-
-Supports every Halo causal-LM and composite-VLM decoder family (``Muse-Glimmer``, ``Qwen3-MoE``, ``Gemma-4``,
-``Nemotron-H`` hybrid Mamba-2+MoE+Attn, ``GptOss``, etc.) in both **100% Full-FT** and **PEFT/LoRA** (arbitrary
-target modules including attention, MLP, MoE experts, Mamba projections, and ``lm_head``):
-
-  1. **100% ``torch.inference_mode()`` backbone forward**: zero global autograd graph across the 30–52 layers,
-     zero ``[B, T, V]`` logit allocation, trims trailing padding, skips capturing/backward on all frozen layers
-     below ``first_trainable_layer``.
-  2. **100% ``torch.inference_mode()`` 16k-vocab-tiled ``lm_head`` GRPO + IS (+ optional KL/PPO) pullback**:
-     exact ``HeadTransform`` (``hidden_scale``, ``logit_scale``, ``softcap``, ``vocab_size``) and exact LoRA
-     ``dA``/``dB`` support on ``lm_head`` with ``O(16k)`` peak vocab memory (~64 MB even on 262k vocab).
-  3. **Top-down single-layer isolated reverse pullback** (``layer[N-1] .. layer[first_trainable_layer]``):
-     - Processes one decoder block at a time and frees its boundary activation and local intermediates immediately
-       (``O(1 layer)`` activation peak, zero PyTorch ``gradient_checkpointing`` wrapper overhead).
-     - **Full-FT (or ``HALO_OV_GRPO_ZERO_STATE=1``)**: fires per-parameter ``post_accumulate_grad_hook`` inside
-       each block to reduce (if DDP), apply unbiased in-place BF16 Philox stochastic rounding
-       (``stochastic_rms_step_bf16_``), and set ``p.grad = None`` immediately (``0 MB`` AdamW state,
-       ``O(1 param)`` peak grad ~0.3 GiB).
-     - **PEFT/LoRA**: runs the exact same ``inference_mode`` forward, tiled ``lm_head`` pullback, and single-layer
-       isolated reverse pullback to compute exact LoRA ``dA``/``dB`` gradients (accumulated into ``p.grad`` for
-       AdamW, or updated in-place via Philox SR when ``HALO_OV_GRPO_ZERO_STATE=1``).
-     - Preserves exact cross-layer ``shared_kv_states`` gradients (Gemma-4) and ``norm_f`` / ``embeddings``
-       (Nemotron-H) automatically via Halo's model introspection utilities.
-
-Builds on public MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo).
-"""
+"""Universal zero-global-graph ``torch.inference_mode()`` OV-GRPO engine for Full-FT and PEFT/LoRA across dense, MoE,
+hybrid Mamba-2+MoE, and composite-VLM families (16k-tiled ``lm_head`` pullback + single-layer reverse pullback).
+Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
 
 from __future__ import annotations
 
@@ -37,11 +13,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.env import ov_grpo_zero_state
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.trainers.grpo.objective.logratio import clamp_ref_logps
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +35,11 @@ def should_enable_universal_zero_state(model: nn.Module) -> bool:
     first_param = next(model.parameters(), None)
     if first_param is None or not first_param.is_cuda:
         return False
-    total_gib = torch.cuda.get_device_properties(first_param.device).total_memory / (1024**3)
-    if total_gib > 120.0:
-        return False
+    total_bytes = torch.cuda.get_device_properties(first_param.device).total_memory
+    resident_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if not hasattr(p, "to_local"))
     trainable_elems = sum(p.numel() for p in model.parameters() if p.requires_grad and not hasattr(p, "to_local"))
-    return trainable_elems >= 10_000_000_000
+    est_adamw_bytes = resident_bytes + trainable_elems * 8 + 24 * (1024**3)
+    return trainable_elems >= 8_000_000_000 and est_adamw_bytes > int(total_bytes * 0.85)
 
 
 class UniversalOVGRPOEngine:
@@ -106,6 +84,10 @@ class UniversalOVGRPOEngine:
         self._step_counter = 0
         self._first_trainable_layer = 0
         self._zero_state = False
+        self._dirty_slots: dict[int, tuple[int, nn.Parameter]] | None = None
+        self._dirty_flags_gpu: torch.Tensor | None = None
+        self._ep_expert_param_bufs: dict[int, torch.Tensor] = {}
+        self._ep_layer_bufs: list[tuple[nn.Module, torch.Tensor]] = []
         self.refresh_trainability()
 
     @property
@@ -148,6 +130,7 @@ class UniversalOVGRPOEngine:
         loss_type: str = "grpo",
         pg_formulation: str = "reinforce",
         offline_row_denom: torch.Tensor | None = None,  # [B] fp32
+        min_log_prob: float | None = None,
         is_mode: str = "token_truncate",
         is_clip_min: float | None = None,
         is_clip_max: float | None = None,
@@ -155,6 +138,7 @@ class UniversalOVGRPOEngine:
         grad_accum_steps: int = 1,
         sync_grads: bool = True,
         lr_zero_state: float = 1e-5,
+        autocast_ctx: Any = None,
     ) -> dict[str, Any]:
         """Run 1 inference-only forward + 16k-tiled lm_head pullback + single-layer reverse pullback."""
         self._step_counter += 1
@@ -218,16 +202,17 @@ class UniversalOVGRPOEngine:
 
             handles.append(self.final_norm.register_forward_pre_hook(_norm_pre_hook))
 
+        import contextlib as _contextlib  # noqa: PLC0415
+
+        ctx_fn = autocast_ctx if callable(autocast_ctx) else _contextlib.nullcontext
         was_training = self.model.training
         self.model.eval()
         try:
-            with torch.inference_mode():
+            with torch.inference_mode(), ctx_fn():
                 bump_forward_generation()
                 backbone_out = self.backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
                 last_hidden = (
-                    backbone_out.last_hidden_state
-                    if hasattr(backbone_out, "last_hidden_state")
-                    else backbone_out[0]
+                    backbone_out.last_hidden_state if hasattr(backbone_out, "last_hidden_state") else backbone_out[0]
                 )  # [B, T_eff, D]
         finally:
             for h in handles:
@@ -248,7 +233,9 @@ class UniversalOVGRPOEngine:
         del last_hidden
 
         adv_tok = advantages.float()[row_idx] if advantages.dim() == 1 else advantages.float()[row_idx, col_idx]  # [M]
-        samp_lp_tok = sampling_per_token_logps.float()[row_idx, col_idx] if sampling_per_token_logps is not None else None
+        samp_lp_tok = (
+            sampling_per_token_logps.float()[row_idx, col_idx] if sampling_per_token_logps is not None else None
+        )
         old_lp_tok = old_per_token_logps.float()[row_idx, col_idx] if old_per_token_logps is not None else None
         ref_lp_tok = ref_per_token_logps.float()[row_idx, col_idx] if ref_per_token_logps is not None else None
         seq_comp_lens = comp_bool.float().sum(dim=1)  # [B]
@@ -283,6 +270,7 @@ class UniversalOVGRPOEngine:
                 loss_type=loss_type,
                 pg_formulation=pg_formulation,
                 offline_row_denom=offline_row_denom,
+                min_log_prob=min_log_prob,
                 is_mode=is_mode,
                 is_clip_min=is_clip_min,
                 is_clip_max=is_clip_max,
@@ -290,6 +278,42 @@ class UniversalOVGRPOEngine:
             )
 
             grad_coeff_tok = coeff_tok / float(max(grad_accum_steps, 1))
+            local_has_signal = int(bool(grad_coeff_tok.any()))
+
+        world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+        if world_size > 1 and sync_grads:
+            sig_t = torch.tensor([local_has_signal], device=self.device, dtype=torch.int32)
+            dist.all_reduce(sig_t, op=dist.ReduceOp.MAX)
+            has_grad_signal = bool(sig_t.item())
+        else:
+            has_grad_signal = bool(local_has_signal)
+
+        # Zero-variance group short-circuit (e.g. 0/4 or 4/4 binary rewards with beta=0):
+        # exact 0 gradient everywhere -> skip Pass 2 head pullback, skip all 30-52 layer VJPs, bump 0 _versions.
+        if not has_grad_signal:
+            cap_layer_inputs.clear()
+            cap_pre_norm[0] = None
+            if not self._zero_state:
+                with torch.inference_mode(False):
+                    for p in self.model.parameters():
+                        if p.requires_grad and p.grad is None:
+                            p.grad = torch.zeros_like(p)
+            logps_2d = torch.zeros((bsz, comp_width), device=self.device, dtype=torch.float32)
+            ratio_2d = torch.ones((bsz, comp_width), device=self.device, dtype=torch.float32)
+            logps_2d[row_idx, col_idx] = cur_lp_tok.clone()
+            ratio_2d[row_idx, col_idx] = w_is_tok.clone()
+            ratio_seq_2d = w_is_seq.clone().unsqueeze(1)
+            return {
+                "loss": loss_scalar.clone().detach(),
+                "logps_2d": logps_2d,
+                "ratio_2d": ratio_2d,
+                "ratio_seq_2d": ratio_seq_2d,
+            }
+
+        if self._zero_state:
+            self._begin_dirty_tracking_step()
+
+        with torch.inference_mode():
             compute_lm_w = bool(base_w.requires_grad)
             compute_lm_b = bool(base_b is not None and base_b.requires_grad)
             compute_lm_lora = bool(lm_lora is not None and (lm_lora[0].requires_grad or lm_lora[1].requires_grad))
@@ -335,7 +359,7 @@ class UniversalOVGRPOEngine:
             cap_pre_norm[0] = None
             norm_hooks = self._arm_layer_zero_state_hooks(self.final_norm, lr_zero=lr_eff, sync_grads=sync_grads)
             try:
-                with torch.enable_grad():
+                with torch.enable_grad(), ctx_fn():
                     norm_out = self.final_norm(pre_norm_reg)
                     norm_out.backward(d_h)
                 d_h = pre_norm_reg.grad.detach() if pre_norm_reg.grad is not None else d_h
@@ -386,8 +410,9 @@ class UniversalOVGRPOEngine:
                 layer_kwargs["shared_kv_states"] = local_skv
 
             layer_hooks = self._arm_layer_zero_state_hooks(layer_mod, lr_zero=lr_eff, sync_grads=sync_grads)
+            saved_gc = _suspend_gradient_checkpointing(layer_mod)
             try:
-                with torch.enable_grad():
+                with torch.enable_grad(), ctx_fn():
                     bump_forward_generation()
                     layer_out = layer_mod(*layer_args, **layer_kwargs)
                     y_h = layer_out[0] if isinstance(layer_out, tuple) else layer_out
@@ -414,6 +439,7 @@ class UniversalOVGRPOEngine:
                         else:
                             d_shared_kv[sk_idx] = (k_r.grad.detach(), v_r.grad.detach())
             finally:
+                _restore_gradient_checkpointing(saved_gc)
                 for hh in layer_hooks:
                     hh.remove()
                 # Immediately destroy this layer's entire local graph before moving to layer li - 1.
@@ -427,7 +453,7 @@ class UniversalOVGRPOEngine:
                     self._arm_layer_zero_state_hooks(self.embed_norm, lr_zero=lr_eff, sync_grads=sync_grads)
                 )
             try:
-                with torch.enable_grad():
+                with torch.enable_grad(), ctx_fn():
                     emb_out = self.embed_mod(input_ids)
                     if self.embed_norm is not None:
                         emb_out = self.embed_norm(emb_out)
@@ -435,6 +461,9 @@ class UniversalOVGRPOEngine:
             finally:
                 for hh in emb_hooks:
                     hh.remove()
+
+        if self._zero_state:
+            self._commit_dirty_tracking_step()
 
         # Sync LoRA / non-zero-state parameter gradients across DDP ranks when sync_grads is True.
         if (
@@ -466,6 +495,56 @@ class UniversalOVGRPOEngine:
 
     # --- internal ---
 
+    def _begin_dirty_tracking_step(self) -> None:
+        if self._dirty_slots is None:
+            slots: dict[int, tuple[int, nn.Parameter]] = {}
+            for idx, p in enumerate(self.model.parameters()):
+                slots[id(p)] = (idx, p)
+            self._dirty_slots = slots
+            self._dirty_flags_gpu = torch.zeros((max(len(slots), 1),), device=self.device, dtype=torch.int32)
+            self._ep_expert_param_bufs = {}
+            self._ep_layer_bufs = []
+            for _lname, ep_layer in named_ep_layers(self.model):
+                base_exp = list(ep_layer._base_expert_named_params())
+                if not base_exp:
+                    continue
+                first_p = base_exp[0][1]
+                if first_p.ndim >= 2 and first_p.shape[0] > 0:
+                    num_e = int(first_p.shape[0])
+                    step_buf = torch.zeros((num_e,), device=self.device, dtype=torch.int32)
+                    if getattr(ep_layer, "_halo_local_expert_dirty", None) is None:
+                        ep_layer._halo_local_expert_dirty = torch.zeros(  # type: ignore[attr-defined]
+                            (num_e,), device=self.device, dtype=torch.int32
+                        )
+                    self._ep_layer_bufs.append((ep_layer, step_buf))
+                    for _attr, ep_p in base_exp:
+                        self._ep_expert_param_bufs[id(ep_p)] = step_buf
+        if self._dirty_flags_gpu is not None:
+            self._dirty_flags_gpu.zero_()
+        for _ep_layer, step_buf in self._ep_layer_bufs:
+            step_buf.zero_()
+
+    def _dirty_views_for_param(self, param: nn.Parameter) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self._dirty_slots is None or self._dirty_flags_gpu is None:
+            return None, None
+        entry = self._dirty_slots.get(id(param))
+        if entry is None:
+            return None, None
+        slot = entry[0]
+        return self._dirty_flags_gpu[slot : slot + 1], self._ep_expert_param_bufs.get(id(param))
+
+    def _commit_dirty_tracking_step(self) -> None:
+        if self._dirty_slots is None or self._dirty_flags_gpu is None:
+            return
+        flags_cpu = self._dirty_flags_gpu.tolist()
+        for slot, p in self._dirty_slots.values():
+            if flags_cpu[slot] != 0:
+                torch.autograd.graph.increment_version(p)
+        for ep_layer, step_buf in self._ep_layer_bufs:
+            accum = getattr(ep_layer, "_halo_local_expert_dirty", None)
+            if accum is not None:
+                accum.bitwise_or_(step_buf)
+
     def _apply_or_accum_grad(
         self,
         param: nn.Parameter,
@@ -487,12 +566,15 @@ class UniversalOVGRPOEngine:
             dist.all_reduce(g, op=dist.ReduceOp.SUM)
             g.div_(float(dist.get_world_size()))
         if self._zero_state:
-            if param.data.is_cuda and param.data.dtype in (torch.bfloat16, torch.float32):
+            flag_out, exp_out = self._dirty_views_for_param(param)
+            if param.data.dtype in (torch.bfloat16, torch.float32):
                 stochastic_rms_step_bf16_(
                     param.data,
                     g,
                     lr_step=lr_zero,
                     seed=0x5A17_0000 ^ (self._step_counter * 1000003) ^ (id(param) & 0xFFFF),
+                    changed_flag_out=flag_out,
+                    per_expert_changed_out=exp_out,
                 )
             else:
                 g_f = g.float()
@@ -531,12 +613,15 @@ class UniversalOVGRPOEngine:
                     if sync_grads and world_size > 1:
                         dist.all_reduce(g, op=dist.ReduceOp.SUM)
                         g.div_(float(world_size))
-                    if p.data.is_cuda and p.data.dtype in (torch.bfloat16, torch.float32):
+                    flag_out, exp_out = self._dirty_views_for_param(p)
+                    if p.data.dtype in (torch.bfloat16, torch.float32):
                         stochastic_rms_step_bf16_(
                             p.data,
                             g,
                             lr_step=lr_zero,
                             seed=0x9E37_0000 ^ (step_id * 1000003) ^ (idx * 65537),
+                            changed_flag_out=flag_out,
+                            per_expert_changed_out=exp_out,
                         )
                     else:
                         g_f = g.float()
@@ -551,6 +636,21 @@ class UniversalOVGRPOEngine:
 
 
 # --- internal ---
+
+
+def _suspend_gradient_checkpointing(module: nn.Module) -> list[nn.Module]:
+    """Temporarily disable intra-layer ``gradient_checkpointing`` flags since Stage 3 already isolates 1 layer."""
+    toggled: list[nn.Module] = []
+    for sub in module.modules():
+        if getattr(sub, "gradient_checkpointing", False) is True:
+            sub.gradient_checkpointing = False  # type: ignore[assignment]
+            toggled.append(sub)
+    return toggled
+
+
+def _restore_gradient_checkpointing(toggled: list[nn.Module]) -> None:
+    for sub in toggled:
+        sub.gradient_checkpointing = True  # type: ignore[assignment]
 
 
 def _find_final_norm(layer_backbone: nn.Module) -> nn.Module | None:
@@ -796,6 +896,7 @@ def _compute_grpo_loss_and_coeff(
     loss_type: str,
     pg_formulation: str = "reinforce",
     offline_row_denom: torch.Tensor | None = None,
+    min_log_prob: float | None = None,
     is_mode: str,
     is_clip_min: float | None,
     is_clip_max: float | None,
@@ -822,13 +923,35 @@ def _compute_grpo_loss_and_coeff(
 
     # 2. Policy objective value and exact d(obj) / d(cur_lp_tok).
     if offline_row_denom is not None:
-        if pg_formulation == "prob_weighted":
-            pi_tok = torch.exp(cur_lp_tok)
-            per_tok_obj = -(pi_tok * adv_tok)
-            d_obj_dlp = -(pi_tok * adv_tok)
+        if min_log_prob is not None:
+            neg_clamped = (adv_tok < 0.0) & (cur_lp_tok < float(min_log_prob))
+            eff_lp_tok = torch.where(neg_clamped, torch.full_like(cur_lp_tok, float(min_log_prob)), cur_lp_tok)
+            dlp_dcur = torch.where(neg_clamped, torch.zeros_like(cur_lp_tok), torch.ones_like(cur_lp_tok))
         else:
-            per_tok_obj = -(cur_lp_tok * adv_tok)
-            d_obj_dlp = -adv_tok
+            eff_lp_tok = cur_lp_tok
+            dlp_dcur = torch.ones_like(cur_lp_tok)
+        if pg_formulation == "prob_weighted":
+            pi_tok = torch.exp(eff_lp_tok)
+            per_tok_obj = -(pi_tok * adv_tok)
+            d_obj_dlp = -(pi_tok * adv_tok) * dlp_dcur
+        else:
+            per_tok_obj = -(eff_lp_tok * adv_tok)
+            d_obj_dlp = -adv_tok * dlp_dcur
+        if beta != 0.0 and ref_lp_tok is not None:
+            eff_ref = (
+                torch.where(adv_tok < 0.0, ref_lp_tok.clamp(min=float(min_log_prob)), ref_lp_tok)
+                if min_log_prob is not None
+                else ref_lp_tok
+            )
+            eff_ref_clamped, _ = clamp_ref_logps(eff_ref, eff_lp_tok.detach())
+            kl_diff = eff_ref_clamped - eff_lp_tok
+            exp_diff = torch.exp(kl_diff)
+            per_tok_obj = per_tok_obj + float(beta) * (exp_diff - kl_diff - 1.0)
+            d_obj_dlp = d_obj_dlp + float(beta) * (1.0 - exp_diff) * dlp_dcur
+        denom_tok = offline_row_denom.float()[row_idx].clamp_min(1e-8)
+        coeff_tok = d_obj_dlp / denom_tok
+        loss_scalar = (per_tok_obj / denom_tok).sum()
+        return loss_scalar, coeff_tok, w_is_tok, w_is_seq
     elif old_lp_tok is None:
         # Online num_iterations == 1: ratio = exp(lp - lp.detach()) == 1.0, d(ratio)/d(lp) = 1.0.
         per_tok_obj = -(w_is_tok * adv_tok)

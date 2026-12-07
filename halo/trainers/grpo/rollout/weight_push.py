@@ -39,6 +39,7 @@ from halo.models.moe.balancing import (
     resolve_balancing_slot,
 )
 from halo.models.moe.config_fields import has_routed_experts
+from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
@@ -426,7 +427,15 @@ def _param_stamp(param: torch.nn.Parameter, folds: LoraFolds) -> tuple[tuple[int
 
 def _dense_co_load_group(name: str) -> str:
     """Group sibling projections that vLLM co-loads together (e.g. ``self_attn.{q,k,v,o}_proj`` + ``sinks``)."""
-    for marker in (".self_attn.", ".mlp."):
+    for marker in (
+        ".self_attn.",
+        ".attn.",
+        ".linear_attn.",
+        ".mixer.",
+        ".mlp.",
+        ".feed_forward.",
+        ".block_sparse_moe.",
+    ):
         idx = name.find(marker)
         if idx != -1:
             return name[: idx + len(marker) - 1]
@@ -553,6 +562,12 @@ def _commit_pushed_stamps(
         store = {}
         model._halo_pushed_stamps = store  # type: ignore[attr-defined]
     store[sender_key] = stamps
+    if len(store) <= 1:
+        for _lname, ep_layer in named_ep_layers(model):
+            dirty_buf = getattr(ep_layer, "_halo_local_expert_dirty", None)
+            if isinstance(dirty_buf, torch.Tensor):
+                with torch.inference_mode():
+                    dirty_buf.zero_()
 
 
 class _HubForwarder:
@@ -590,6 +605,29 @@ class _HubForwarder:
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
+
+    def accepts_partial_experts(self, layer_name: str, layer: EPMoELayerBase) -> bool:
+        """True when per-expert Hub keys bypass reverse ``WeightConverter`` merges and FP8 expansion."""
+        if self._fp8_plan is not None:
+            return False
+        layout = layer.FAMILY.expert_layout
+        if layout.kind not in (
+            ExpertLayoutKind.SEPARATE_GLU,
+            ExpertLayoutKind.SEPARATE_MLP,
+            ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT,
+        ):
+            return False
+        sample_leaf = layout.per_expert_keys[0] if layout.per_expert_keys else "up_proj"
+        sample_key = f"{layout.key_prefix}0.{sample_leaf}.weight"
+        name = f"{layer_name}.{layer.FAMILY.to_hub_key(sample_key)}"
+        if self._peft_prefix is not None:
+            name = plain_peft_param_name(name, self._peft_prefix)
+            if name is None:
+                return False
+        if not self._conversions:
+            return True
+        _, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
+        return claimed_by is None
 
     def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
@@ -658,17 +696,34 @@ def _send_ep_expert_weights(
     *,
     forwarding_rank: int = FORWARDING_RANK,
     dirty_ep: set[str] | None = None,
+    allow_partial_experts: bool = False,
 ) -> None:
     """COLLECTIVE. Each layer is delivered to ``forwarding_rank`` alone, and layer k+1's gather is issued before layer k
     is forwarded (``HALO_WEIGHT_SYNC_GATHER_AHEAD`` layers ahead, 0 for strictly in turn), in one order on every rank.
     The retained assembly is the sync's largest rank-local allocation, so it runs under ``guard`` and retaining stops
     after a failure. The gather stays in step through a failed retained receive
     (:meth:`~halo.distributed.expert_parallel.moe_layer.gather.EPGatherMixin.gather_expert_tensors`)."""
-    layers = [
-        (name, layer) for name, layer in ep_layers.items() if dirty_ep is None or name in dirty_ep
-    ]
+    layers = [(name, layer) for name, layer in ep_layers.items() if dirty_ep is None or name in dirty_ep]
     if not layers:
         return
+    per_layer_active: dict[str, set[int]] = {}
+    if allow_partial_experts:
+        dist_multi = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        for lname, layer in layers:
+            if layer.ep_config.ep_size != 1 or layer.expert_tp_size != 1 or layer.has_expert_lora:
+                continue
+            local_dirty = getattr(layer, "_halo_local_expert_dirty", None)
+            if not isinstance(local_dirty, torch.Tensor):
+                continue
+            if dist_multi:
+                buf = local_dirty.clone()
+                dist.all_reduce(buf, op=dist.ReduceOp.MAX)
+                mask_list = buf.tolist()
+            else:
+                mask_list = local_dirty.tolist()
+            if forwarder is not None and forwarder.accepts_partial_experts(lname, layer):
+                per_layer_active[lname] = {i for i, v in enumerate(mask_list) if v != 0}
+
     ahead = weight_sync_gather_ahead()
     stream = collective_side_stream() if ahead else None
     issued: deque = deque()
@@ -676,14 +731,16 @@ def _send_ep_expert_weights(
     def issue(index: int) -> None:
         # Only the forwarding rank needs the assembled layer, and only while it can still send it.
         retain = forwarder is not None and guard.reason is None
+        lname, layer = layers[index]
         # The native expert LoRA is folded here; the PEFT adapters, never on experts, fold in the dense push.
         gather = partial(
-            layers[index][1].start_gather_expert_state_dict,
+            layer.start_gather_expert_state_dict,
             device="cuda",
             merge_lora=True,
             retain=retain,
             dst=forwarding_rank,
             stream=stream,
+            active_experts=per_layer_active.get(lname) if retain else None,
         )
         # Guarded only where it retains: elsewhere a raise is a group-wide failure, not this rank's own.
         issued.append(guard.run(gather) if retain else gather())
@@ -782,20 +839,25 @@ def gather_and_send_weights(
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
 
-    is_zero_fullft = bool(
-        getattr(model, "_halo_zero_state_fullft", False)
-        or getattr(base_transformers_model(model), "_halo_zero_state_fullft", False)
-    )
-    sender_key = None if is_zero_fullft else _resolve_incremental_sender_key(sender)
+    sender_key = _resolve_incremental_sender_key(sender)
     dirty_ep: set[str] | None = None
     dirty_dense: set[str] | None = None
     send_hand_sliced = True
     current_stamps: dict | None = None
+    allow_partial_experts = False
     if sender_key is not None:
         dirty_ep, dirty_dense, send_hand_sliced, current_stamps = _compute_dirty_sets(
             model, sender_key, ep_layers, folds, base_cfg
         )
-        if dirty_ep is not None and not dirty_ep and dirty_dense is not None and not dirty_dense and not send_hand_sliced:
+        prev_store = getattr(model, "_halo_pushed_stamps", {})
+        allow_partial_experts = dirty_ep is not None and len(prev_store) <= 1
+        if (
+            dirty_ep is not None
+            and not dirty_ep
+            and dirty_dense is not None
+            and not dirty_dense
+            and not send_hand_sliced
+        ):
             if _pending_stamps_out is not None:
                 _pending_stamps_out.append((sender_key, current_stamps))
             else:
@@ -809,7 +871,13 @@ def gather_and_send_weights(
         if sender
         else None
     )
-    _send_ep_expert_weights(ep_layers, forwarder, guard, dirty_ep=dirty_ep)
+    _send_ep_expert_weights(
+        ep_layers,
+        forwarder,
+        guard,
+        dirty_ep=dirty_ep,
+        allow_partial_experts=allow_partial_experts,
+    )
     _send_engine_loaded_buffers(ep_layers, forwarder, base_cfg, dirty_ep=dirty_ep)
     _send_dense_weights(
         model,

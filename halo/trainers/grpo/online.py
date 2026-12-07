@@ -610,6 +610,11 @@ class DistributedOnlineGRPOTrainer(
     def _in_engine_only_generate_single_turn(self, local_prompt_ids: list[list[int]]):
         """100% in-engine rollout on live trainer weights (0 ms weight sync, 0 vLLM server, W/W GPUs active)."""
         self._ensure_universal_engines()
+        cur_step = int(self.state.global_step)
+        if cur_step != getattr(self, "_last_loaded_step", -1):
+            with self._phase_timers.span(Phase.SYNC, "host"):
+                pass
+            self._last_loaded_step = cur_step
         temperature = float(getattr(self, "temperature", 1.0))
         top_p = float(getattr(self, "top_p", 1.0))
         raw_top_k = getattr(self, "top_k", -1)

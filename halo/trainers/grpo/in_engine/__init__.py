@@ -1,1 +1,1 @@
-"""In-engine inference-only rollout generator and OV-GRPO engine."""
+"""In-engine inference and OV-GRPO training engines over live Halo policy weights."""

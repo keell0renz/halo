@@ -32,11 +32,13 @@ class ExpertGather:
         *,
         device: torch.device | str,
         ready: torch.cuda.Event | None,
+        active_experts: set[int] | None = None,
     ):
         self._layout = layout
         self._gathered = gathered
         self._device = device
         self._ready = ready
+        self._active_experts = active_experts
 
     def finish(self) -> dict:
         """The hub-layout tensors on ``device``; ``{}`` where nothing was retained."""
@@ -46,7 +48,11 @@ class ExpertGather:
             stream.wait_event(self._ready)
             for tensor in gathered.values():
                 tensor.record_stream(stream)
-        return to_hub_expert_tensors(self._layout, gathered, device=self._device) if gathered else {}
+        return (
+            to_hub_expert_tensors(self._layout, gathered, device=self._device, active_experts=self._active_experts)
+            if gathered
+            else {}
+        )
 
 
 class EPGatherMixin:
@@ -130,6 +136,7 @@ class EPGatherMixin:
         retain: bool = True,
         dst: int | None = None,
         stream: torch.cuda.Stream | None = None,
+        active_experts: set[int] | None = None,
     ) -> ExpertGather:
         """COLLECTIVE (see :meth:`gather_expert_tensors`). Issues this layer's gather and returns before it completes
         when ``stream`` is given, so the caller can forward the previous layer meanwhile; the collective order on
@@ -145,7 +152,7 @@ class EPGatherMixin:
             )
         layout = self.FAMILY.expert_layout
         if dst is not None and not group_holds_rank(self.ep_config.process_group, dst):
-            return ExpertGather(layout, {}, device=device, ready=None)
+            return ExpertGather(layout, {}, device=device, ready=None, active_experts=active_experts)
         caller = torch.cuda.current_stream() if stream is not None else None
         with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
             if stream is not None:
@@ -164,7 +171,7 @@ class EPGatherMixin:
             if stream is not None:
                 ready = torch.cuda.Event()
                 ready.record(stream)
-        return ExpertGather(layout, gathered, device=device, ready=ready)
+        return ExpertGather(layout, gathered, device=device, ready=ready, active_experts=active_experts)
 
     def gather_expert_state_dict(
         self,
