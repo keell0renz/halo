@@ -174,6 +174,12 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
                 _ = fused_lowp_grouped_mm_bwd_dx(dy, d1, s1, g1, bank.quant_format, offs)
 
 
+def is_loop_bank_cached(bank: FrozenExpertBank, dtype: torch.dtype) -> bool:
+    """Whether ``bank`` already holds a dequantized ``dtype`` copy in the looped-layer cache."""
+    key = (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
+    return key in _loop_bank_cache
+
+
 def evict_frozen_bank_caches() -> None:
     """Release all cached BF16 dequantized expert banks to reclaim VRAM on long-context steps."""
     _loop_bank_cache.clear()

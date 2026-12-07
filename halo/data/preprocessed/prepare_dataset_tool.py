@@ -21,6 +21,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed.fast_text_pack import warm_fast_prep_lib_async
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -85,9 +86,7 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     if fast_text_preparation() and config.mode == "text":
-        from halo.data.preprocessed._fast_prep_cpp import warmup_fast_prep_lib_async  # noqa: PLC0415
-
-        warmup_fast_prep_lib_async()
+        warm_fast_prep_lib_async()
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
@@ -354,9 +353,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
             dataset = load_input_dataset(args)
         else:
-            from halo.data.preprocessed._fast_prep_cpp import warmup_fast_prep_lib_async  # noqa: PLC0415
-
-            warmup_fast_prep_lib_async()
+            warm_fast_prep_lib_async()
             with ThreadPoolExecutor(max_workers=2) as load_pool:
                 tok_fut = load_pool.submit(load_tokenizer, config)
                 ds_fut = load_pool.submit(load_input_dataset, args)

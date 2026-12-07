@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +40,8 @@ from halo.model_loading.parallel.ep import load_ep_model_lazy
 from halo.model_loading.parallel.model_source import resolve_model_source
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.moe.family_specs import INKLING2
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -1581,7 +1584,7 @@ def install_fast_inkling2_attention(text_model: nn.Module) -> None:
         if getattr(module, "_in_engine_fast_patched", False):
             continue
 
-        def _make_patched(attn_mod: nn.Module):
+        def _build_patched_forward(attn_mod: nn.Module):
             def _fast_attn_forward(
                 hidden_states: torch.Tensor,
                 *args: Any,
@@ -1626,7 +1629,7 @@ def install_fast_inkling2_attention(text_model: nn.Module) -> None:
 
             return _fast_attn_forward
 
-        module.forward = _make_patched(module)
+        module.forward = _build_patched_forward(module)
         module._enable_qk_bwd = True
         module._in_engine_fast_patched = True
 
@@ -1960,8 +1963,8 @@ def _grouped_mm_dispatch(
     if _can_use_cuda_grouped_mm(mat_a, mat_b_col):
         try:
             return fast_grouped_mm(mat_a.contiguous(), mat_b_col, offs=offs)
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            logger.debug("Grouped MM fast path unavailable (%s); falling back to per-expert matmul.", exc)
     out = mat_a.new_empty((mat_a.shape[0], mat_b_col.shape[2]))
     offs_cpu = offs.tolist()
     start = 0
@@ -1986,8 +1989,8 @@ def _grouped_mm_bwd_dispatch(
             ga = fast_grouped_mm(grad_c, mat_b_col.transpose(-2, -1), offs=offs) if needs_a else None
             gb = fast_grouped_mm(mat_a.contiguous().transpose(-2, -1), grad_c, offs=offs) if needs_b else None
             return ga, gb
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            logger.debug("Grouped MM fast path unavailable (%s); falling back to per-expert matmul.", exc)
     ga = grad_c.new_empty((grad_c.shape[0], mat_b_col.shape[1]), dtype=mat_a.dtype) if needs_a else None
     gb = (
         torch.zeros(

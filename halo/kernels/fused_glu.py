@@ -253,7 +253,7 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     return out
 
 
-def _glu_backward(
+def glu_backward(
     gate: torch.Tensor,
     up: torch.Tensor,
     grad_out: torch.Tensor,
@@ -296,7 +296,7 @@ class _FusedGLU(torch.autograd.Function):
             torch.empty_like(gate, memory_format=torch.contiguous_format),
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
-        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
+        glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
         return dgate.view(ctx.shape), dup.view(ctx.shape), None
 
 
@@ -319,7 +319,7 @@ class _FusedPackedGLU(torch.autograd.Function):
         (rows2d,) = ctx.saved_tensors
         width = rows2d.shape[-1] // 2
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-        _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
+        glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
         return grad.view(ctx.shape), None
 
 

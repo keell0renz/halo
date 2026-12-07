@@ -10,6 +10,7 @@ from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, l
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
+from halo.data.preprocessed.fast_text_pack import warm_fast_prep_lib_async
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
 from halo.data.render_columns import (
@@ -99,9 +100,7 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
                     and launcher_global_world_size() <= 1
                     and os.path.isfile(key)
                 ):
-                    from halo.data.preprocessed._fast_prep_cpp import warmup_fast_prep_lib_async  # noqa: PLC0415
-
-                    warmup_fast_prep_lib_async()
+                    warm_fast_prep_lib_async()
                     return DatasetDict({"train": Dataset(pq.read_table(key, use_threads=True))})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

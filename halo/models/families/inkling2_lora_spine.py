@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.env import fused_lowp_max_routed_tokens, inkling2_exact_loop_spine, inkling2_fused_glu
-from halo.kernels.fused_glu import GluCombine, _glu_backward
+from halo.kernels.fused_glu import GluCombine, glu_backward
 from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.inkling2_flash_attention import (
@@ -27,10 +27,10 @@ from halo.kernels.inkling2_ops import (
     inkling2_short_conv_k4_bwd_dx,
 )
 from halo.kernels.lowp.frozen_bank import (
-    _loop_bank_cache,
     evict_frozen_bank_caches,
     frozen_bank_mm_bwd_dx,
     frozen_bank_mm_fwd,
+    is_loop_bank_cached,
 )
 from halo.kernels.moe_permute import build_inv_map, gather_reduce_rows, weighted_unpermute_bwd
 from halo.kernels.moe_route_sort import sort_routing_by_expert
@@ -216,8 +216,7 @@ def _pending_loop_bank_bytes(text_model: nn.Module, n_tok: int, dtype: torch.dty
         mlp = text_model.layers[l_idx].mlp
         if _is_ep_inkling2_moe(mlp) and mlp.has_frozen_banks:
             for bank in mlp.frozen_expert_banks():
-                key = (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
-                if key not in _loop_bank_cache:
+                if not is_loop_bank_cached(bank, dtype):
                     pending += bank.num_experts * bank.out_features * bank.in_features * elem_bytes
     return pending
 
@@ -291,7 +290,7 @@ def _swiglu_bwd_packed(mlp: Any, gate_up: torch.Tensor, d_act: torch.Tensor) -> 
     if gate_up.is_cuda and isinstance(combine, GluCombine) and combine._is_enabled():
         width = gate_up.shape[-1] // 2
         d_gu = torch.empty_like(gate_up)
-        _glu_backward(
+        glu_backward(
             gate_up[:, :width],
             gate_up[:, width:],
             d_act,
