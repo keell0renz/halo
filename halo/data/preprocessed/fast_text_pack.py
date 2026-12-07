@@ -21,6 +21,18 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
+
+try:
+    import awkward as ak
+except ImportError:
+    ak = None  # type: ignore[assignment]
+
+try:
+    import gigatoken
+except ImportError:
+    gigatoken = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 _CPP_SOURCE = r"""
@@ -48,7 +60,7 @@ struct Bin {
 
 class SegmentTree {
 public:
-    explicit SegmentTree(int32_t maxval) : maxval_(maxval) {
+    explicit SegmentTree(int32_t maxval) {
         tree_size_ = 1;
         while (tree_size_ < maxval) {
             tree_size_ <<= 1;
@@ -91,7 +103,6 @@ public:
     }
 
 private:
-    int32_t maxval_;
     int32_t tree_size_;
     std::vector<int32_t> tree_;
 };
@@ -208,6 +219,8 @@ void* halo_pack_bfd_plan(
 
     #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads > 0 ? num_threads : 1)
+    #else
+    (void)num_threads;
     #endif
     for (int64_t b = 0; b < num_batches; ++b) {
         const int64_t r_start = b * batch_rows;
@@ -329,6 +342,8 @@ void halo_pack_bfd_materialize_i32(
 
     #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads > 0 ? num_threads : 1)
+    #else
+    (void)num_threads;
     #endif
     for (int64_t b = 0; b < num_batches; ++b) {
         const BatchResult& res = plan->batches[static_cast<size_t>(b)];
@@ -373,39 +388,39 @@ void halo_pack_bfd_free(void* plan_ptr) {
 }  // extern "C"
 """
 
-_LIB_LOCK = threading.Lock()
-_LIB_HANDLE: ctypes.CDLL | None = None
-_LIB_FAILED = False
-_TEMP_DIR: tempfile.TemporaryDirectory[str] | None = None
+_lib_lock = threading.Lock()
+_lib_handle: ctypes.CDLL | None = None
+_lib_failed = False
+_temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
 
 def _cleanup_temp_dir() -> None:
-    global _TEMP_DIR
-    if _TEMP_DIR is not None:
+    global _temp_dir
+    if _temp_dir is not None:
         with contextlib.suppress(Exception):
-            _TEMP_DIR.cleanup()
-        _TEMP_DIR = None
+            _temp_dir.cleanup()
+        _temp_dir = None
 
 
 def get_fast_prep_lib() -> ctypes.CDLL | None:
     """Compile and load the per-process C++17 helper once per Python process (strictly cold across launches)."""
-    global _LIB_HANDLE, _LIB_FAILED, _TEMP_DIR
-    if _LIB_HANDLE is not None:
-        return _LIB_HANDLE
-    if _LIB_FAILED:
+    global _lib_handle, _lib_failed, _temp_dir
+    if _lib_handle is not None:
+        return _lib_handle
+    if _lib_failed:
         return None
-    with _LIB_LOCK:
-        if _LIB_HANDLE is not None:
-            return _LIB_HANDLE
-        if _LIB_FAILED:
+    with _lib_lock:
+        if _lib_handle is not None:
+            return _lib_handle
+        if _lib_failed:
             return None
         compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
         if compiler is None:
-            _LIB_FAILED = True
+            _lib_failed = True
             return None
         tmpdir = tempfile.TemporaryDirectory(prefix="halo_fast_prep_")
         atexit.register(_cleanup_temp_dir)
-        _TEMP_DIR = tmpdir
+        _temp_dir = tmpdir
         src_path = os.path.join(tmpdir.name, "fast_prep.cpp")
         so_path = os.path.join(tmpdir.name, "fast_prep.so")
         with open(src_path, "w", encoding="utf-8") as fh:
@@ -419,18 +434,18 @@ def get_fast_prep_lib() -> ctypes.CDLL | None:
                 try:
                     lib = ctypes.CDLL(so_path)
                     _bind_signatures(lib)
-                    _LIB_HANDLE = lib
+                    _lib_handle = lib
                     return lib
                 except OSError:
                     continue
 
-        _LIB_FAILED = True
+        _lib_failed = True
         return None
 
 
-def warmup_fast_prep_lib_async() -> None:
+def warm_fast_prep_lib_async() -> None:
     """Kick off cold C++ compilation in a background thread within the active CPU affinity set."""
-    if _LIB_HANDLE is not None or _LIB_FAILED:
+    if _lib_handle is not None or _lib_failed:
         return
     threading.Thread(target=get_fast_prep_lib, daemon=True).start()
 
@@ -616,24 +631,18 @@ def pack_bfd_table_fast(
     return pa.Table.from_arrays(arrays, names=names)
 
 
-def try_build_verified_gigatoken(
+def find_verified_gigatoken(
     tokenizer: Any,
     backend: Any,
     sample_texts: list[str],
 ) -> tuple[Any, Any] | None:
-    """Return ``(gigatoken.Tokenizer, awkward_module)`` iff installed and bit-identical on probes + sample rows."""
-    try:
-        import awkward as ak  # noqa: PLC0415
-        import gigatoken  # noqa: PLC0415
-
-        from halo.model_loading.tokenizer_backend import _equivalence_probes  # noqa: PLC0415
-    except ImportError:
+    """Return ``(gigatoken.Tokenizer, awkward_module)`` when installed and bit-identical on probes and sample rows."""
+    if gigatoken is None or ak is None:
         return None
-
     try:
+        resolve_tokenizer_backend(tokenizer, "gigatoken")
         gtok = gigatoken.Tokenizer(tokenizer)
-        probes = list(_equivalence_probes(tokenizer)) + list(sample_texts[:32])
-        probes = [p for p in probes if isinstance(p, str) and p]
+        probes = [p for p in sample_texts[:32] if isinstance(p, str) and p]
         if probes:
             expected = [enc.ids for enc in backend.encode_batch_fast(probes, add_special_tokens=False)]
             actual = gtok.encode_batch(probes, parallel=False).tolist()

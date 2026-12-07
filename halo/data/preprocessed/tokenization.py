@@ -36,10 +36,10 @@ from halo.data.pipeline.coordinated_map import (
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
-from halo.data.preprocessed._fast_prep_cpp import (
+from halo.data.preprocessed.fast_text_pack import (
     finalize_arrow_token_chunk,
+    find_verified_gigatoken,
     get_fast_prep_lib,
-    try_build_verified_gigatoken,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -518,7 +518,7 @@ def _tokenize_raw_text_fast(
             probe_samples = valid_col.slice(0, min(32, n_valid)).to_pylist()
             with ThreadPoolExecutor(max_workers=1) as init_pool:
                 lib_fut = init_pool.submit(get_fast_prep_lib)
-                giga_pair = try_build_verified_gigatoken(tokenizer, backend, probe_samples)
+                giga_pair = find_verified_gigatoken(tokenizer, backend, probe_samples)
                 fast_lib = lib_fut.result()
             if giga_pair is not None and fast_lib is not None:
                 gtok, ak = giga_pair

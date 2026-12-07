@@ -88,9 +88,9 @@ class UniversalInEngineGenerator:
         self.base_model = base_transformers_model(model)
         self.config = getattr(self.base_model, "config", getattr(model, "config", None))
         self.device = next(model.parameters()).device
-        self._pad_token_id = _resolve_pad_token_id(pad_token_id, self.config)
-        self._supports_logits_to_keep = _accepts_kwarg(self.base_model.forward, "logits_to_keep")
-        self._supports_position_ids = _accepts_kwarg(self.base_model.forward, "position_ids")
+        self._pad_token_id = resolve_pad_token_id(pad_token_id, self.config)
+        self._supports_logits_to_keep = supports_forward_kwarg(self.base_model.forward, "logits_to_keep")
+        self._supports_position_ids = supports_forward_kwarg(self.base_model.forward, "position_ids")
 
     @torch.inference_mode()
     def generate(
@@ -111,7 +111,7 @@ class UniversalInEngineGenerator:
         if bsz == 0 or max_new_tokens <= 0:
             return {"completion_ids": [[] for _ in range(bsz)], "logprobs": [[] for _ in range(bsz)]}
 
-        stop_set = _normalize_stop_ids(eos_token_ids, self.config)
+        stop_set = resolve_stop_ids(eos_token_ids, self.config)
         gen_seed = (int.from_bytes(os.urandom(8), "little") & 0x7FFFFFFF) if seed is None else int(seed)
         rng = torch.Generator(device=self.device).manual_seed(gen_seed)
 
@@ -161,7 +161,7 @@ class UniversalInEngineGenerator:
             one_col = torch.ones((bsz, 1), device=self.device, dtype=torch.long)
 
             for step in range(max_new_tokens):
-                toks, lps = _sample_batch_tokens(
+                toks, lps = sample_batch_tokens(
                     logits=logits,
                     temperature=temperature,
                     top_p=top_p,
@@ -222,7 +222,7 @@ class UniversalInEngineGenerator:
 # --- internal ---
 
 
-def _accepts_kwarg(fn: Any, name: str) -> bool:
+def supports_forward_kwarg(fn: Any, name: str) -> bool:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -232,7 +232,7 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
-def _resolve_pad_token_id(pad_token_id: int | None, config: Any) -> int:
+def resolve_pad_token_id(pad_token_id: int | None, config: Any) -> int:
     if pad_token_id is not None:
         return int(pad_token_id)
     for attr in ("pad_token_id", "eos_token_id"):
@@ -244,7 +244,7 @@ def _resolve_pad_token_id(pad_token_id: int | None, config: Any) -> int:
     return 0
 
 
-def _normalize_stop_ids(eos_token_ids: int | list[int] | set[int] | None, config: Any) -> set[int]:
+def resolve_stop_ids(eos_token_ids: int | list[int] | set[int] | None, config: Any) -> set[int]:
     stop: set[int] = set()
     for raw in (eos_token_ids, getattr(config, "eos_token_id", None)):
         if isinstance(raw, int):
@@ -254,7 +254,7 @@ def _normalize_stop_ids(eos_token_ids: int | list[int] | set[int] | None, config
     return stop
 
 
-def _sample_batch_tokens(
+def sample_batch_tokens(
     *,
     logits: torch.Tensor,  # [B, V]
     temperature: float,
