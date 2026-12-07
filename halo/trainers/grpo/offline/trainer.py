@@ -56,6 +56,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
+from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
 from halo.trainers.grpo.objective.advantages import GROUP_ADVANTAGE_METHODS
 from halo.trainers.grpo.objective.offline_loss import (
@@ -65,6 +66,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
+    resolve_loss_divisor,
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
@@ -390,9 +392,6 @@ class OfflineGRPOTrainer(
 
     def _fast_in_engine_training_step(self, model, inputs, num_items_in_batch=None):
         if isinstance(inputs, dict) and self._can_use_universal_ov_grpo(model, inputs):
-            from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
-            from halo.trainers.grpo.objective.offline_loss import resolve_loss_divisor  # noqa: PLC0415
-
             model.train()
             if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
                 self.optimizer.train()

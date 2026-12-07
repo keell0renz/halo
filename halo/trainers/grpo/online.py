@@ -38,6 +38,8 @@ from halo.trainers.grpo.grpo_rules import (
     reject_unshared_rollout_func,
     require_vllm_server_mode,
 )
+from halo.trainers.grpo.in_engine.universal_generator import CoInferenceLoadBalancer, UniversalInEngineGenerator
+from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine
 from halo.trainers.grpo.logprob_scoring import ChunkedGRPOLogprobsMixin, ProtectedTokenEntropyMixin
 from halo.trainers.grpo.loss_forward_seam import LOSS_FORWARD_KNOB
 from halo.trainers.grpo.objective.advantages import (
@@ -444,11 +446,6 @@ class DistributedOnlineGRPOTrainer(
     def _ensure_universal_engines(self) -> None:
         if self._universal_ov_grpo is not None:
             return
-        from halo.trainers.grpo.in_engine.universal_generator import (  # noqa: PLC0415
-            CoInferenceLoadBalancer,
-            UniversalInEngineGenerator,
-        )
-        from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine  # noqa: PLC0415
 
         unwrapped = self.accelerator.unwrap_model(self.model)
         self._universal_generator = UniversalInEngineGenerator(unwrapped, pad_token_id=self.pad_token_id)

@@ -160,13 +160,13 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INCREMENTAL_WEIGHT_SYNC` | `1` | Skips clean EP experts and clean dense co-load parameter groups across persistent `WeightSyncClientBase` pushes (`halo/trainers/grpo/rollout/weight_push.py`). |
 | `HALO_ONLINE_GRPO_AUTO_FUSE_PASS` | `1` | Fuses TRL's duplicate no-grad old-policy forward pass into the single GRPO loss forward (`halo/trainers/grpo/online_loss_forward.py`). |
 | `HALO_ONLINE_GRPO_AUTO_CHUNKED_LOGPROBS` | `1` | Enables vocab-chunked GRPO log-probabilities automatically on large-vocabulary models (`vocab_size >= 65536`). |
-| `HALO_GPTOSS_TRITON_SINK_ATTN` | `1` | Dispatches GptOss `flex_attention` on CUDA through the fused sink-FlashAttention Triton kernel (`halo/kernels/gptoss_sink_attn.py`). |
+| `HALO_GPTOSS_TRITON_SINK_ATTN` | `1` | Dispatches GptOss `flex_attention` on CUDA through the fused sink-FlashAttention Triton kernel when installed (`halo/models/attention/selection.py`). |
 | `HALO_CO_INFERENCE_ROLLOUT` | `1` | Splits online GRPO rollout batches across vLLM and live trainer GPUs (and enables standalone `use_vllm: false` in-engine rollouts). |
 | `HALO_CO_INFERENCE_VLLM_SEQS` | `-1` | Optional manual override for the number of prompts dispatched to vLLM per co-inference rollout step (`-1` selects adaptive `CoInferenceLoadBalancer` timing). |
 | `HALO_OV_GRPO_INFERENCE_MODE` | `1` | Runs online and offline GRPO policy forward and layerwise reverse pullback inside `torch.inference_mode()` (`halo/trainers/grpo/in_engine/`). |
 | `HALO_OV_GRPO_TOP_K_QK` | unset | Optional QK backward depth dial for OV-GRPO (`0` = OV-only value transport, `K > 0` = top `K` layers, `-1` = all layers). |
 | `HALO_OV_GRPO_ZERO_STATE` | `0` | Forces stateless BF16 Philox sub-ULP stochastic-rounding updates instead of the trainer optimizer (`halo/trainers/grpo/in_engine/`). |
-| `HALO_SPECULATIVE_DECODE` | `0` | Enables lossless suffix and top-1-expert speculative decoding in `halo/trainers/grpo/in_engine/gptoss_generator.py`. |
+| `HALO_SPECULATIVE_DECODE` | `0` | Enables lossless suffix and top-1-expert speculative decoding in `halo/trainers/grpo/in_engine/`. |
 | `HALO_FAST_TEXT_PREPARATION` | `1` | Runs single-node raw-text tokenization and BFD sequence packing via multithreaded Rust `gigatoken` and C++17/OpenMP segment-tree packing (`halo/data/preprocessed/`). |
 | `HALO_SFT_IN_ENGINE` | `1` | Runs single-GPU SFT through `UniversalSFTEngine` (`torch.inference_mode()` forward + 16k-tiled cross-entropy pullback + single-layer reverse pullback). |
 | `HALO_PREFLIGHT_PARALLELISM` | `16` | How many rollout servers rank 0 probes at once in the startup preflights (HTTP only; results are read in server order). |
