@@ -4,8 +4,8 @@ schema: 1
 
 track: opt-mistral
 partner_tracks: []
-title: Zero-PyLong gigatoken and C++17 OpenMP Segment-Tree BFD raw-text data processing (3.209x)
-description: 'Accelerates Halo''s end-to-end 16-CPU raw-text data-processing bake (mistral-small-4-data-processing-cpu16) by 3.2094x (+220.94%, 4996.5 -> 16035.9 rows/s, 19.1s cold launch-to-exit) with 100% bit-identical batch digests across all repeats: (1) Zero-PyLong Arrow -> Awkward -> Gigatoken + C++17 Buffer Finalizer (halo/data/preprocessed/fast_text_pack.py, halo/data/preprocessed/tokenization.py) feeds PyArrow StringArray chunks zero-copy into probe-verified gigatoken across 16 threads and applies truncation, EOS append, and empty-row compaction directly on flat uint32/int32 buffers in C++17 without allocating boxed Python ints or strings; (2) Parallel C++17 OpenMP Segment-Tree Best-Fit-Decreasing (bfd / bfd_split) packer (halo/data/preprocessed/fast_text_pack.py, halo/data/pipeline/coordinated_map.py) replicates trl.data_utils._pack_bfd bit-for-bit, compiled cold per process into a non-noexec process-private TemporaryDirectory (halo/hardware.py resolve_exec_cache_dir) so it runs cleanly under docker --read-only --tmpfs /tmp, overlapped with multithreaded PyArrow Parquet and tokenizer loading (halo/data/sources/loading.py, halo/data/preprocessed/prepare_dataset_tool.py).'
+title: Zero-PyLong gigatoken and C++17 OpenMP Segment-Tree BFD raw-text data processing (3.097x)
+description: 'Accelerates Halo''s end-to-end 16-CPU raw-text data-processing bake (mistral-small-4-data-processing-cpu16) by 3.0968x (+209.68%, 4868.3 -> 15076.1 rows/s, 20.6s cold launch-to-exit) with 100% bit-identical batch digests across all repeats: (1) Zero-PyLong Arrow -> Awkward -> Gigatoken + C++17 Buffer Finalizer (halo/data/preprocessed/fast_text_pack.py, halo/data/preprocessed/tokenization.py) feeds PyArrow StringArray chunks zero-copy into probe-verified gigatoken across 16 threads and applies truncation, EOS append, and empty-row compaction directly on flat uint32/int32 buffers in C++17 without allocating boxed Python ints or strings; (2) Parallel C++17 OpenMP Segment-Tree Best-Fit-Decreasing (bfd / bfd_split) packer (halo/data/preprocessed/fast_text_pack.py, halo/data/pipeline/coordinated_map.py) replicates trl.data_utils._pack_bfd bit-for-bit, compiled cold per process into a non-noexec process-private TemporaryDirectory (halo/hardware.py resolve_exec_cache_dir) so it runs cleanly under docker --read-only --tmpfs /tmp, overlapped with multithreaded PyArrow Parquet and tokenizer loading (halo/data/sources/loading.py, halo/data/preprocessed/prepare_dataset_tool.py).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 
 run:
@@ -20,18 +20,18 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 4996.5
-  value: 16035.9
+  baseline: 4868.3
+  value: 15076.1
   conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
     map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 3.2094 (+220.94%): the geometric mean of the speedups
+    repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 3.0968 (+209.68%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches. Seconds from launch to exit, the median base/head and the head''s warm-up
-    launch: whole sample 32.9/19.1, 19.3. The head''s warm-up launch in the clock over its measured median: whole sample 1.01.'
+    launch: whole sample 34.0/20.6, 19.2. The head''s warm-up launch in the clock over its measured median: whole sample 0.95.'
   points:
   - label: whole sample
-    baseline: 4996.5
-    value: 16035.9
+    baseline: 4868.3
+    value: 15076.1
 
 optimization:
   category: data-processing
@@ -69,7 +69,7 @@ agents:
   model: Gemini 4 Neon (High)
 - name: Antigravity
   model: Claude Opus 5.5 (High)
-notes: 'Measured on 16 pinned CPUs (CPUs 0-15) inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 using official compare.py run mistral-small-4-data-processing-cpu16 (3.2094x, +220.94%, 4996.5 -> 16035.9 rows/s, launch-to-exit 32.9s -> 19.1s, warm-up 19.3s, warm-up/median = 1.01, passing inputs, batch_digests, and cold_launches on every repeat). Companion official compare.py run mistral-small-4-tokenization-cpu16 achieves 3.1226x (+212.26%, 5425214.0 -> 16940877.2 text-tokens/s).'
+notes: 'Measured on 16 pinned CPUs (CPUs 0-15) inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 with --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec using official compare.py run mistral-small-4-data-processing-cpu16 (3.0968x, +209.68%, 4868.3 -> 15076.1 rows/s, launch-to-exit 34.0s -> 20.6s, warm-up 19.2s, warm-up/median = 0.95, passing inputs, batch_digests, and cold_launches on every repeat).'
 limitations: 'Fast raw-text preparation applies to single-process scratch builds (in_scratch_maps() and launcher_global_world_size() <= 1) with probe-verified Rust/gigatoken tokenizers; multi-rank shared-cache builds, chat-templated datasets, and Python-only slow tokenizers retain the stock coordinated_map and coordinated_pack paths. If no C++17 compiler is available or loading fails, fast_text_pack logs a warning and falls back to Python packing. Toggleable via HALO_FAST_TEXT_PREPARATION=0.'
 extra:
   model: mistralai/Mistral-Small-4-119B-2603

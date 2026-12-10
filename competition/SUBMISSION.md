@@ -16,9 +16,9 @@ We accelerate single-process raw-text dataset preparation in `halo/data/preproce
 
 ## Result
 
-Headline: 4996.5 to 16035.9 rows/s (3.2094x, +220.94%) on 16 pinned CPUs (CPUs 0-15) for `mistralai/Mistral-Small-4-119B-2603`, `mistral-small-4-data-processing-cpu16`, 3 interleaved cold repeats per side, launch-to-exit 32.9s to 19.1s (warm-up 19.3s, warm-up/median 1.01), passing `inputs`, `batch_digests`, and `cold_launches` on every repeat (`competition/result.json`).
+Headline: 4868.3 to 15076.1 rows/s (3.0968x, +209.68%) on 16 pinned CPUs (CPUs 0-15) for `mistralai/Mistral-Small-4-119B-2603`, `mistral-small-4-data-processing-cpu16`, 3 interleaved cold repeats per side, launch-to-exit 34.0s to 20.6s (warm-up 19.2s, warm-up/median 0.95), passing `inputs`, `batch_digests`, and `cold_launches` on every repeat (`competition/result.json`).
 
-- whole sample: 4996.5 -> 16035.9 rows/s
+- whole sample: 4868.3 -> 15076.1 rows/s
 
 ## How to reproduce
 
