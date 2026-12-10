@@ -116,7 +116,7 @@ class DistributedOnlineGRPOTrainer(
         training_args, kwargs = self._begin_on_policy_init(args, kwargs)
         if self._packed_microbatch_tokens is not None:
             reject_trainer_refusal(type(self), self.PACKED_ROWS_REFUSAL, PACKED_KNOB)
-        in_engine_no_vllm = (not getattr(training_args, "use_vllm", True)) and co_inference_rollout()
+        in_engine_no_vllm = not getattr(training_args, "use_vllm", True)
         grpo_args = training_args if in_engine_no_vllm else require_vllm_server_mode(training_args)
         reject_tool_calling_loop(args, kwargs)
         reject_unshared_rollout_func(self.parallelism_config, args, kwargs)
@@ -261,7 +261,7 @@ class DistributedOnlineGRPOTrainer(
     def _install_weight_sync(self) -> None:
         """TRL unfolds DTensors only under ``is_fsdp_enabled``, which the toolkit's ``fully_shard`` under accelerate
         MULTI_GPU never sets, so it would forward them verbatim and deadlock against the trainer-vLLM NCCL group."""
-        if not self.use_vllm and co_inference_rollout():
+        if not self.use_vllm:
             return
         if getattr(self, "vllm_generation", None) is None:
             raise RuntimeError(
@@ -295,7 +295,7 @@ class DistributedOnlineGRPOTrainer(
         images = args[1] if len(args) > 1 else kwargs.get("images")
         has_images = images is not None and any(img is not None for img in images)
         if (
-            co_inference_rollout()
+            (not self.use_vllm or co_inference_rollout())
             and self.model.training
             and not has_images
             and self._can_use_universal_in_engine()
@@ -337,7 +337,7 @@ class DistributedOnlineGRPOTrainer(
             if not (ov_grpo_inference_mode() and self._can_use_universal_ov_grpo()) and self._zero_state_sr is None:
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
             if is_global_main_process():
-                logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+                logger.info("Using stateless RMS-normalized Philox SR updates (no AdamW moment buffers).")
             return self.optimizer
         return super().create_optimizer()
 
@@ -553,7 +553,7 @@ class DistributedOnlineGRPOTrainer(
                 min_p=min_p,
                 repetition_penalty=rep_pen,
                 eos_token_ids=stop_ids,
-                seed=None,
+                seed=self._rollout_seed(ep_lockstep=False),
             )
             torch.cuda.synchronize()
             t_local = time.perf_counter() - t0_local
@@ -631,9 +631,17 @@ class DistributedOnlineGRPOTrainer(
             min_p=min_p,
             repetition_penalty=rep_pen,
             eos_token_ids=self._collect_stop_ids(),
-            seed=None,
+            seed=self._rollout_seed(ep_lockstep=False),
         )
         return list(gen_out["completion_ids"]), list(gen_out["logprobs"])
+
+    def _rollout_seed(self, *, ep_lockstep: bool = False) -> int:
+        base_seed = int(getattr(self.args, "seed", 42) or 42)
+        cur_step = int(self.state.global_step)
+        if ep_lockstep:
+            return (base_seed * 1_000_003 + cur_step * 9_973) & 0x7FFFFFFF
+        rank = int(self.accelerator.process_index)
+        return (base_seed * 1_000_003 + cur_step * 9_973 + rank * 101) & 0x7FFFFFFF
 
     def _calculate_rewards(self, *args, **kwargs):
         """Stash TRL's gathered per-function rewards, so the advantage hooks see the full group set."""

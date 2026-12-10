@@ -1,0 +1,11 @@
+{
+  "repeat": 1,
+  "samples_per_second_per_gpu": 0.6394400438462204,
+  "seconds_per_sync": 0.015951070003211498,
+  "first_sync_s": 2.3869824409484863,
+  "reward_window_mean": 0.0,
+  "logprob_gap_window_mean": 0.018757341895252466,
+  "generation_length_window_mean": 256.0,
+  "steady_wall_s": 56.29925799369812,
+  "steady_samples": 72
+}
