@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.env import env_flag, env_int, head_sniper_enabled, speculative_decode
+from halo.env import env_flag, env_int, speculative_decode
 from halo.kernels.gptoss_fast_moe import (
     fused_add_rmsnorm,
     fused_moe_combine_add_rmsnorm,
@@ -22,7 +22,6 @@ from halo.kernels.gptoss_fast_moe import (
     gptoss_indirect_moe_slots,
 )
 from halo.kernels.gptoss_sink_attn import gptoss_sink_flash_attention, gptoss_sink_kv_decode_attn
-from halo.kernels.head_sniper import HeadSniper
 from halo.kernels.prompt_span_draft import AdaptivePromptSpanController, verify_deterministic_draft
 from halo.trainers.grpo.in_engine.gptoss_ov_grpo import GptOssLiveWeightView, moe_grouped_forward
 
@@ -199,7 +198,6 @@ class GptOssInEngineGenerator:
         )
         self._graphs: dict[tuple[int, int, int], _CapturedStepGraph] = {}
         self._captured_ptrs: dict[int, int] = {}
-        self._head_sniper: HeadSniper | None = None
         self._step_counter = 0
 
     def ensure_capacity(self, batch_size: int, max_seq_len: int) -> None:
@@ -250,7 +248,6 @@ class GptOssInEngineGenerator:
         eos_token_ids: int | list[int] | set[int] | None = None,
         seed: int | None = None,
         use_speculative: bool | None = None,
-        use_head_sniper: bool | None = None,
     ) -> dict[str, Any]:
         """Generate ``len(prompt_ids_list)`` completions with exact target log-probabilities."""
         bsz = len(prompt_ids_list)
@@ -293,12 +290,6 @@ class GptOssInEngineGenerator:
             and (max_new_tokens >= 4)
             and (repetition_penalty == 1.0)
         )
-        sniper_on = (
-            (head_sniper_enabled() if use_head_sniper is None else bool(use_head_sniper))
-            and (temperature <= 1e-6)
-            and (repetition_penalty == 1.0)
-        )
-        sniper = self._get_head_sniper() if sniper_on else None
         span_ctrl = AdaptivePromptSpanController(bsz, k_min=4, k_max=self.spec_k_max) if spec_on else None
         k_tier2 = max(2, self.spec_k)
 
@@ -315,18 +306,12 @@ class GptOssInEngineGenerator:
 
         while not all(finished):
             if not spec_on:
-                if sniper is not None:
-                    normed = self._step_hidden(lead_tokens, self.cache.seqlens[:bsz], top_k=self.top_k)[:, 0, :]
-                    next_ids, _, picked_lps = sniper.certified_argmax(normed)
-                else:
-                    logits = self._step_tokens(lead_tokens, self.cache.seqlens[:bsz], top_k=self.top_k)[
-                        :, 0, :
-                    ].float()
-                    if repetition_penalty != 1.0:
-                        _apply_repetition_penalty_(logits, history_seqs, repetition_penalty)
-                    next_ids, picked_lps = _sample_with_logprobs(
-                        logits, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng
-                    )
+                logits = self._step_tokens(lead_tokens, self.cache.seqlens[:bsz], top_k=self.top_k)[:, 0, :].float()
+                if repetition_penalty != 1.0:
+                    _apply_repetition_penalty_(logits, history_seqs, repetition_penalty)
+                next_ids, picked_lps = _sample_with_logprobs(
+                    logits, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng
+                )
                 if self.weights.ep_size > 1 and self.weights.ep_group is not None:
                     src_rank = dist.get_global_rank(self.weights.ep_group, 0)
                     dist.broadcast(next_ids, src=src_rank, group=self.weights.ep_group)
@@ -389,14 +374,10 @@ class GptOssInEngineGenerator:
                 draft_probs = None if temperature <= 1e-6 else torch.cat(draft_prob_list, dim=1)  # [B, k_step, V]
             else:
                 # Fallback to single-step decode when both drafters are cold or on cooldown
-                if sniper is not None:
-                    normed = self._step_hidden(lead_tokens, saved_seqlens, top_k=self.top_k)[:, 0, :]
-                    next_ids, _, picked_lps = sniper.certified_argmax(normed)
-                else:
-                    logits = self._step_tokens(lead_tokens, saved_seqlens, top_k=self.top_k)[:, 0, :].float()
-                    next_ids, picked_lps = _sample_with_logprobs(
-                        logits, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng
-                    )
+                logits = self._step_tokens(lead_tokens, saved_seqlens, top_k=self.top_k)[:, 0, :].float()
+                next_ids, picked_lps = _sample_with_logprobs(
+                    logits, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng
+                )
                 if self.weights.ep_size > 1 and self.weights.ep_group is not None:
                     src_rank = dist.get_global_rank(self.weights.ep_group, 0)
                     dist.broadcast(next_ids, src=src_rank, group=self.weights.ep_group)
@@ -418,24 +399,10 @@ class GptOssInEngineGenerator:
 
             # --- Target Verification Pass (exact top_k=4, q_len = k_step + 1, overwrites draft KV slots cleanly) ---
             verify_in = torch.cat([lead_tokens, draft_ids], dim=1)  # [B, k_step + 1]
-            sniper_ids_cpu: list[list[int]] | None = None
-            sniper_lps_cpu: list[list[float]] | None = None
-            logits_v: torch.Tensor | None = None
-            if sniper is not None and draft_is_deterministic:
-                normed_v = self._step_hidden(verify_in, saved_seqlens, top_k=self.top_k)  # [B, k_step + 1, D]
-                s_ids, _, s_lps = sniper.certified_argmax(normed_v)
-                if self.weights.ep_size > 1 and self.weights.ep_group is not None:
-                    src_rank = dist.get_global_rank(self.weights.ep_group, 0)
-                    dist.broadcast(s_ids, src=src_rank, group=self.weights.ep_group)
-                    dist.broadcast(s_lps, src=src_rank, group=self.weights.ep_group)
-                sniper_ids_cpu = s_ids.tolist()
-                sniper_lps_cpu = s_lps.tolist()
-                probs_v = log_probs_v = None
-            else:
-                logits_v = self._step_tokens(verify_in, saved_seqlens, top_k=self.top_k).float()  # [B, k_step + 1, V]
-                probs_v, log_probs_v = _processed_probs_and_logprobs(
-                    logits_v, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p
-                )
+            logits_v = self._step_tokens(verify_in, saved_seqlens, top_k=self.top_k).float()  # [B, k_step + 1, V]
+            probs_v, log_probs_v = _processed_probs_and_logprobs(
+                logits_v, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p
+            )
 
             base_lens_cpu = saved_seqlens.tolist()
             draft_ids_cpu = draft_ids.tolist()
@@ -449,45 +416,18 @@ class GptOssInEngineGenerator:
                         continue
                     eff_k = row_eff_k[b]
                     if draft_is_deterministic:
-                        if sniper_ids_cpu is not None and sniper_lps_cpu is not None:
-                            emitted_toks: list[int] = []
-                            emitted_lps: list[float] = []
-                            n_acc = 0
-                            hit_stop = False
-                            for j in range(eff_k):
-                                t_star = int(sniper_ids_cpu[b][j])
-                                d_tok = int(draft_ids_cpu[b][j])
-                                if d_tok == t_star:
-                                    emitted_toks.append(d_tok)
-                                    emitted_lps.append(float(sniper_lps_cpu[b][j]))
-                                    n_acc += 1
-                                    if d_tok in stop_set:
-                                        hit_stop = True
-                                        break
-                                else:
-                                    emitted_toks.append(t_star)
-                                    emitted_lps.append(float(sniper_lps_cpu[b][j]))
-                                    hit_stop = t_star in stop_set
-                                    break
-                            else:
-                                bonus = int(sniper_ids_cpu[b][eff_k])
-                                emitted_toks.append(bonus)
-                                emitted_lps.append(float(sniper_lps_cpu[b][eff_k]))
-                                hit_stop = bonus in stop_set
-                        else:
-                            assert logits_v is not None
-                            emitted_toks, emitted_lps, n_acc, hit_stop = verify_deterministic_draft(
-                                logits_row=logits_v[b],
-                                draft_row=draft_ids_cpu[b],
-                                eff_k=eff_k,
-                                temperature=temperature,
-                                top_p=top_p,
-                                top_k=top_k,
-                                min_p=min_p,
-                                rng=rng,
-                                stop_set=stop_set,
-                                policy_logprobs_row=log_probs_v[b] if log_probs_v is not None else None,
-                            )
+                        emitted_toks, emitted_lps, n_acc, hit_stop = verify_deterministic_draft(
+                            logits_row=logits_v[b],
+                            draft_row=draft_ids_cpu[b],
+                            eff_k=eff_k,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            rng=rng,
+                            stop_set=stop_set,
+                            policy_logprobs_row=log_probs_v[b],
+                        )
                         step_records.append((emitted_toks, emitted_lps, n_acc, hit_stop))
                         continue
 
@@ -591,11 +531,6 @@ class GptOssInEngineGenerator:
         }
 
     # --- internal ---
-
-    def _get_head_sniper(self) -> HeadSniper:
-        if self._head_sniper is None:
-            self._head_sniper = HeadSniper(self.weights.lm_head_w, self.weights.lm_head_b)
-        return self._head_sniper
 
     def _snapshot_weight_ptrs(self) -> dict[int, int]:
         ptrs: dict[int, int] = {

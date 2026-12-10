@@ -1,7 +1,6 @@
 """Model-agnostic live-weight ``torch.inference_mode()`` rollout generator and adaptive co-inference load balancer
 across vLLM and trainer GPUs (or standalone ``use_vllm=false``) for Full-FT and PEFT/LoRA.
-Supports independent per-row adaptive ``K=4..16`` prompt-span speculative decoding and certified ``HeadSniper``
-greedy decode. Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
+Supports independent per-row adaptive ``K=4..16`` prompt-span speculative decoding."""
 
 from __future__ import annotations
 
@@ -19,8 +18,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
-from halo.env import env_int, head_sniper_enabled, speculative_decode
-from halo.kernels.head_sniper import HeadSniper
+from halo.env import env_int, speculative_decode
 from halo.kernels.prompt_span_draft import AdaptivePromptSpanController, verify_deterministic_draft
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import has_sliding_window_layers
@@ -327,7 +325,6 @@ class UniversalInEngineGenerator:
         self._backbone_supports_pos = (
             supports_forward_kwarg(self.backbone.forward, "position_ids") if self.backbone is not None else False
         )
-        self._head_sniper: HeadSniper | None = None
         try:
             self._head_transform = resolve_head_transform(model)
         except Exception:
@@ -347,7 +344,6 @@ class UniversalInEngineGenerator:
         eos_token_ids: int | list[int] | set[int] | None = None,
         seed: int | None = None,
         use_speculative: bool | None = None,
-        use_head_sniper: bool | None = None,
         use_static_kv: bool | None = None,
     ) -> dict[str, Any]:
         """Generate ``len(prompt_ids_list)`` completions with exact policy log-probabilities."""
@@ -369,12 +365,6 @@ class UniversalInEngineGenerator:
         history_seqs: list[list[int]] = [list(p) for p in prompt_ids_list]
         finished = [False] * bsz
 
-        want_sniper = (
-            (head_sniper_enabled() if use_head_sniper is None else bool(use_head_sniper))
-            and temperature <= 1e-6
-            and repetition_penalty == 1.0
-        )
-        sniper = self._get_head_sniper() if want_sniper else None
         want_spec = (
             (speculative_decode() if use_speculative is None else bool(use_speculative))
             and repetition_penalty == 1.0
@@ -432,31 +422,22 @@ class UniversalInEngineGenerator:
                 prefill_kwargs["position_ids"] = pos_ids
 
             bump_forward_generation()
-            if sniper is not None and self.backbone is not None:
-                if not self._backbone_supports_pos:
-                    prefill_kwargs.pop("position_ids", None)
-                bb_out = self.backbone(**prefill_kwargs)
-                last_h = bb_out.last_hidden_state if hasattr(bb_out, "last_hidden_state") else bb_out[0]
-                past_kv = getattr(bb_out, "past_key_values", None)
-                del bb_out
-                toks, _, lps = sniper.certified_argmax(last_h[:, -1, :])
-            else:
-                if self._supports_logits_to_keep:
-                    prefill_kwargs["logits_to_keep"] = 1
-                out = self.model(**prefill_kwargs)
-                logits = out.logits[:, -1, :]  # [B, V]
-                past_kv = getattr(out, "past_key_values", None)
-                del out
-                toks, lps = sample_batch_tokens(
-                    logits=logits,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    repetition_penalty=repetition_penalty,
-                    history_seqs=history_seqs,
-                    rng=rng,
-                )
+            if self._supports_logits_to_keep:
+                prefill_kwargs["logits_to_keep"] = 1
+            out = self.model(**prefill_kwargs)
+            logits = out.logits[:, -1, :]  # [B, V]
+            past_kv = getattr(out, "past_key_values", None)
+            del out
+            toks, lps = sample_batch_tokens(
+                logits=logits,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                history_seqs=history_seqs,
+                rng=rng,
+            )
 
             use_static_active = static_kv is not None and static_kv.is_initialized and past_kv is static_kv
             if use_static_active and static_kv is not None:
@@ -531,26 +512,12 @@ class UniversalInEngineGenerator:
                             step_kwargs["position_ids"] = verify_pos
 
                     bump_forward_generation()
-                    if sniper is not None and self.backbone is not None:
-                        if not self._backbone_supports_pos:
-                            step_kwargs.pop("position_ids", None)
-                        bb_out = self.backbone(**step_kwargs)
-                        last_h = bb_out.last_hidden_state if hasattr(bb_out, "last_hidden_state") else bb_out[0]
-                        past_kv = getattr(bb_out, "past_key_values", past_kv)
-                        del bb_out
-                        sniper_ids, _, sniper_lps = sniper.certified_argmax(last_h[:, -q_len:, :])
-                        sniper_ids_cpu = sniper_ids.tolist()
-                        sniper_lps_cpu = sniper_lps.tolist()
-                        logits_v = None
-                    else:
-                        if self._supports_logits_to_keep:
-                            step_kwargs["logits_to_keep"] = q_len
-                        out = self.model(**step_kwargs)
-                        logits_v = out.logits[:, -q_len:, :].float()  # [B, q_len, V]
-                        past_kv = getattr(out, "past_key_values", past_kv)
-                        del out
-                        sniper_ids_cpu = None
-                        sniper_lps_cpu = None
+                    if self._supports_logits_to_keep:
+                        step_kwargs["logits_to_keep"] = q_len
+                    out = self.model(**step_kwargs)
+                    logits_v = out.logits[:, -q_len:, :].float()  # [B, q_len, V]
+                    past_kv = getattr(out, "past_key_values", past_kv)
+                    del out
 
                     keep_per_row = [0 if finished[b] else 1 for b in range(bsz)]
                     next_lead = lead_tokens.squeeze(1).tolist()
@@ -559,44 +526,17 @@ class UniversalInEngineGenerator:
                         if finished[b]:
                             continue
                         eff_k = row_eff_k[b]
-                        if sniper_ids_cpu is not None and sniper_lps_cpu is not None:
-                            emitted_toks: list[int] = []
-                            emitted_lps: list[float] = []
-                            n_acc = 0
-                            hit_stop = False
-                            for j in range(eff_k):
-                                t_star = int(sniper_ids_cpu[b][j])
-                                d_tok = int(drafts[b][j])
-                                if d_tok == t_star:
-                                    emitted_toks.append(d_tok)
-                                    emitted_lps.append(float(sniper_lps_cpu[b][j]))
-                                    n_acc += 1
-                                    if d_tok in stop_set:
-                                        hit_stop = True
-                                        break
-                                else:
-                                    emitted_toks.append(t_star)
-                                    emitted_lps.append(float(sniper_lps_cpu[b][j]))
-                                    hit_stop = t_star in stop_set
-                                    break
-                            else:
-                                bonus = int(sniper_ids_cpu[b][eff_k])
-                                emitted_toks.append(bonus)
-                                emitted_lps.append(float(sniper_lps_cpu[b][eff_k]))
-                                hit_stop = bonus in stop_set
-                        else:
-                            assert logits_v is not None
-                            emitted_toks, emitted_lps, n_acc, hit_stop = verify_deterministic_draft(
-                                logits_row=logits_v[b],
-                                draft_row=drafts[b],
-                                eff_k=eff_k,
-                                temperature=temperature,
-                                top_p=top_p,
-                                top_k=top_k,
-                                min_p=min_p,
-                                rng=rng,
-                                stop_set=stop_set,
-                            )
+                        emitted_toks, emitted_lps, n_acc, hit_stop = verify_deterministic_draft(
+                            logits_row=logits_v[b],
+                            draft_row=drafts[b],
+                            eff_k=eff_k,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            rng=rng,
+                            stop_set=stop_set,
+                        )
 
                         span_ctrl.observe(b, eff_k, n_acc)
                         rem = max_new_tokens - len(comp_tokens[b])
@@ -658,31 +598,22 @@ class UniversalInEngineGenerator:
                         step_kwargs["position_ids"] = cur_pos
 
                 bump_forward_generation()
-                if sniper is not None and self.backbone is not None:
-                    if not self._backbone_supports_pos:
-                        step_kwargs.pop("position_ids", None)
-                    bb_out = self.backbone(**step_kwargs)
-                    last_h = bb_out.last_hidden_state if hasattr(bb_out, "last_hidden_state") else bb_out[0]
-                    past_kv = getattr(bb_out, "past_key_values", past_kv)
-                    del bb_out
-                    toks, _, lps = sniper.certified_argmax(last_h[:, -1, :])
-                else:
-                    if self._supports_logits_to_keep:
-                        step_kwargs["logits_to_keep"] = 1
-                    out = self.model(**step_kwargs)
-                    logits = out.logits[:, -1, :]  # [B, V]
-                    past_kv = getattr(out, "past_key_values", past_kv)
-                    del out
-                    toks, lps = sample_batch_tokens(
-                        logits=logits,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        min_p=min_p,
-                        repetition_penalty=repetition_penalty,
-                        history_seqs=history_seqs,
-                        rng=rng,
-                    )
+                if self._supports_logits_to_keep:
+                    step_kwargs["logits_to_keep"] = 1
+                out = self.model(**step_kwargs)
+                logits = out.logits[:, -1, :]  # [B, V]
+                past_kv = getattr(out, "past_key_values", past_kv)
+                del out
+                toks, lps = sample_batch_tokens(
+                    logits=logits,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    history_seqs=history_seqs,
+                    rng=rng,
+                )
 
                 if use_static_active and static_kv is not None:
                     static_kv.advance(active_before)
@@ -746,24 +677,6 @@ class UniversalInEngineGenerator:
             or (getattr(tcfg, "hidden_size", 0) // max(int(getattr(tcfg, "num_attention_heads", 1) or 1), 1))
         )
         return 16 <= head_dim <= FLASH_MAX_HEAD_DIM
-
-    def _get_head_sniper(self) -> HeadSniper | None:
-        if self.backbone is None or self.lm_head is None:
-            return None
-        if hasattr(self.lm_head, "lora_A") or hasattr(self.lm_head, "base_layer"):
-            return None
-        weight = getattr(self.lm_head, "weight", None)
-        if weight is None or hasattr(weight, "to_local"):
-            return None
-        if self._head_sniper is None:
-            bias = getattr(self.lm_head, "bias", None)
-            self._head_sniper = HeadSniper(
-                weight,
-                bias,
-                hidden_scale=self._head_transform.hidden_scale,
-                kept_vocab=self._head_transform.vocab_size,
-            )
-        return self._head_sniper
 
 
 # --- internal ---

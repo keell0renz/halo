@@ -29,7 +29,7 @@ if triton is not None and tl is not None:
         k_req_ptr,  # [B] int32
         out_draft_ptr,  # [B, K_max] int64
         out_hit_ptr,  # [B] int32
-        stride_b: tl.constexpr,
+        stride_b,
         k_max: tl.constexpr,
     ):
         row = tl.program_id(0)

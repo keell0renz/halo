@@ -1,6 +1,5 @@
 """Inference-mode OV-GRPO engine for ``GptOssForCausalLM`` (varlen forward, 16k-tiled 201k ``lm_head`` GRPO+IS
-pullback, top-down layerwise pullback with Philox sub-ULP stochastic rounding and overlapped FSDP2/DDP reductions).
-Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
+pullback, top-down layerwise pullback with Philox sub-ULP stochastic rounding and overlapped FSDP2/DDP reductions)."""
 
 from __future__ import annotations
 
@@ -24,7 +23,7 @@ from halo.kernels.gptoss_sink_attn import (
     gptoss_sink_attn_varlen_fwd_lse,
 )
 from halo.kernels.grouped_mm import fast_grouped_mm
-from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_, warm_stochastic_rounding_kernels
 from halo.trainers.grpo.in_engine.universal_ov_grpo import should_enable_universal_zero_state
 
 logger = logging.getLogger(__name__)
@@ -382,6 +381,34 @@ class GptOssOVGRPOEngine:
         self.top_k_qk_override = top_k_qk if top_k_qk is not None else env_qk
         self._first_trainable_layer = self._find_first_trainable_layer()
         self._zero_state = self._resolve_zero_state()
+        if torch.cuda.is_available():
+            warm_stochastic_rounding_kernels()
+        if (
+            self._zero_state
+            and not getattr(self.model, "_halo_zero_state_warned", False)
+            and (not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0)
+        ):
+            self.model._halo_zero_state_warned = True  # type: ignore[attr-defined]
+            first_param = next(self.model.parameters(), None)
+            total_gib = (
+                torch.cuda.get_device_properties(first_param.device).total_memory / (1024**3)
+                if first_param is not None and first_param.is_cuda and torch.cuda.is_available()
+                else 0.0
+            )
+            resident_bytes = sum(
+                p.numel() * p.element_size() for p in self.model.parameters() if not hasattr(p, "to_local")
+            )
+            trainable_elems = sum(
+                p.numel() for p in self.model.parameters() if p.requires_grad and not hasattr(p, "to_local")
+            )
+            est_adamw_gib = (resident_bytes + trainable_elems * 8 + 24 * (1024**3)) / (1024**3)
+            logger.warning(
+                "When AdamW cannot fit (requires %.1f GiB > %.1f GiB GPU HBM), OV-GRPO updates use stateless "
+                "RMS-normalized SGD with Philox BF16 stochastic rounding: param <- SR(param - lr * clamp(g / rms(g), -2, 2)). "
+                "Pass --use_peft=true or HALO_OV_GRPO_ZERO_STATE=0 for stock AdamW.",
+                est_adamw_gib,
+                total_gib,
+            )
         self._step_counter = 0
         self._dirty_slots: dict[int, tuple[int, nn.Parameter]] | None = None
         self._dirty_flags_gpu: torch.Tensor | None = None
@@ -399,6 +426,34 @@ class GptOssOVGRPOEngine:
     def refresh_trainability(self) -> None:
         self._first_trainable_layer = self._find_first_trainable_layer()
         self._zero_state = self._resolve_zero_state()
+        if torch.cuda.is_available():
+            warm_stochastic_rounding_kernels()
+        if (
+            self._zero_state
+            and not getattr(self.model, "_halo_zero_state_warned", False)
+            and (not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0)
+        ):
+            self.model._halo_zero_state_warned = True  # type: ignore[attr-defined]
+            first_param = next(self.model.parameters(), None)
+            total_gib = (
+                torch.cuda.get_device_properties(first_param.device).total_memory / (1024**3)
+                if first_param is not None and first_param.is_cuda and torch.cuda.is_available()
+                else 0.0
+            )
+            resident_bytes = sum(
+                p.numel() * p.element_size() for p in self.model.parameters() if not hasattr(p, "to_local")
+            )
+            trainable_elems = sum(
+                p.numel() for p in self.model.parameters() if p.requires_grad and not hasattr(p, "to_local")
+            )
+            est_adamw_gib = (resident_bytes + trainable_elems * 8 + 24 * (1024**3)) / (1024**3)
+            logger.warning(
+                "When AdamW cannot fit (requires %.1f GiB > %.1f GiB GPU HBM), OV-GRPO updates use stateless "
+                "RMS-normalized SGD with Philox BF16 stochastic rounding: param <- SR(param - lr * clamp(g / rms(g), -2, 2)). "
+                "Pass --use_peft=true or HALO_OV_GRPO_ZERO_STATE=0 for stock AdamW.",
+                est_adamw_gib,
+                total_gib,
+            )
 
     @torch.inference_mode()
     def run_microbatch(

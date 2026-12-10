@@ -10,14 +10,13 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, DatasetInfo, Features, Sequence, Value, load_from_disk
+from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
@@ -29,19 +28,13 @@ from halo.data.pipeline.map_cache_key import (
     transform_cache_name,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
-from halo.data.preprocessed.fast_text_pack import pack_bfd_table_fast
 from halo.data.sources.dataset_cache import publish_cached_download
-from halo.env import env_int, fast_text_preparation
+from halo.env import env_int
 from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import (
-    get_global_rank,
-    get_local_world_size,
-    is_local_main_process,
-    launcher_global_world_size,
-)
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -113,11 +106,6 @@ def _maps_in_workers(num_proc: int | None) -> bool:
 
 def datasets_cache_dir() -> str:
     return os.environ.get("HF_DATASETS_CACHE") or str(datasets.config.HF_DATASETS_CACHE)
-
-
-def in_scratch_maps() -> bool:
-    """Whether dataset maps are currently redirected into a single-process scratch block."""
-    return _scratch_cache_dir is not None
 
 
 def ensure_cache_dir() -> str:
@@ -459,10 +447,6 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    if fast_text_preparation() and in_scratch_maps() and launcher_global_world_size() <= 1:
-        if not len(dataset):
-            raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return _pack_in_memory(documents, seq_length, strategy, operation_name, num_proc, cache_file_name)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
@@ -483,57 +467,6 @@ def coordinated_pack(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
-    source_format = documents.format
-    added = [name for name in packed.column_names if name not in documents.column_names]
-    return packed.with_format(
-        source_format["type"],
-        columns=source_format["columns"] + added,
-        output_all_columns=source_format["output_all_columns"],
-        **source_format["format_kwargs"],
-    )
-
-
-def _pack_in_memory(
-    documents: Dataset,
-    seq_length: int,
-    strategy: str,
-    operation_name: str,
-    num_proc: int,
-    cache_file_name: str,
-) -> Dataset:
-    """Single-process scratch pack: parallel C++17 Segment-Tree BFD (or Arrow + TRL packers) with zero fork/IPC."""
-    rank = get_global_rank()
-    logger.info(f"[{operation_name}] Main (rank {rank})...")
-    doc_table = documents.data.table
-    total_rows = doc_table.num_rows
-    num_batches = max(1, (total_rows + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS)
-    workers = max(1, min(num_proc, num_batches))
-
-    merged = pack_bfd_table_fast(
-        doc_table,
-        seq_length=seq_length,
-        batch_rows=_PACK_BATCH_ROWS,
-        strategy=strategy,
-        num_threads=workers,
-    )
-    if merged is None:
-        packer = _TRL_PACKERS[strategy]
-        slices = [doc_table.slice(start, _PACK_BATCH_ROWS) for start in range(0, total_rows, _PACK_BATCH_ROWS)]
-        if workers <= 1:
-            packed_tables = [packer(sub, seq_length) for sub in slices]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                packed_tables = list(pool.map(lambda sub: packer(sub, seq_length), slices))
-        merged = pa.concat_tables(packed_tables)
-    features = Features(
-        {
-            **{k: v for k, v in documents.features.items() if k in merged.column_names},
-            "seq_lengths": Sequence(Value("int32")),
-        }
-    )
-    packed = Dataset(merged, info=DatasetInfo(features=features))
-    logger.info(f"[{operation_name}] Main (rank {rank}) completed")
-    stamp_cache_key(packed, cache_file_name)
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
     return packed.with_format(

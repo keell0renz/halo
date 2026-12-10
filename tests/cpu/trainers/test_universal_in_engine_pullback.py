@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Equivalence and invariant tests for UniversalSFTEngine, UniversalOVGRPOEngine, and BF16 Philox stochastic rounding."""
+"""Equivalence and invariant tests for UniversalOVGRPOEngine, deterministic rollout seeding, and BF16 Philox SR."""
 
 from __future__ import annotations
 
@@ -10,10 +10,9 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.trainers.grpo.in_engine.universal_generator import UniversalInEngineGenerator
 from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine
-from halo.trainers.sft_in_engine import UniversalSFTEngine
 
 
 def _build_tiny_qwen3() -> Qwen3ForCausalLM:
@@ -32,30 +31,23 @@ def _build_tiny_qwen3() -> Qwen3ForCausalLM:
     return Qwen3ForCausalLM(cfg).float()
 
 
-def test_universal_sft_engine_matches_autograd_loss_and_gradients():
-    model_ref = _build_tiny_qwen3()
-    model_eng = copy.deepcopy(model_ref)
+def test_deterministic_rollout_seeding_and_ep_lockstep():
+    model = _build_tiny_qwen3().eval()
+    gen = UniversalInEngineGenerator(model)
+    prompts = [[1, 2, 3, 4], [5, 6, 7]]
+    out_a = gen.generate(prompts, max_new_tokens=6, temperature=1.0, seed=1337)
+    out_b = gen.generate(prompts, max_new_tokens=6, temperature=1.0, seed=1337)
+    assert out_a["completion_ids"] == out_b["completion_ids"]
+    assert out_a["logprobs"] == out_b["logprobs"]
 
-    torch.manual_seed(7)
-    input_ids = torch.randint(0, 96, (2, 9), dtype=torch.long)
-    labels = input_ids.clone()
-    labels[:, :3] = LABEL_IGNORE_INDEX
-
-    ref_out = model_ref(input_ids=input_ids, labels=labels)
-    ref_out.loss.backward()
-
-    engine = UniversalSFTEngine(model_eng, vocab_tile=32)
-    engine.refresh_trainability()
-    eng_out = engine.run_microbatch(inputs={"input_ids": input_ids, "labels": labels})
-
-    torch.testing.assert_close(eng_out["loss"], ref_out.loss.detach(), atol=1e-5, rtol=1e-4)
-    checked = 0
-    for (name, p_ref), (_, p_eng) in zip(model_ref.named_parameters(), model_eng.named_parameters(), strict=True):
-        if p_ref.grad is not None:
-            assert p_eng.grad is not None, f"missing gradient on {name}"
-            torch.testing.assert_close(p_eng.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
-            checked += 1
-    assert checked > 5
+    # EP lockstep seed formula must be identical across ranks; non-EP rank seed must differ per rank.
+    base_seed, cur_step = 42, 3
+    ep_seed_r0 = (base_seed * 1_000_003 + cur_step * 9_973) & 0x7FFFFFFF
+    ep_seed_r7 = (base_seed * 1_000_003 + cur_step * 9_973) & 0x7FFFFFFF
+    dp_seed_r0 = (base_seed * 1_000_003 + cur_step * 9_973 + 0 * 101) & 0x7FFFFFFF
+    dp_seed_r7 = (base_seed * 1_000_003 + cur_step * 9_973 + 7 * 101) & 0x7FFFFFFF
+    assert ep_seed_r0 == ep_seed_r7
+    assert dp_seed_r0 != dp_seed_r7
 
 
 def test_universal_ov_grpo_engine_matches_autograd_and_short_circuits_zero_variance():

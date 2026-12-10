@@ -215,7 +215,15 @@ def incremental_weight_sync() -> bool:
 
 def co_inference_rollout() -> bool:
     """Whether online GRPO splits rollout batches concurrently across vLLM and live trainer GPUs."""
-    return env_flag("HALO_CO_INFERENCE_ROLLOUT", True)
+    return env_flag("HALO_CO_INFERENCE_ROLLOUT", False)
+
+
+def co_inference_rollout_override() -> bool | None:
+    """Explicit ``HALO_CO_INFERENCE_ROLLOUT`` override (``True``/``False``) when set, else ``None`` for auto."""
+    raw = os.environ.get("HALO_CO_INFERENCE_ROLLOUT")
+    if raw is None or not raw.strip():
+        return None
+    return env_flag("HALO_CO_INFERENCE_ROLLOUT", False)
 
 
 def ov_grpo_inference_mode() -> bool:
@@ -238,24 +246,12 @@ def ov_grpo_zero_state() -> bool:
     return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
 
 
-def fast_text_preparation() -> bool:
-    """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
-    return env_flag("HALO_FAST_TEXT_PREPARATION", True)
-
-
-def sft_in_engine_enabled() -> bool:
-    """Whether SFT runs 100% inference_mode forward + active-target 16k-tiled head CE + single-layer reverse pullback."""
-    return env_flag("HALO_SFT_IN_ENGINE", True)
-
-
-def head_sniper_enabled() -> bool:
-    """Whether greedy ``temperature == 0`` in-engine decoding uses rank-64 SVD Cauchy-Schwarz certified ``lm_head`` argmax."""
-    return env_flag("HALO_HEAD_SNIPER", False)
-
-
-def auto_liger_backbone() -> bool:
-    """Whether CUDA loads auto-apply backbone-only Liger ops (RMSNorm, RoPE, GLU) when ``use_liger_kernel`` is off."""
-    return env_flag("HALO_AUTO_LIGER_BACKBONE", True)
+def ov_grpo_zero_state_override() -> bool | None:
+    """Explicit ``HALO_OV_GRPO_ZERO_STATE`` override (``True``/``False``) when set, else ``None`` for auto."""
+    raw = os.environ.get("HALO_OV_GRPO_ZERO_STATE")
+    if raw is None or not raw.strip():
+        return None
+    return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
 
 
 def hybrid_flash_sliding() -> bool:
