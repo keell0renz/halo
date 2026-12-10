@@ -613,10 +613,6 @@ class DistributedTrainerMixin(
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
-    def _fast_in_engine_training_step(self, model, inputs, num_items_in_batch=None):
-        """Optional fast in-engine forward+backward hook invoked after ``DistributedTrainerMixin.training_step`` entry."""
-        return None
-
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -631,8 +627,7 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            fast_loss = self._fast_in_engine_training_step(model, inputs, num_items_in_batch)
-            loss = super().training_step(model, inputs, num_items_in_batch) if fast_loss is None else fast_loss
+            loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.

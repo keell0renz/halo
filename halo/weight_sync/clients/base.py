@@ -649,9 +649,6 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self._group_instance = None
         self._reset_transport_state()
 
-    def _chunk_budget_bytes(self) -> int:
-        return WEIGHT_SYNC_CHUNK_BYTES
-
     def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False):
         """Buffer a snapshot of one gathered param, sending the pending chunk first when it would overflow; ``owned``
         marks a tensor made for this push, which needs no copy."""
@@ -660,7 +657,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             weights,
             device=self.sync_device,
             buffered_bytes=self._buffered_bytes,
-            budget=self._chunk_budget_bytes(),
+            budget=WEIGHT_SYNC_CHUNK_BYTES,
             flush=self.flush_chunk,
             owned=owned,
         )

@@ -176,13 +176,12 @@ class OnPolicyGRPOInitMixin:
         self._validate_held_reference_model()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
-        if getattr(self, "use_vllm", True):
-            reject_unsyncable_model(
-                self.model,
-                self._rollout_backend,
-                self._rollout_weight_precision,
-                adapter_sync=self._rollout_adapter_sync,
-            )
+        reject_unsyncable_model(
+            self.model,
+            self._rollout_backend,
+            self._rollout_weight_precision,
+            adapter_sync=self._rollout_adapter_sync,
+        )
         self._install_weight_sync()
         self._disable_dropout_for_onpolicy()
 

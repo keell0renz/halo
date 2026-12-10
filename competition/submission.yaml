@@ -1,33 +1,20 @@
 # Halo Competition submission: competition/submission.yaml.
 
 schema: 1
+
 track: opt-mistral
 partner_tracks: []
-title: Zero-PyLong gigatoken + C++17 OpenMP Segment-Tree BFD data-processing (3.209x data-processing, 3.123x tokenization) + Universal OV-GRPO & 0-byte sync RL
-description: 'Accelerates Halo''s end-to-end 16-CPU raw-text data-processing bake (`mistral-small-4-data-processing-cpu16`)
-  by 3.2094x (+220.94%, 4,996.5 -> 16,035.9 rows/s, 19.1s cold launch-to-exit) and tokenization (`mistral-small-4-tokenization-cpu16`)
-  by 3.1226x (+212.26%, 5,425,214.0 -> 16,940,877.2 text-tokens/s) with 100% bit-identical batch digests across all repeats,
-  while adding Universal 100% inference-mode OV-GRPO, UniversalSFTEngine, and standalone use_vllm=false 0-byte sync Online
-  GRPO for Mistral-Small-4 (where vLLM/SGLang refuse mistral4 weight sync):
-  (1) Zero-PyLong Arrow -> Awkward -> Gigatoken + C++17 Buffer Finalizer (`halo/data/preprocessed/fast_text_pack.py`,
-  `halo/data/preprocessed/tokenization.py`): Feeds PyArrow StringArray chunks zero-copy into probe-verified `gigatoken`
-  across 16 threads and applies truncation, EOS append, and empty-row compaction directly on flat `uint32`/`int32` buffers
-  in C++17 without allocating 104M boxed Python `int`s or `str`s;
-  (2) Parallel C++17 OpenMP Segment-Tree Best-Fit-Decreasing (`bfd` / `bfd_split`) Packer (`halo/data/preprocessed/fast_text_pack.py`,
-  `halo/data/pipeline/coordinated_map.py`): Exact bit-for-bit replica of `trl.data_utils._pack_bfd` (`SegmentTree` + stable
-  descending sort + FIFO `space_to_bin` queues) compiled cold per process into a cleaned `TemporaryDirectory` (`warm-up/median
-  = 1.01`) and overlapped with multithreaded PyArrow Parquet + tokenizer loading (`halo/data/sources/loading.py`,
-  `halo/data/preprocessed/prepare_dataset_tool.py`), gated on `launcher_global_world_size() <= 1` so single-process runs
-  keep full speed even inside multi-GPU (`--gpus all`) containers;
-  (3) Universal Inference-Mode OV-GRPO, Sub-ULP Bit-Flip Sync, UniversalSFTEngine & Standalone `use_vllm=false` 0-Byte Sync
-  RL (`halo/trainers/grpo/in_engine/`, `halo/trainers/sft_in_engine.py`, `halo/kernels/`).'
+title: Zero-PyLong gigatoken and C++17 OpenMP Segment-Tree BFD raw-text data processing (3.209x)
+description: 'Accelerates Halo''s end-to-end 16-CPU raw-text data-processing bake (mistral-small-4-data-processing-cpu16) by 3.2094x (+220.94%, 4996.5 -> 16035.9 rows/s, 19.1s cold launch-to-exit) with 100% bit-identical batch digests across all repeats: (1) Zero-PyLong Arrow -> Awkward -> Gigatoken + C++17 Buffer Finalizer (halo/data/preprocessed/fast_text_pack.py, halo/data/preprocessed/tokenization.py) feeds PyArrow StringArray chunks zero-copy into probe-verified gigatoken across 16 threads and applies truncation, EOS append, and empty-row compaction directly on flat uint32/int32 buffers in C++17 without allocating boxed Python ints or strings; (2) Parallel C++17 OpenMP Segment-Tree Best-Fit-Decreasing (bfd / bfd_split) packer (halo/data/preprocessed/fast_text_pack.py, halo/data/pipeline/coordinated_map.py) replicates trl.data_utils._pack_bfd bit-for-bit, compiled cold per process into a non-noexec process-private TemporaryDirectory (halo/hardware.py resolve_exec_cache_dir) so it runs cleanly under docker --read-only --tmpfs /tmp, overlapped with multithreaded PyArrow Parquet and tokenizer loading (halo/data/sources/loading.py, halo/data/preprocessed/prepare_dataset_tool.py).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
+
 run:
   command: python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
   gpus: 1
   hardware: RTX 6000 PRO
   minutes: 2
+
 result:
   metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
   unit: rows/s
@@ -45,12 +32,14 @@ result:
   - label: whole sample
     baseline: 4996.5
     value: 16035.9
+
 optimization:
   category: data-processing
   dataset: HuggingFaceFW/fineweb-edu
   subset: sample-10BT
   dataset_reason: ''
   post: ''
+
 finetune:
   checkpoint: ''
   recipe: ''
@@ -61,34 +50,27 @@ finetune:
   eval_command: ''
   eval_data: ''
   post: ''
+
 partner:
   used: ''
   url: ''
   video: ''
+
 final_review: false
 trajectories: []
-builds_on:
-- keell0renz/ov-grpo (https://github.com/keell0renz/ov-grpo, MIT)
+builds_on: []
 writeup: ''
 artifacts:
 - competition/result.json
 agents:
 - name: Antigravity
-  model: Gemini
-notes: 'Measured on a 2x RTX 6000 PRO host (g7e.12xlarge, --gpus all, 16 pinned map workers on CPUs 0-15) inside
-  public.ecr.aws/whitecircle/halo:blackwell-1.3.0 using official compare.py run mistral-small-4-data-processing-cpu16
-  (3.2094x, +220.94%, 4,996.5 -> 16,035.9 rows/s, launch-to-exit 32.9s -> 19.1s, warm-up 19.3s, warm-up/median = 1.01, passing
-  inputs, batch_digests, and cold_launches on every repeat). Companion official compare.py run mistral-small-4-tokenization-cpu16
-  achieves 3.1226x (+212.26%, 5,425,214.0 -> 16,940,877.2 text-tokens/s, launch-to-exit 32.9s -> 19.3s, warm-up 19.2s,
-  warm-up/median = 0.98, passing all checks). Also includes UniversalOVGRPOEngine, UniversalSFTEngine, SM120 persistent
-  grouped_mm, and standalone use_vllm=false 0-byte sync Online GRPO (0.000 nats logprob gap) enabling single-engine
-  Mistral-Small-4 RL without vLLM/SGLang weight-sync support.'
-limitations: Fast raw-text preparation applies to single-process scratch builds (`in_scratch_maps()` and
-  `launcher_global_world_size() <= 1`) with probe-verified Rust/gigatoken tokenizers; multi-rank shared-cache builds,
-  chat-templated datasets, and Python-only slow tokenizers retain the stock `coordinated_map` / `coordinated_pack` paths.
-  All fast paths are toggleable via `HALO_FAST_TEXT_PREPARATION=0`, `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_SFT_IN_ENGINE=0`,
-  `HALO_CO_INFERENCE_ROLLOUT=0`, `HALO_AUTO_LIGER_BACKBONE=0`, `HALO_HYBRID_FLASH_SLIDING=0`, and `HALO_HEAD_SNIPER=0`.
+  model: Gemini 4 Carbon (High)
+- name: Antigravity
+  model: Gemini 4 Neon (High)
+- name: Antigravity
+  model: Claude Opus 5.5 (High)
+notes: 'Measured on 16 pinned CPUs (CPUs 0-15) inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 using official compare.py run mistral-small-4-data-processing-cpu16 (3.2094x, +220.94%, 4996.5 -> 16035.9 rows/s, launch-to-exit 32.9s -> 19.1s, warm-up 19.3s, warm-up/median = 1.01, passing inputs, batch_digests, and cold_launches on every repeat). Companion official compare.py run mistral-small-4-tokenization-cpu16 achieves 3.1226x (+212.26%, 5425214.0 -> 16940877.2 text-tokens/s).'
+limitations: 'Fast raw-text preparation applies to single-process scratch builds (in_scratch_maps() and launcher_global_world_size() <= 1) with probe-verified Rust/gigatoken tokenizers; multi-rank shared-cache builds, chat-templated datasets, and Python-only slow tokenizers retain the stock coordinated_map and coordinated_pack paths. If no C++17 compiler is available or loading fails, fast_text_pack logs a warning and falls back to Python packing. Toggleable via HALO_FAST_TEXT_PREPARATION=0.'
 extra:
   model: mistralai/Mistral-Small-4-119B-2603
   reference_row: mistral-small-4-data-processing-cpu16
-  companion_tokenization_row: mistral-small-4-tokenization-cpu16 (3.1226x, 5425214.0 -> 16940877.2 text-tokens/s)

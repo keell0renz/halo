@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
@@ -266,3 +268,59 @@ def available_cpu_count() -> int:
     count = max(1, len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     quota = _cgroup_cpu_quota()
     return count if quota is None else min(count, quota)
+
+
+def _path_is_noexec(path: str) -> bool:
+    """Whether ``path`` resolves onto a Linux mountpoint carrying ``noexec``."""
+    resolved = nearest_existing_path(path)
+    best_mount = ""
+    best_noexec = False
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+            for line in fh:
+                head = line.split(" - ", 1)[0]
+                fields = head.split()
+                if len(fields) < 6:
+                    continue
+                mp = fields[4].replace("\\040", " ")
+                if (
+                    resolved == mp
+                    or (mp == "/" and resolved.startswith("/"))
+                    or resolved.startswith(mp.rstrip("/") + "/")
+                ) and len(mp) >= len(best_mount):
+                    best_mount = mp
+                    best_noexec = "noexec" in fields[5].split(",")
+    except OSError:
+        return False
+    return best_noexec
+
+
+def resolve_exec_cache_dir(subdir: str) -> Path:
+    """Return a writable, executable cache directory under ``subdir``, avoiding ``noexec`` mounts."""
+    candidates: list[str] = []
+    for env_key in ("TORCH_EXTENSIONS_DIR", "HALO_DATA_ROOT", "XDG_CACHE_HOME"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(val)
+    home_dir = os.path.expanduser("~")
+    if home_dir and home_dir != "~":
+        candidates.append(os.path.join(home_dir, ".cache"))
+    for env_key in ("HF_DATASETS_CACHE", "REF_OUTPUT_DIR"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(val)
+    candidates.append(tempfile.gettempdir())
+
+    for root in candidates:
+        target = Path(root) / subdir
+        if _path_is_noexec(str(target)):
+            continue
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            if os.access(target, os.W_OK | os.X_OK):
+                return target
+        except OSError:
+            continue
+    fallback = Path(tempfile.gettempdir()) / subdir
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback

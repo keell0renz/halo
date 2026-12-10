@@ -137,8 +137,7 @@ def main():
         revision=model_config.model_revision,
         trust_remote_code=model_config.trust_remote_code,
     )
-    if grpo_config.use_vllm:
-        reject_unsyncable_config(checkpoint_config, VLLM_BACKEND, args.rollout_weight_precision)
+    reject_unsyncable_config(checkpoint_config, VLLM_BACKEND, args.rollout_weight_precision)
 
     # The trainer gets dataset_presharded so it does not re-shard. The prompt column is the loader's render column: it
     # must exist, and empty-prompt rows drop.
@@ -219,45 +218,44 @@ def main():
         if isinstance(function, ScorerRewardFunction):
             verify_backend_on_rank0(function.scorer.verify, f"reward term {function.term.name!r}")
 
-    if grpo_config.use_vllm:
-        # TRL's generation client's base-URL precedence (a set vllm_server_base_url wins over host:port),
-        # so the probe hits the server the trainer will actually generate against.
-        vllm_base_url = (
-            grpo_config.vllm_server_base_url
-            if grpo_config.vllm_server_base_url is not None
-            else f"http://{grpo_config.vllm_server_host}:{grpo_config.vllm_server_port}"
-        )
-        verify_context_window(
-            [vllm_base_url],
-            single_turn_tokens=(args.max_prompt_length or 0) + grpo_config.max_completion_length,
-            backend=VLLM_BACKEND,
-            connection_timeout=grpo_config.vllm_server_timeout,
-        )
-        verify_server_flags(
-            [vllm_base_url],
-            ServerRequirements(
-                is_moe=has_routed_experts(model.config),
-                weight_precision=args.rollout_weight_precision,
-                model_types=config_model_types(model.config),
-                llama_4_scale_start=llama_4_query_scale_start(model.config),
-            ),
-            backend=VLLM_BACKEND,
-            connection_timeout=grpo_config.vllm_server_timeout,
-        )
-        # TRL's IS correction divides by the engine's logprobs too: they must carry the sampling temperature,
-        # and a sequence-level IS mode sums the per-token log-ratios, which a reference renormalized over the
-        # sampler's cut drives toward a zero sequence weight. TRL's unset min_p (None) samples with no cut.
-        verify_sampler_logprob_reference(
-            [vllm_base_url],
-            temperature=grpo_config.temperature,
-            top_p=grpo_config.top_p,
-            top_k=grpo_config.top_k,
-            min_p=0.0 if grpo_config.min_p is None else grpo_config.min_p,
-            repetition_penalty=grpo_config.repetition_penalty,
-            sequence_ratio_active=DistributedOnlineGRPOTrainer.sums_sequence_logratio(grpo_config),
-            backend=VLLM_BACKEND,
-            connection_timeout=grpo_config.vllm_server_timeout,
-        )
+    # TRL's generation client's base-URL precedence (a set vllm_server_base_url wins over host:port),
+    # so the probe hits the server the trainer will actually generate against.
+    vllm_base_url = (
+        grpo_config.vllm_server_base_url
+        if grpo_config.vllm_server_base_url is not None
+        else f"http://{grpo_config.vllm_server_host}:{grpo_config.vllm_server_port}"
+    )
+    verify_context_window(
+        [vllm_base_url],
+        single_turn_tokens=(args.max_prompt_length or 0) + grpo_config.max_completion_length,
+        backend=VLLM_BACKEND,
+        connection_timeout=grpo_config.vllm_server_timeout,
+    )
+    verify_server_flags(
+        [vllm_base_url],
+        ServerRequirements(
+            is_moe=has_routed_experts(model.config),
+            weight_precision=args.rollout_weight_precision,
+            model_types=config_model_types(model.config),
+            llama_4_scale_start=llama_4_query_scale_start(model.config),
+        ),
+        backend=VLLM_BACKEND,
+        connection_timeout=grpo_config.vllm_server_timeout,
+    )
+    # TRL's IS correction divides by the engine's logprobs too: they must carry the sampling temperature,
+    # and a sequence-level IS mode sums the per-token log-ratios, which a reference renormalized over the
+    # sampler's cut drives toward a zero sequence weight. TRL's unset min_p (None) samples with no cut.
+    verify_sampler_logprob_reference(
+        [vllm_base_url],
+        temperature=grpo_config.temperature,
+        top_p=grpo_config.top_p,
+        top_k=grpo_config.top_k,
+        min_p=0.0 if grpo_config.min_p is None else grpo_config.min_p,
+        repetition_penalty=grpo_config.repetition_penalty,
+        sequence_ratio_active=DistributedOnlineGRPOTrainer.sums_sequence_logratio(grpo_config),
+        backend=VLLM_BACKEND,
+        connection_timeout=grpo_config.vllm_server_timeout,
+    )
     # The KL reference TRL would otherwise build; None where the run holds none. After the server preflights, so a
     # misconfigured server fails before a second model load.
     ref_model = load_reference_model_for_on_policy_grpo(
