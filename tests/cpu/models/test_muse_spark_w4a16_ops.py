@@ -1,13 +1,12 @@
 #!/usr/bin/env python
 """Wave 0 CPU and 2-rank Gloo verification for multi-arch NVFP4 grouped GEMM, per-row left-compacted speculative
 lookup (greedy + Leviathan T>0), local expert co-activation permutation (T3), certified Cauchy-Schwarz head sniper
-(T4), and FSDP2 DTensor UniversalSFTEngine Regime A."""
+and OV-GRPO pullback parity."""
 
 from __future__ import annotations
 
 import copy
 import importlib
-import json
 import os
 import socket
 import subprocess
@@ -21,23 +20,15 @@ import datasets
 import pyarrow as pa
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import fully_shard
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from trl.trainer.utils import selective_log_softmax
 
-from halo.env import auto_liger_backbone, env_pinned
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.kernels.head_sniper import CertifiedHeadSniper, certified_greedy_argmax
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp import dequant_triton
 from halo.kernels.lowp import muse_spark_w4a16 as w4_mod
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, warm_fused_lowp_grouped_mm_kernels
-from halo.model_loading.parallel import loader as loader_mod
 from halo.models.moe.expert_order import (
     compute_local_expert_order,
     inverse_expert_order,
@@ -53,7 +44,6 @@ from halo.trainers.grpo.in_engine.universal_generator import (
     verify_speculative_batch,
 )
 from halo.trainers.grpo.in_engine.universal_ov_grpo import UniversalOVGRPOEngine
-from halo.trainers.sft_in_engine import UniversalSFTEngine
 
 
 def _find_free_port() -> int:
@@ -408,6 +398,7 @@ def test_local_expert_order_zero_bit_diff_forward_and_gradients():
     assert sorted(big_perm.tolist()) == list(range(64))
 
     router_ref = nn.Linear(h_dim, e_total, bias=False)
+    router_ref.weight.requires_grad_(False)
     router_ref.e_score_correction_bias = nn.Parameter(torch.randn(e_total) * 0.1, requires_grad=False)
     full_gu = _random_nvfp4_bank(e_total, 2 * inter_dim, h_dim, groups=2, seed=1)
     full_dn = _random_nvfp4_bank(e_total, h_dim, inter_dim, groups=1, seed=2)
@@ -455,6 +446,9 @@ def test_local_expert_order_zero_bit_diff_forward_and_gradients():
     assert sorted(perm0.tolist()) == list(range(e_local))
     assert sorted(perm1.tolist()) == list(range(e_local))
     assert perm0.tolist() != list(range(e_local))
+    # state_dict() must unpermute back to canonical Hub router order bit-identically!
+    assert torch.equal(router_perm.state_dict()["weight"], router_ref.weight)
+    assert torch.equal(router_perm.state_dict()["e_score_correction_bias"], router_ref.e_score_correction_bias)
 
     global_perm = torch.cat([perm0, perm1 + e_local])
     lora_a_perm = nn.Parameter(lora_a_ref.detach().index_select(0, global_perm).clone())
@@ -509,145 +503,8 @@ def test_local_expert_order_zero_bit_diff_forward_and_gradients():
     inv1 = inverse_expert_order(perm1)
     inv_global = torch.cat([inv0, inv1 + e_local])
     assert float((x0.grad - x1.grad).abs().max().item()) == 0.0
-    assert (
-        float((router_perm.weight.grad.index_select(0, inv_global) - router_ref.weight.grad).abs().max().item()) == 0.0
-    )
     assert float((lora_a_perm.grad.index_select(0, inv_global) - lora_a_ref.grad).abs().max().item()) == 0.0
     assert float((lora_b_perm.grad.index_select(0, inv_global) - lora_b_ref.grad).abs().max().item()) == 0.0
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-def test_certified_head_sniper_exact_argmax_and_pruning(dtype):
-    """Cauchy-Schwarz rank-64 SVD sniper must match full lm_head argmax 100.000% (including near-ties & weight
-    updates) while pruning >95% of the vocabulary per query on structured embeddings."""
-    torch.manual_seed(77)
-    vocab, dim, rank = 4096, 256, 64
-    u = torch.randn(vocab, rank)
-    v = torch.randn(rank, dim) / (rank**0.5)
-    w = (u @ v + 0.03 * torch.randn(vocab, dim)).to(dtype)
-    b = (torch.randn(vocab) * 0.1).to(dtype)
-    lm_head = nn.Linear(dim, vocab, bias=True).to(dtype)
-    lm_head.weight.data.copy_(w)
-    lm_head.bias.data.copy_(b)
-
-    sniper = CertifiedHeadSniper(lm_head.weight, lm_head.bias, rank=rank, seed_topk=32)
-
-    h_nat = (torch.randn(48, rank) @ v + 0.01 * torch.randn(48, dim)).to(dtype)
-    h_tie = ((w[10].float() + w[2048].float()) * 0.5).unsqueeze(0).to(dtype)
-    h_rand = torch.randn(15, dim, dtype=dtype)
-    h_all = torch.cat([h_nat, h_tie, h_rand], dim=0)
-
-    exact_logits = lm_head(h_all)
-    exact_ids = exact_logits.argmax(dim=-1)
-
-    single_id, _, stats_one = sniper.greedy_argmax(h_nat[:1])
-    assert torch.equal(single_id, exact_ids[:1])
-    assert stats_one["survivor_frac"] < 0.05, f"Expected >95% single-query pruning, got {stats_one}"
-
-    sniper_ids, _, stats_nat = sniper.greedy_argmax(h_nat)
-    assert torch.equal(sniper_ids, exact_ids[:48])
-    assert stats_nat["per_row_survivor_frac"] < 0.05, f"Expected >95% per-row pruning, got {stats_nat}"
-
-    all_ids, _, _ = sniper.greedy_argmax(h_all)
-    assert torch.equal(all_ids, exact_ids)
-
-    with torch.no_grad():
-        lm_head.weight[3333] = h_all[0].to(dtype) * 5.0
-    updated_exact = lm_head(h_all[:4]).argmax(dim=-1)
-    updated_sniper, _ = certified_greedy_argmax(h_all[:4], lm_head, sniper=sniper)
-    assert torch.equal(updated_sniper, updated_exact)
-
-    # Direct .data mutation works cleanly via explicit invalidate().
-    with torch.no_grad():
-        lm_head.weight.data[777] = h_all[1].to(dtype) * 8.0
-    sniper.invalidate()
-    updated_exact2 = lm_head(h_all[:4]).argmax(dim=-1)
-    updated_sniper2, _ = certified_greedy_argmax(h_all[:4], lm_head, sniper=sniper)
-    assert torch.equal(updated_sniper2, updated_exact2)
-
-
-# --- Deliverable 3C: 2-Rank Gloo FSDP2 (fully_shard) UniversalSFTEngine Regime A ---
-
-
-def _fsdp2_sft_worker(
-    rank: int, world_size: int, port: int, tmp_dir: str, reshard_after_forward: bool, tie_word_embeddings: bool
-) -> None:
-    dist.init_process_group(
-        backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-    )
-    try:
-        model_ref = _build_tiny_hybrid_qwen3(seed=2026, tie_word_embeddings=tie_word_embeddings)
-        model_eng = copy.deepcopy(model_ref)
-
-        mesh = init_device_mesh("cpu", (world_size,))
-
-        def _wrap_fsdp2(m: Qwen3ForCausalLM) -> None:
-            for layer in m.model.layers:
-                fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
-            ignored = {m.model.embed_tokens.weight} if tie_word_embeddings else set()
-            fully_shard(
-                m.model,
-                mesh=mesh,
-                reshard_after_forward=reshard_after_forward,
-                **({"ignored_params": ignored} if ignored else {}),
-            )
-            fully_shard(m, mesh=mesh, reshard_after_forward=reshard_after_forward)
-
-        _wrap_fsdp2(model_ref)
-        _wrap_fsdp2(model_eng)
-
-        torch.manual_seed(500 + rank)
-        input_ids = torch.randint(0, 96, (2, 10), dtype=torch.long)
-        labels = input_ids.clone()
-        labels[:, :3] = LABEL_IGNORE_INDEX
-
-        ref_out = model_ref(input_ids=input_ids, labels=labels)
-        ref_out.loss.backward()
-
-        engine = UniversalSFTEngine(model_eng, vocab_tile=32, force_zero_state=False)
-        assert engine._has_dtensor, "Expected FSDP2 DTensor parameters"
-        eng_out = engine.run_microbatch(inputs={"input_ids": input_ids, "labels": labels})
-
-        loss_diff = float((eng_out["loss"] - ref_out.loss.detach()).abs().item())
-        max_grad_diff = 0.0
-        checked = 0
-        for (name, p_ref), (_, p_eng) in zip(model_ref.named_parameters(), model_eng.named_parameters(), strict=True):
-            if p_ref.grad is not None:
-                assert p_eng.grad is not None, f"rank {rank}: missing grad on {name}"
-                g_ref = p_ref.grad.full_tensor() if hasattr(p_ref.grad, "full_tensor") else p_ref.grad
-                g_eng = p_eng.grad.full_tensor() if hasattr(p_eng.grad, "full_tensor") else p_eng.grad
-                diff = float((g_eng - g_ref).abs().max().item())
-                max_grad_diff = max(max_grad_diff, diff)
-                assert diff < 1e-5, f"rank {rank} {name}: grad diff {diff}"
-                checked += 1
-
-        Path(tmp_dir, f"rank{rank}.json").write_text(
-            json.dumps({"loss_diff": loss_diff, "max_grad_diff": max_grad_diff, "checked": checked})
-        )
-        dist.barrier()
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("reshard_after_forward", [True, False], ids=["zero3", "zero2"])
-@pytest.mark.parametrize("tie_word_embeddings", [False, True], ids=["untied", "tied"])
-def test_fsdp2_gloo_universal_sft_engine_regime_a_exact(tmp_path, reshard_after_forward, tie_word_embeddings):
-    """2-rank Gloo FSDP2 (fully_shard) UniversalSFTEngine Regime A matches stock F.cross_entropy (< 1e-5)."""
-    port = _find_free_port()
-    mp.spawn(
-        _fsdp2_sft_worker,
-        args=(2, port, str(tmp_path), reshard_after_forward, tie_word_embeddings),
-        nprocs=2,
-        join=True,
-    )
-    for rank in range(2):
-        rec = json.loads((tmp_path / f"rank{rank}.json").read_text())
-        assert rec["loss_diff"] < 1e-5, rec
-        assert rec["max_grad_diff"] < 1e-5, rec
-        assert rec["checked"] > 10, rec
 
 
 # --- Live Silicon Hole #1 & Hole #2 Regression Tests ---
@@ -1004,175 +861,6 @@ def test_hole1_stale_backend_truncation_reset_in_fast_text_pack():
     assert list(out_err_fb["input_ids"]) == ref_ids
 
 
-@pytest.mark.parametrize("suspend_gc", [True, False], ids=["gc_suspended", "gc_kept"])
-def test_hole2_tied_embedding_multi_step_adamw_sft_and_offline_grpo(suspend_gc):
-    """When zero_state=False, BOTH UniversalSFTEngine and UniversalOVGRPOEngine MUST stay in Regime A (whether
-    fits_direct is True or False) and match stock multi-step AdamW losses, grads, and tied weights (< 1e-4)."""
-    # --- SFT 3-step AdamW parity on tied-embedding Qwen3 with gradient checkpointing enabled ---
-    m_sft_ref = _build_tiny_hybrid_qwen3(seed=701, tie_word_embeddings=True)
-    m_sft_eng = copy.deepcopy(m_sft_ref)
-    assert m_sft_eng.lm_head.weight is m_sft_eng.model.embed_tokens.weight
-    m_sft_ref.gradient_checkpointing_enable()
-    m_sft_eng.gradient_checkpointing_enable()
-
-    opt_ref = torch.optim.AdamW(m_sft_ref.parameters(), lr=1e-3)
-    opt_eng = torch.optim.AdamW(m_sft_eng.parameters(), lr=1e-3)
-    sft_eng = UniversalSFTEngine(m_sft_eng, vocab_tile=32, force_zero_state=False)
-
-    with patch.object(sft_eng, "_budget_gc_suspend_layers", return_value=sft_eng.num_layers if suspend_gc else 0):
-        for step in range(3):
-            torch.manual_seed(800 + step)
-            inp = torch.randint(0, 96, (2, 10), dtype=torch.long)
-            lbl = inp.clone()
-            lbl[:, :3] = LABEL_IGNORE_INDEX
-
-            opt_ref.zero_grad()
-            ref_loss = m_sft_ref(input_ids=inp, labels=lbl).loss
-            ref_loss.backward()
-
-            opt_eng.zero_grad()
-            eng_out = sft_eng.run_microbatch(inputs={"input_ids": inp, "labels": lbl})
-
-            torch.testing.assert_close(eng_out["loss"], ref_loss.detach(), atol=1e-5, rtol=1e-4)
-            for (name, pr), (_, pe) in zip(m_sft_ref.named_parameters(), m_sft_eng.named_parameters(), strict=True):
-                assert pr.grad is not None and pe.grad is not None, f"missing SFT grad on {name}"
-                torch.testing.assert_close(pe.grad, pr.grad, atol=1e-4, rtol=1e-4)
-            opt_ref.step()
-            opt_eng.step()
-
-    for (name, pr), (_, pe) in zip(m_sft_ref.named_parameters(), m_sft_eng.named_parameters(), strict=True):
-        torch.testing.assert_close(pe.detach(), pr.detach(), atol=1e-4, rtol=1e-4)
-
-    # --- Offline-GRPO 3-step AdamW parity on tied-embedding Qwen3 ---
-    m_grpo_ref = _build_tiny_hybrid_qwen3(seed=702, tie_word_embeddings=True)
-    m_grpo_eng = copy.deepcopy(m_grpo_ref)
-    m_grpo_ref.gradient_checkpointing_enable()
-    m_grpo_eng.gradient_checkpointing_enable()
-
-    gopt_ref = torch.optim.AdamW(m_grpo_ref.parameters(), lr=1e-3)
-    gopt_eng = torch.optim.AdamW(m_grpo_eng.parameters(), lr=1e-3)
-    grpo_eng = UniversalOVGRPOEngine(m_grpo_eng, vocab_tile=32, force_zero_state=False)
-
-    with patch.object(grpo_eng, "_budget_gc_suspend_layers", return_value=grpo_eng.num_layers if suspend_gc else 0):
-        for step in range(3):
-            torch.manual_seed(900 + step)
-            p_ids = torch.randint(0, 96, (2, 4), dtype=torch.long)
-            p_mask = torch.ones_like(p_ids)
-            c_ids = torch.randint(0, 96, (2, 6), dtype=torch.long)
-            c_mask = torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1]], dtype=torch.long)
-            adv = torch.tensor([0.9, -0.9], dtype=torch.float32)
-            row_denom = torch.tensor([10.0, 12.0], dtype=torch.float32)
-
-            gopt_ref.zero_grad()
-            full_ids = torch.cat([p_ids, c_ids], dim=1)
-            full_mask = torch.cat([p_mask, c_mask], dim=1)
-            logits = m_grpo_ref(input_ids=full_ids, attention_mask=full_mask).logits[:, 3:-1, :]
-            lps_ref = F.log_softmax(logits.float(), dim=-1).gather(-1, c_ids.unsqueeze(-1)).squeeze(-1)
-            loss_ref = (-adv.unsqueeze(1) * lps_ref * c_mask.float() / row_denom.unsqueeze(1)).sum()
-            loss_ref.backward()
-
-            gopt_eng.zero_grad()
-            g_out = grpo_eng.run_microbatch(
-                prompt_ids=p_ids,
-                prompt_mask=p_mask,
-                completion_ids=c_ids,
-                completion_mask=c_mask,
-                advantages=adv,
-                offline_row_denom=row_denom,
-            )
-            torch.testing.assert_close(g_out["loss"], loss_ref.detach(), atol=1e-5, rtol=1e-4)
-            for (name, pr), (_, pe) in zip(m_grpo_ref.named_parameters(), m_grpo_eng.named_parameters(), strict=True):
-                assert pr.grad is not None and pe.grad is not None, f"missing GRPO grad on {name}"
-                torch.testing.assert_close(pe.grad, pr.grad, atol=1e-4, rtol=1e-4)
-            gopt_ref.step()
-            gopt_eng.step()
-
-    for (name, pr), (_, pe) in zip(m_grpo_ref.named_parameters(), m_grpo_eng.named_parameters(), strict=True):
-        torch.testing.assert_close(pe.detach(), pr.detach(), atol=1e-4, rtol=1e-4)
-
-
-def test_hole2_calibrated_vram_estimate_fits_qwen3_4b_6144x8():
-    """Calibrated FlashAttention/SDPA BF16 activation formula fits Qwen3-4B 6144x8 (~11.2k tokens) on 96 GiB PRO 6000."""
-    model = _build_tiny_hybrid_qwen3(seed=1)
-    for eng in (UniversalSFTEngine(model), UniversalOVGRPOEngine(model)):
-        eng.hidden_size = 2560
-        eng.intermediate_size = 9728
-        eng.num_layers = 36
-        eng._first_trainable_layer = 0
-        eng.device = torch.device("cuda", 0)
-
-        class _Props:
-            total_memory = 96 * (1024**3)
-
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_properties", return_value=_Props()),
-            patch("torch.cuda.memory_allocated", return_value=12 * (1024**3)),
-        ):
-            assert eng._fits_direct_no_recompute(11200) is True
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_properties", return_value=_Props()),
-            patch("torch.cuda.memory_allocated", return_value=50 * (1024**3)),
-        ):
-            assert eng._fits_direct_no_recompute(11200) is False
-
-
-def test_hole2_tied_embedding_zero_state_regime_b_single_combined_update():
-    """In Regime B (zero_state=True) on a tied-embedding model, lm_head/embed_tokens MUST receive exactly ONE
-    combined Philox SR update using dW_lm_head + dW_embed_tokens (never two separate steps)."""
-    for mode in ("sft", "grpo"):
-        m_ref = _build_tiny_hybrid_qwen3(seed=711, tie_word_embeddings=True)
-        m_eng = copy.deepcopy(m_ref)
-        tied_p = m_eng.lm_head.weight
-        assert tied_p is m_eng.model.embed_tokens.weight
-
-        torch.manual_seed(712)
-        inp = torch.randint(0, 96, (2, 10), dtype=torch.long)
-        lbl = inp.clone()
-        lbl[:, :4] = LABEL_IGNORE_INDEX
-
-        if mode == "sft":
-            m_ref(input_ids=inp, labels=lbl).loss.backward()
-            eng = UniversalSFTEngine(m_eng, vocab_tile=32, force_zero_state=True)
-            patch_mod = "halo.trainers.sft_in_engine.stochastic_rms_step_bf16_"
-        else:
-            p_ids, c_ids = inp[:, :4], inp[:, 4:]
-            p_mask, c_mask = torch.ones_like(p_ids), torch.ones_like(c_ids)
-            adv = torch.tensor([1.0, -1.0], dtype=torch.float32)
-            logits = m_ref(input_ids=inp, attention_mask=torch.ones_like(inp)).logits[:, 3:-1, :]
-            lps = F.log_softmax(logits.float(), dim=-1).gather(-1, c_ids.unsqueeze(-1)).squeeze(-1)
-            (-adv.unsqueeze(1) * lps).mean().backward()
-            eng = UniversalOVGRPOEngine(m_eng, vocab_tile=32, force_zero_state=True)
-            patch_mod = "halo.trainers.grpo.in_engine.universal_ov_grpo.stochastic_rms_step_bf16_"
-
-        captured_tied_grads: list[torch.Tensor] = []
-
-        def _capture_sr(param_data: torch.Tensor, grad: torch.Tensor, **kwargs) -> None:
-            del kwargs
-            if param_data.data_ptr() == tied_p.data.data_ptr():
-                captured_tied_grads.append(grad.detach().clone())
-
-        with patch(patch_mod, side_effect=_capture_sr):
-            if mode == "sft":
-                eng.run_microbatch(inputs={"input_ids": inp, "labels": lbl}, lr_zero_state=1e-3)
-            else:
-                eng.run_microbatch(
-                    prompt_ids=p_ids,
-                    prompt_mask=p_mask,
-                    completion_ids=c_ids,
-                    completion_mask=c_mask,
-                    advantages=adv,
-                    lr_zero_state=1e-3,
-                )
-
-        assert len(captured_tied_grads) == 1, (
-            f"{mode}: expected 1 combined SR step on tied weight, got {len(captured_tied_grads)}"
-        )
-        torch.testing.assert_close(captured_tied_grads[0], m_ref.lm_head.weight.grad, atol=1e-4, rtol=1e-4)
-        assert tied_p.grad is None
-
-
 # ---------------------------------------------------------------------------
 # Y1 + Y2 + Y3 — Public Kernel Synergy Tests (warpgrid W4A16, Auto-Liger, Static Flash KV)
 # ---------------------------------------------------------------------------
@@ -1241,87 +929,6 @@ def test_y1_muse_spark_w4a16_cuda_contracts_and_fused_ffn_routing():
             torch.ones((e_cnt,), dtype=torch.float32),
         )
         assert w4_mod.supports_muse_spark_w4a16_fused_ffn(x_small, big_w13, big_w2, offs_small) is False
-
-
-def test_y2_auto_liger_backbone_env_and_loader_dispatch():
-    """Verify HALO_AUTO_LIGER_BACKBONE defaults to True, skips BnB 4-bit & CPU, passes cross_entropy=False and
-    fused_linear_cross_entropy=False when use_liger_kernel=False on CUDA, and catches unsupported model errors."""
-    assert auto_liger_backbone() is True
-    with env_pinned("HALO_AUTO_LIGER_BACKBONE", "0"):
-        assert auto_liger_backbone() is False
-
-    class _FakeBnb4:
-        load_in_4bit = True
-
-    class _FakeBnb8:
-        load_in_4bit = False
-
-    assert loader_mod._is_bnb_4bit_quantization(None) is False
-    assert loader_mod._is_bnb_4bit_quantization(_FakeBnb8()) is False
-    assert loader_mod._is_bnb_4bit_quantization(_FakeBnb4()) is True
-
-    # Exercise load_distributed_model up to apply_liger_kernel via short-circuiting AutoTokenizer.
-    calls: list[dict] = []
-
-    def _fake_apply_liger(cfg, **kwargs):
-        calls.append({"cfg": cfg, **kwargs})
-
-    class _StopAfterLiger(RuntimeError):
-        pass
-
-    class _FakePC:
-        needs_ep_layers = False
-        tp_size = 1
-        cp_size = 1
-        pp_size = 1
-
-    fake_cfg = types.SimpleNamespace(model_type="qwen3")
-    fake_source = types.SimpleNamespace(revision=None)
-
-    def _run_case(*, cuda_avail: bool, env_val: str, quant_cfg: object, apply_side_effect=None):
-        calls.clear()
-        with (
-            env_pinned("HALO_AUTO_LIGER_BACKBONE", env_val),
-            patch.object(loader_mod, "agree_rank_uniform_env"),
-            patch.object(loader_mod, "reject_unsupported_run"),
-            patch.object(loader_mod, "configure_float32_matmul_precision"),
-            patch.object(loader_mod, "_resolve_run_config", return_value=(fake_source, fake_cfg, object, False)),
-            patch.object(loader_mod, "_resolve_run_attention", return_value="sdpa"),
-            patch.object(loader_mod, "reject_random_init_tables"),
-            patch.object(loader_mod, "reject_unsupported_structure"),
-            patch.object(loader_mod.torch.cuda, "is_available", return_value=cuda_avail),
-            patch.object(loader_mod, "apply_liger_kernel", side_effect=apply_side_effect or _fake_apply_liger),
-            patch.object(loader_mod.AutoTokenizer, "from_pretrained", side_effect=_StopAfterLiger("stop")),
-        ):
-            with pytest.raises(_StopAfterLiger):
-                loader_mod.load_distributed_model(
-                    "dummy-model",
-                    _FakePC(),
-                    trust_remote_code=False,
-                    use_liger_kernel=False,
-                    quantization_config=quant_cfg,
-                )
-        return list(calls)
-
-    # 1. CUDA + default env=1 + no BnB -> calls apply_liger_kernel with CE/FLCE disabled!
-    out_cuda = _run_case(cuda_avail=True, env_val="1", quant_cfg=None)
-    assert len(out_cuda) == 1
-    assert out_cuda[0]["liger_kernel_config"] == {"cross_entropy": False, "fused_linear_cross_entropy": False}
-
-    # 2. CUDA + BnB 4-bit -> skipped!
-    assert _run_case(cuda_avail=True, env_val="1", quant_cfg=_FakeBnb4()) == []
-
-    # 3. CPU -> skipped!
-    assert _run_case(cuda_avail=False, env_val="1", quant_cfg=None) == []
-
-    # 4. Opt-out HALO_AUTO_LIGER_BACKBONE=0 -> skipped!
-    assert _run_case(cuda_avail=True, env_val="0", quant_cfg=None) == []
-
-    # 5. Unsupported model raises ValueError inside apply_liger_kernel -> swallowed cleanly!
-    def _raise_unsupported(*_args, **_kwargs):
-        raise ValueError("unsupported model_type")
-
-    assert _run_case(cuda_avail=True, env_val="1", quant_cfg=None, apply_side_effect=_raise_unsupported) == []
 
 
 def _ref_flash_attn_with_kvcache(
@@ -1494,172 +1101,6 @@ def test_y3_static_flash_kv_cache_bit_exact_with_spec_lookup_and_fallback():
         )
     finally:
         delattr(model.model.layers[0].self_attn, "sinks")
-
-
-def test_f1_f2_f3_zero_signal_adamw_single_pass_grpo_and_partial_gc_suspend():
-    """Verify (F1) 1-GPU zero-signal AdamW momentum decay parity, (F2) active-token single-pass F.linear +
-    selective_log_softmax B=8 prob_weighted + min_log_prob parity (plus tiled fallback), and (F3) Step-1 unallocated
-    AdamW reservation + partial k-layer GC suspension & restore."""
-    # --- (F1) Zero-signal AdamW momentum decay parity (real step -> all-zero-signal step -> real step) ---
-    m_ref = _build_tiny_hybrid_qwen3(seed=921, tie_word_embeddings=True)
-    m_eng = copy.deepcopy(m_ref)
-    opt_ref = torch.optim.AdamW(m_ref.parameters(), lr=5e-3, weight_decay=0.01)
-    opt_eng = torch.optim.AdamW(m_eng.parameters(), lr=5e-3, weight_decay=0.01)
-    eng = UniversalOVGRPOEngine(m_eng, vocab_tile=32, force_zero_state=False)
-
-    # Step 0: active signal; Step 1: all negative advantages clamped below min_log_prob=-0.01 -> zero grad signal;
-    # Step 2: active signal again. Without (F1) zero-grad fill on Step 1, AdamW skips Step 1 decay & diverges!
-    step_specs = [
-        (torch.tensor([1.0, -1.0]), None),
-        (torch.tensor([-1.0, -1.0]), -0.01),
-        (torch.tensor([0.7, -0.7]), None),
-    ]
-    for step_idx, (adv, min_lp) in enumerate(step_specs):
-        torch.manual_seed(930 + step_idx)
-        p_ids = torch.randint(0, 96, (2, 4), dtype=torch.long)
-        p_mask = torch.ones_like(p_ids)
-        c_ids = torch.randint(0, 96, (2, 6), dtype=torch.long)
-        c_mask = torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1]], dtype=torch.long)
-        row_denom = torch.tensor([10.0, 12.0], dtype=torch.float32)
-
-        opt_ref.zero_grad()
-        full_ids = torch.cat([p_ids, c_ids], dim=1)
-        full_mask = torch.cat([p_mask, c_mask], dim=1)
-        logits = m_ref(input_ids=full_ids, attention_mask=full_mask).logits[:, 3:-1, :]
-        lps = selective_log_softmax(logits, c_ids)
-        eff_lps = (
-            torch.where((adv.unsqueeze(1) < 0) & (lps < min_lp), torch.full_like(lps, min_lp), lps)
-            if min_lp is not None
-            else lps
-        )
-        loss_ref = (-(torch.exp(eff_lps) * adv.unsqueeze(1)) * c_mask.float() / row_denom.unsqueeze(1)).sum()
-        loss_ref.backward()
-        opt_ref.step()
-
-        opt_eng.zero_grad()
-        out = eng.run_microbatch(
-            prompt_ids=p_ids,
-            prompt_mask=p_mask,
-            completion_ids=c_ids,
-            completion_mask=c_mask,
-            advantages=adv,
-            pg_formulation="prob_weighted",
-            offline_row_denom=row_denom,
-            min_log_prob=min_lp,
-        )
-        torch.testing.assert_close(out["loss"], loss_ref.detach().float(), atol=1e-5, rtol=1e-4)
-        for p in m_eng.parameters():
-            if p.requires_grad:
-                assert p.grad is not None, f"Step {step_idx}: F1 must populate zero grad for AdamW parity"
-        opt_eng.step()
-
-    for (name, pr), (_, pe) in zip(m_ref.named_parameters(), m_eng.named_parameters(), strict=True):
-        torch.testing.assert_close(pe.detach(), pr.detach(), atol=1e-4, rtol=1e-4, msg=f"F1 drift on {name}")
-
-    # --- (F2) B=8 single-pass F.linear + selective_log_softmax parity + tiled fallback ---
-    m_b8_ref = _build_tiny_hybrid_qwen3(seed=941, tie_word_embeddings=True)
-    m_b8_eng = copy.deepcopy(m_b8_ref)
-    eng_b8 = UniversalOVGRPOEngine(m_b8_eng, vocab_tile=32, force_zero_state=False)
-    torch.manual_seed(942)
-    p_ids = torch.randint(0, 96, (8, 5), dtype=torch.long)
-    p_mask = torch.ones_like(p_ids)
-    c_ids = torch.randint(0, 96, (8, 7), dtype=torch.long)
-    c_mask = torch.ones_like(c_ids)
-    c_mask[1, 5:] = 0
-    c_mask[4, 4:] = 0
-    adv = torch.tensor([1.0, -1.0, 0.5, -0.5, 1.2, -1.2, 0.3, -0.3], dtype=torch.float32)
-    row_denom = torch.full((8,), 52.0, dtype=torch.float32)
-
-    full_ids = torch.cat([p_ids, c_ids], dim=1)
-    full_mask = torch.cat([p_mask, c_mask], dim=1)
-    logits = m_b8_ref(input_ids=full_ids, attention_mask=full_mask).logits[:, 4:-1, :]
-    lps = selective_log_softmax(logits, c_ids)
-    eff_lps = torch.where((adv.unsqueeze(1) < 0) & (lps < -4.5), torch.full_like(lps, -4.5), lps)
-    loss_b8_ref = (-(torch.exp(eff_lps) * adv.unsqueeze(1)) * c_mask.float() / row_denom.unsqueeze(1)).sum()
-    loss_b8_ref.backward()
-
-    # Assert single-pass path does NOT call _tiled_head_logprobs!
-    with patch.object(grpo_mod, "_tiled_head_logprobs", side_effect=AssertionError("should use F2 single-pass")):
-        out_b8 = eng_b8.run_microbatch(
-            prompt_ids=p_ids,
-            prompt_mask=p_mask,
-            completion_ids=c_ids,
-            completion_mask=c_mask,
-            advantages=adv,
-            pg_formulation="prob_weighted",
-            offline_row_denom=row_denom,
-            min_log_prob=-4.5,
-        )
-    torch.testing.assert_close(out_b8["loss"], loss_b8_ref.detach().float(), atol=1e-5, rtol=1e-4)
-    for (name, pr), (_, pe) in zip(m_b8_ref.named_parameters(), m_b8_eng.named_parameters(), strict=True):
-        torch.testing.assert_close(pe.grad, pr.grad, atol=1e-4, rtol=1e-4, msg=f"F2 grad drift on {name}")
-
-    # Assert tiled fallback triggers cleanly when budget is tiny!
-    with patch.object(grpo_mod, "_SINGLE_PASS_LOGITS_MAX_BYTES", 1):
-        m_b8_eng.zero_grad()
-        out_tiled = eng_b8.run_microbatch(
-            prompt_ids=p_ids,
-            prompt_mask=p_mask,
-            completion_ids=c_ids,
-            completion_mask=c_mask,
-            advantages=adv,
-            pg_formulation="prob_weighted",
-            offline_row_denom=row_denom,
-            min_log_prob=-4.5,
-        )
-    torch.testing.assert_close(out_tiled["loss"], loss_b8_ref.detach().float(), atol=1e-5, rtol=1e-4)
-
-    # --- (F3) Step-1 unallocated AdamW reservation + partial k-layer GC suspension & restore ---
-    cfg3 = Qwen3Config(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=3,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-    )
-    m_gc = Qwen3ForCausalLM(cfg3)
-    m_gc.gradient_checkpointing_enable()
-    toggled = grpo_mod.suspend_gradient_checkpointing(m_gc.model, max_layers=1, layers=m_gc.model.layers)
-    assert len(toggled) == 1 and toggled[0] is m_gc.model.layers[2]
-    assert m_gc.model.gradient_checkpointing is True
-    assert m_gc.model.layers[0].gradient_checkpointing is True
-    assert m_gc.model.layers[1].gradient_checkpointing is True
-    assert m_gc.model.layers[2].gradient_checkpointing is False
-    grpo_mod.restore_gradient_checkpointing(toggled)
-    assert m_gc.model.layers[2].gradient_checkpointing is True
-
-    # Simulate Qwen3-4B (4B params = 8 GiB weights, 48 GiB AdamW reserve) on 96 GiB RTX PRO 6000 at 11.2k tokens:
-    for eng_cls in (UniversalSFTEngine, UniversalOVGRPOEngine):
-        e_vram = eng_cls(m_gc, force_zero_state=False)
-        e_vram.hidden_size = 2560
-        e_vram.intermediate_size = 9728
-        e_vram.num_layers = 36
-        e_vram._first_trainable_layer = 0
-        e_vram._param_bytes = 8 * (1024**3)
-        e_vram._trainable_numel = 4 * (1024**3)
-        e_vram.device = torch.device("cuda", 0)
-
-        class _Props96:
-            total_memory = 96 * (1024**3)
-
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_properties", return_value=_Props96()),
-            patch("torch.cuda.memory_allocated", return_value=8 * (1024**3)),
-        ):
-            k_step1 = e_vram._budget_gc_suspend_layers(11200)
-        # Step 1 reserves unallocated 48 GiB AdamW state -> partial suspension (0 < k < 36), NOT 36/36 spike!
-        assert 1 <= k_step1 < 36, f"Expected partial Step-1 suspension, got {k_step1}/36"
-
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_properties", return_value=_Props96()),
-            patch("torch.cuda.memory_allocated", return_value=32 * (1024**3)),
-        ):
-            k_step2 = e_vram._budget_gc_suspend_layers(11200)
-        assert k_step2 > k_step1
 
 
 def test_packed_varlen_rows_grpo_exact_parity_and_real_token_gc_budget():

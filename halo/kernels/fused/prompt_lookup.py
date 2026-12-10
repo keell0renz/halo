@@ -27,7 +27,7 @@ _DEFAULT_MAX_MATCH = 64
 
 if HAS_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["hist_stride", "max_len", "n_blocks"])
     def _prompt_lookup_score_kernel(
         hist_ptr,
         seq_lens_ptr,
@@ -67,7 +67,7 @@ if HAS_TRITON:
         score = tl.where(run >= MIN_MATCH, run.to(tl.int64) * max_len + p.to(tl.int64), -1)
         tl.store(part_ptr + b * n_blocks + blk, tl.max(score, axis=0))
 
-    @triton.jit(do_not_specialize=["K", "max_len", "n_blocks"])
+    @triton.jit(do_not_specialize=["hist_stride", "draft_stride", "K", "max_len", "n_blocks"])
     def _prompt_lookup_merge_kernel(
         hist_ptr,
         seq_lens_ptr,
@@ -155,15 +155,17 @@ def prompt_lookup_draft_batch(
 
 
 def warm_prompt_lookup(device: torch.device, num_draft: int = 16) -> None:
-    """Pre-compile prompt-lookup Triton kernels at load time across adaptive K (1..16) and sequence-block counts so
-    decode never JITs under DeepEP."""
+    """Pre-compile prompt-lookup Triton kernels at load time across adaptive K (4, 8, 16) and NB_P2 (1, 2, 4, 8)
+    block counts so decode never JITs under DeepEP."""
     if not (HAS_TRITON and device.type == "cuda"):
         return
-    k_warm = max(int(num_draft), 16)
-    for max_len in (64, 1024, 4096, 16384):
+    k_values = tuple(sorted({4, 8, 16, max(4, int(num_draft))}))
+    for nb_p2 in (1, 2, 4, 8):
+        max_len = nb_p2 * _SCORE_BLOCK
         hist = torch.zeros((2, max_len), device=device, dtype=torch.int64)
         lens = torch.tensor([min(16, max_len), min(16, max_len)], device=device, dtype=torch.int64)
-        prompt_lookup_draft_batch(hist, lens, num_draft=k_warm)
+        for k_warm in k_values:
+            prompt_lookup_draft_batch(hist, lens, num_draft=k_warm)
 
 
 # --- internal ---

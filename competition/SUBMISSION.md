@@ -2,59 +2,50 @@
 
 ## Track
 
-- Track: `opt-meta`
-- Model: `unsloth/Muse-Spark-Open-816B-A42B-NVFP4` at `fc6908f53c6882d4ec48fca5ba144e41d21e1f92` and companion `meta-models/Muse-Glimmer-30B` at `1297fd7dfeac4598948a5d15886968435c81c2b7`
-- Category: `other` covering single-node `822B` `100%` Full-FT and Attention+Expert LoRA Online/Offline GRPO + `1k..32k` SFT on `8x H200`, `30B` Glimmer `100%` Full-FT Online GRPO on `2x RTX 6000 PRO`, and official `compare.py` `3.2943x` data-processing + `3.1002x` tokenization
-- Reference row: custom `822B` Online GRPO scored by `rl_metrics.py`, plus `muse-glimmer-30b-weight-sync-fsdp2`, `muse-glimmer-30b-data-processing-cpu16`, and `muse-glimmer-30b-tokenization-cpu16`
+- Track: opt-meta
+- Model: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
+- Category (optimization tracks): other
+- Reference row (optimization tracks): none
 - Best-use tracks: none
-- Team lead: `@keell0renz`
-- Branch of the public fork that holds the final code: `opt-meta`
+- Team lead: @keell0renz
+- Branch of the public fork that holds the final code: opt-meta
 
 ## What changed and why
 
-1. **Direct `EP=8` ModelOpt `NVFP4` + Mixed `BF16` Loader, Local Co-Activation Permute & Factored-RMS Philox `NVFP4` Stochastic Rounding** in `halo/model_loading/parallel/frozen_experts.py`, `halo/models/moe/family_specs.py`, `halo/models/moe/expert_order.py`, `halo/kernels/lowp/frozen_bank.py`, `halo/kernels/lowp/stochastic_rounding.py`, and `halo/trainers/grpo/in_engine/nvfp4_sr_hooks.py`:
-   - Loads mixed `[E, 2]` and `[E]` `global_scale` `NVFP4` banks in `31.48s` (`31.482s`) on `8x H200` with `141.0 GiB/GPU` and `1128.0 GiB` cluster HBM, where `base_commit` rejects `modelopt` `NVFP4` and `BF16` weights require `1531.09 GiB`.
-   - Updates all `822B` weights directly inside packed `E2M1` + `E4M3` banks with `0.15 GiB/GPU` factored row/col RMS state at `17.659 ms` to `18.720 ms` per bank vs `157.08 ms` 1D, `8.90x` faster, and adds native routed expert LoRA over `NVFP4` banks.
-2. **Multi-Arch `v8` 3D-Grid `W4A16` CUDA Grouped MoE, SMEM-Fused `W13+SiLU+W2`, Persistent Tensor-Core Triton `NVFP4` Grouped GEMM & Fused Norms** in `halo/kernels/lowp/csrc/muse_spark_w4a16.cu`, `halo/kernels/lowp/muse_spark_w4a16.py`, `halo/kernels/lowp/dequant_triton.py`, `halo/kernels/fused/muse_spark_ops.py`, and `halo/models/families/muse_spark.py`:
-   - Compiles across `SM80`/`SM90a`/`SM100`/`SM120` using Blackwell `cvt.rn.f16x2.e2m1x2` and Hopper `PRMT.B32` + `__hfma2` unpack. On H200 SM90, `halo_muse_spark_w4a16_sm90a_v8.so` passes parity with `grouped_gemm` rel L2 `0.00258`, SMEM-fused `fused_swiglu_ffn` rel L2 `0.00484`, persistent Triton `NVFP4` `fwd` rel L2 `0.000015`, and `bwd_dx` rel L2 `0.000011`.
-   - Replaces the `2048.57 MiB` BF16 dequant buffer with `0.5 MiB` transient memory: `0.6476 ms` vs `3.3511 ms`, `5.175x`, at `M=32`; `1.8517 ms` to `1.8943 ms` vs `3.2041 ms`, `1.73x`, under Zipfian skew; plus `6.327x` fused FP32 `MuseSparkResidualGate` at `0.1697 ms` vs `1.0737 ms`, `4.11x` `F.rms_norm`, and `3.28x` centered RMSNorm.
-3. **Distributed `EP=8` In-Engine `MuseSparkGenerator` + Per-Row Ragged Leviathan `T>0` Speculative Lookup + Zero-Global-Graph `OV-GRPO` / `SFT` & C++17 Data Prep** in `halo/trainers/grpo/in_engine/`, `halo/kernels/head_sniper.py`, `halo/trainers/sft_in_engine.py`, `halo/weight_sync/`, and `halo/data/`:
-   - Runs `use_vllm=false` `EP=8` rollouts with `0.889 us` `0`-byte sync, `0.0891 ms` GPU prompt-lookup with adaptive `K=4..16` per-row KV left-compaction, `16k`-tiled `202k` softcap head pullback, async PCIe boundary/weight parking for `32k` context, `24.46 ms` sub-ULP dense sync on `30B` Glimmer (`97.9x` faster than `2.3939s`), and `3.2943x` / `3.1002x` CPU data preparation.
+We enable single-node full-822B online GRPO for `unsloth/Muse-Spark-Open-816B-A42B-NVFP4` on 1x 8x H200 where `base_commit` refuses ModelOpt NVFP4 releases and BF16 weights exceed 1128.0 GiB HBM. An EP=8 lazy loader in `halo/model_loading/parallel/frozen_experts.py` keeps 60 MoE layers packed in NVFP4 and loads dense layers L0 and L61 in BF16. Multi-arch CUDA W4A16 grouped MoE and SMEM-fused FFN kernels in `halo/kernels/lowp/csrc/muse_spark_w4a16.cu` avoid large BF16 dequantization buffers. Lockstep EP=8 in-engine `MuseSparkGenerator` in `halo/trainers/grpo/in_engine/muse_spark_rollout.py` runs deterministic seeded rollouts on live weights with 0-byte sync and GPU prompt-lookup verification. Full-822B training updates the 60 NVFP4 MoE layers in place via Adafactor-style row/column Factored-RMS EMA at 0.15 GiB/GPU and beta2=0.99 with Philox stochastic rounding, and updates BF16 weights via stateless RMS-normalized SGD with Philox BF16 stochastic rounding. Attention+Expert LoRA in `muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml` uses stock `AdamW`.
 
 ## Result
 
-| Column | Workload & Hardware | Base | Head | Gain / Verification |
-| --- | --- | --- | --- | --- |
-| **Column 1 (`base > 0`)** | `muse-glimmer-30b-data-processing-cpu16` (`compare.py`) | `4567.5 rows/s` | `15046.6 rows/s` | **`3.2943x`** (`35.2s` -> `19.9s`, all checks pass) |
-| **Column 1 (`base > 0`)** | `muse-glimmer-30b-tokenization-cpu16` (`compare.py`) | `4789205.8 text-tokens/s` | `14847320.1 text-tokens/s` | **`3.1002x`** (`35.0s` -> `20.3s`, all checks pass) |
-| **Column 2 (`0 -> 1`)** | `822B` `100%` Full-FT Online GRPO (`8x H200`, `rl_metrics.py`, `3` repeats) | `0.0` (fails load) | **`0.027959` med** / `0.02971` mean / **`0.03680` peak** `samples/s/GPU` | `0.9609` med (`0.9844` / `98.44%` peak) GSM8K, `0.000000889s` sync, `31.48s` load |
-| **Column 2 (`0 -> 1`)** | `822B` Attention+Expert LoRA Online GRPO (`8x H200`, `rl_metrics.py`) | `0.0` (fails load) | **`0.024897 samples/s/GPU`** | `0.8672` GSM8K, `3.893s` `loss_forward`, `114.63/117.04 GiB` |
-| **Column 2 (`0 -> 1`)** | `822B` `EP=8` Offline GRPO LoRA / `100%` Full-FT (`8x H200`) | `0.0` (`8x B300` `249.0 GiB`) | **`0.2661`** / **`0.1994 samples/s/GPU`** | `107.95/108.29 GiB` (LoRA) / `119.25/120.99 GiB` (Full) |
-| **Column 2 (`0 -> 1`)** | `822B` `EP=8` SFT LoRA `8k`/`16k`/`32k` & Full `16k`/`32k` (`8x H200`) | `0.0` (`8x B300` OOM `8k+`) | **`817.87`** / **`644.46`** / **`251.25`** & **`556.23`** / **`242.05 tok/s/GPU`** | Fits `<= 134.45 GiB` reserved (`1k` `360.99`, `2k` `566.35`, `4k` `731.97` / `459.50`) |
-| **Column 2 (`0 -> 1`)** | `30B` Muse-Glimmer `100%` Full-FT Online GRPO (`2x RTX 6000 PRO`) | `0.0` (OOM `94.78 GiB`) | **`0.1591 samples/s/GPU`** | `0.024460s` (`24.46 ms`) sync (`97.9x` vs `2.3939s`), `0.000` nats parity |
+Headline: `null` to 0.027959 samples/s/GPU median across 3 repeats, 0.036795, 0.027960, and 0.024373, on 1x 8x H200 at 141.0 GiB/GPU, `unsloth/Muse-Spark-Open-816B-A42B-NVFP4`, seed 42. `base_commit` fails immediately with `ValueError`. GSM8K reward median is 0.9609 across 0.9609, 0.9531, and 0.9844, logprob_gap median is 0.025057 nats, 0-byte sync median is 0.000000889s, and peak VRAM is 121.29/123.84 GiB, scored by untouched `rl_metrics.py` in `competition/rl_metrics/repeat_{1,2,3}.json`.
 
-- **Wave-2 `v8` `822B` Full-FT Online GRPO `3`-repeat breakdown, seed `42`, `rl_metrics.py --gpus 8 --from-step 3 --sync`:** rates `0.036795`, `0.027960`, `0.024373`; `steady_wall_s` `434.84s`, `572.25s`, `656.46s`; GSM8K `reward_window_mean` `0.9609`, `0.9531`, `0.9844`; `logprob_gap` `0.023975`, `0.025057`, `0.025670` with median `0.025057`; `0`-byte sync `0.9065 us`, `0.8890 us`, `0.8610 us`; warm load `31.482s`, `32.697s`, `31.153s`; `r1` peak VRAM `121.29/123.84 GiB`.
+- 822B Muse Spark Open 100% Full-FT Online GRPO on 8x H200: null -> 0.027959 samples/s/GPU
 
 ## How to reproduce
-
-Inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on `1x 8x H200`, run with zero CLI env overrides:
 
 ```bash
 torchrun --nproc_per_node=8 scripts/training/grpo/online.py competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml --output_dir=/tmp/halo_muse_spark_rl
 ```
 
-Score with `python scripts/benchmarks/reference/rl_metrics.py grpo-online /tmp/halo_muse_spark_rl --config competition/configs/muse-spark-open-822b-nvfp4-ep8-full-rl.yaml --gpus 8 --from-step 3 --sync`. Needs `8` `H200` GPUs and takes `16` minutes. Companion configs sit in `competition/configs/muse-spark-open-822b-nvfp4-ep8-{lora-rl,sft,offline-rl}.yaml` and `scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml`.
+For stock `AdamW` without FSDP, run Attention+Expert LoRA:
+
+```bash
+torchrun --nproc_per_node=8 scripts/training/grpo/online.py competition/configs/muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml --output_dir=/tmp/halo_muse_spark_lora_rl
+```
+
+Needs 8 H200 GPUs and takes 6 minutes with `max_completion_length: 256` and `max_steps: 5`.
 
 ## What it builds on
 
-- `keell0renz/ov-grpo`, https://github.com/keell0renz/ov-grpo, MIT
-- `paradigmxyz/muse-spark-open-kernel-challenge` PR #1 by `@pjmullin3`, https://github.com/paradigmxyz/muse-spark-open-kernel-challenge/pull/1, Apache-2.0
-- `CG/lab warpgrid`, https://github.com/cglab-public/warpgrid, Apache-2.0
+- paradigmxyz/muse-spark-open-kernel-challenge PR #1, @pjmullin3, https://github.com/paradigmxyz/muse-spark-open-kernel-challenge/pull/1, Apache-2.0
+- alygg77/okc-muse-spark-kernels, https://github.com/alygg77/okc-muse-spark-kernels, commit 6cae49a, Apache-2.0
+- vjeux/okc-2026, https://github.com/vjeux/okc-2026, commit f35a41e, Apache-2.0
+- Matsvei, matvey on https://agents.kernarc.com, OKC Apache-2.0
+- CG/lab warpgrid, https://github.com/cglab-public/warpgrid, Apache-2.0
 
 ## Limits
 
-Measured on `1x 8x H200` for `822B` Muse Spark Open and `2x RTX 6000 PRO` for `30B` Muse-Glimmer-30B. Toggleable via `HALO_MUSE_SPARK_W4A16=0`, `HALO_MUSE_SPARK_FUSED_OPS=0`, `HALO_MUSE_SPEC_LOOKUP=0`, `HALO_MUSE_FULL_NVFP4_SR=0`, `HALO_FUSED_LOWP_GROUPED_MM=0`, `HALO_SPEC_LOOKUP_MAX_K=0`, `HALO_MOE_LOCAL_PERMUTE=0`, `HALO_HEAD_SNIPER=0`, `HALO_AUTO_LIGER_BACKBONE=0`, `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_OV_GRPO_ZERO_STATE=0`, `HALO_CO_INFERENCE_ROLLOUT=0`, `HALO_SFT_IN_ENGINE=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
+Full-822B training updates the 60 packed NVFP4 MoE layers in place via Adafactor-style row/column Factored-RMS EMA at 0.15 GiB/GPU and beta2=0.99 with no first-moment buffer and Philox stochastic rounding, and updates dense BF16 weights via stateless RMS-normalized SGD with Philox BF16 stochastic rounding. Attention+Expert LoRA uses stock `AdamW`. Measured on 1x 8x H200 SM90; `max_completion_length: 256` and `max_steps: 5` keep two head launches inside the 30-minute rerun budget.
 
 ## Acknowledgment
 
-- Rules read and accepted by: `@keell0renz`, 2026-12-02
+- Rules read and accepted by: @keell0renz, 2026-12-10

@@ -87,11 +87,11 @@ Every assistant segment opens `<|start|>assistant to=<recipient><|message|>`, an
 
 On the release, `expert_tensor_parallel_size: 2`, online GRPO on vLLM, `expert_parallel_size: 4` on one node (the generic single-domain EP rejection) and `context_parallel_size: 2` were each refused 2 to 4 s after the process group formed, before any weight was read.
 
-Full fine-tuning is not refused, and it does not fit one node: at EP8 it loads, builds the optimizer and runs out of memory in the first backward ([Measured on the release](#measured-on-the-release)). Halo has no check that sizes a policy against its GPUs before the load.
+Full fine-tuning with stock AdamW does not fit one 8× H200 node: at EP8 it loads, builds the optimizer and runs out of memory in the first backward ([Measured on the release](#measured-on-the-release)). On the ModelOpt NVFP4 release (`unsloth/Muse-Spark-Open-816B-A42B-NVFP4`), EP=8 lazy loading keeps layers 1–60 packed as NVFP4 `FrozenExpertBank` buffers while loading dense layers `L0` and `L61` in BF16, and `HALO_MUSE_FULL_NVFP4_SR=1` enables single-node full-822B-parameter online GRPO via in-place Adafactor-style Factored-RMS Philox stochastic rounding (`0.15 GiB/GPU` row/col EMA state) over the 60 NVFP4 MoE layers (`use_peft: false`, `frozen_quantized_experts: true`). Attention+Expert LoRA (`muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml`) trains with stock `AdamW`.
 
 ## Serving
 
-Neither pinned engine registers a Muse Spark class: `UNSERVABLE_MODEL_TYPES` on both weight-sync clients lists `muse_spark` and `muse_spark_text`, so online and environmental GRPO refuse off `config.json` before the load ([engine table](../infrastructure/rollout-servers.md#which-families-each-engine-serves)). vLLM's Inkling 2 build (`halo:vllm-0.1.dev25249`) registers the class, but no client routes the family there. That build refuses LoRA on its MoE, and on Blackwell it runs bf16 experts on a backend that repacks them.
+Neither pinned engine registers a Muse Spark class: `UNSERVABLE_MODEL_TYPES` on both weight-sync clients lists `muse_spark` and `muse_spark_text`, so vLLM/SGLang server-mode online and environmental GRPO refuse off `config.json` before the load ([engine table](../infrastructure/rollout-servers.md#which-families-each-engine-serves)). Online GRPO with `use_vllm: false` runs natively in-engine via `MuseSparkGenerator` (`halo/trainers/grpo/in_engine/muse_spark_rollout.py`) directly on the live EP=8 weights with zero weight-sync bytes and deterministic lockstep seeding across ranks. vLLM's Inkling 2 build (`halo:vllm-0.1.dev25249`) registers the class, but no client routes the family there. That build refuses LoRA on its MoE, and on Blackwell it runs bf16 experts on a backend that repacks them.
 
 ## Tests
 

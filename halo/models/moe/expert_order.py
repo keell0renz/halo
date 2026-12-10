@@ -55,6 +55,25 @@ def permute_frozen_bank(bank: FrozenExpertBank, perm: torch.Tensor) -> FrozenExp
     return FrozenExpertBank(bank.quant_format, data, scales, global_scale)
 
 
+def _unpermute_router_state_dict(
+    module: nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    prefix: str,
+    _local_metadata: dict[str, object],
+) -> dict[str, torch.Tensor]:
+    """Restore canonical Hub expert row order on ``state_dict()`` export."""
+    inv = getattr(module, "_inv_expert_perm", None)
+    if not isinstance(inv, torch.Tensor):
+        return state_dict
+    n_exp = int(inv.numel())
+    for attr in ("weight", "bias", "e_score_correction_bias"):
+        key = f"{prefix}{attr}"
+        tensor = state_dict.get(key)
+        if isinstance(tensor, torch.Tensor) and tensor.ndim >= 1 and tensor.shape[0] == n_exp:
+            state_dict[key] = tensor.index_select(0, inv.to(device=tensor.device, dtype=torch.long))
+    return state_dict
+
+
 def permute_router_and_banks(
     router: nn.Module,
     banks: dict[str, FrozenExpertBank],
@@ -66,10 +85,10 @@ def permute_router_and_banks(
     bias_owner: nn.Module | None = None,
     bias_attr: str = "e_score_correction_bias",
 ) -> tuple[dict[str, FrozenExpertBank], torch.Tensor]:
-    """Permute every rank's local slice of ``router`` (and optional correction bias) deterministically in place and
-    reorder this rank's ``banks`` identically. Returns ``(permuted_banks, local_perm)``."""
+    """Permute every rank's local slice of frozen ``router`` (and optional correction bias) deterministically in place
+    and reorder this rank's ``banks`` identically. Returns ``(permuted_banks, local_perm)``."""
     weight = getattr(router, "weight", None)
-    if weight is None or weight.dim() != 2:
+    if weight is None or weight.dim() != 2 or weight.requires_grad:
         local_n = expert_end - expert_start
         return banks, torch.arange(local_n, device="cpu", dtype=torch.long)
 
@@ -95,6 +114,13 @@ def permute_router_and_banks(
         c_bias = getattr(owner, bias_attr, None)
         if isinstance(c_bias, torch.Tensor) and c_bias.dim() == 1 and c_bias.shape[0] == num_experts:
             c_bias.data.copy_(c_bias.data.index_select(0, global_perm.to(c_bias.device)))
+
+    inv_global = inverse_expert_order(global_perm)
+    router._expert_perm = global_perm
+    router._inv_expert_perm = inv_global
+    if not getattr(router, "_expert_perm_state_dict_hooked", False):
+        router._register_state_dict_hook(_unpermute_router_state_dict)
+        router._expert_perm_state_dict_hooked = True
 
     local_perm = (global_perm[expert_start:expert_end] - expert_start).contiguous()
     permuted = {name: permute_frozen_bank(bank, local_perm) for name, bank in banks.items()}

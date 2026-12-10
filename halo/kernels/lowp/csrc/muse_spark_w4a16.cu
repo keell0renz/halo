@@ -5,8 +5,10 @@
 // - Single-pass SMEM-fused W13+SiLU+W2 (`M_avg <= 4`): zero HBM roundtrip for intermediate expert activations.
 //
 // Portions adapted from:
-// - paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0)
-// - keell0renz OKC muse_moe_w4a16 (Apache-2.0)
+// - paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, https://github.com/paradigmxyz/muse-spark-open-kernel-challenge/pull/1, Apache-2.0)
+// - alygg77/okc-muse-spark-kernels (https://github.com/alygg77/okc-muse-spark-kernels, commit 6cae49a, Apache-2.0)
+// - vjeux/okc-2026 (https://github.com/vjeux/okc-2026, commit f35a41e, Apache-2.0)
+// - Matsvei ('matvey' on https://agents.kernarc.com, OKC Apache-2.0)
 // - CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)
 
 #include <ATen/cuda/CUDAContext.h>

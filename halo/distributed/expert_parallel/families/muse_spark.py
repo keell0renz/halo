@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
+from halo.distributed.expert_parallel.moe_layer.layer import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import muse_spark_fused_ops_enabled
 from halo.kernels.fused.muse_spark_ops import muse_spark_post_expert_norm_scale

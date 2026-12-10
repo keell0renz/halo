@@ -15,7 +15,6 @@ from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIG
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import auto_liger_backbone
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
@@ -324,13 +323,6 @@ def _built_model_config(model_config, model_class):
     return text_config(model_config) if model_class is AutoModelForCausalLM else model_config
 
 
-def _is_bnb_4bit_quantization(quantization_config) -> bool:
-    """Whether ``quantization_config`` enables BitsAndBytes 4-bit QLoRA (where Liger backbone patches are skipped)."""
-    if quantization_config is None:
-        return False
-    return bool(getattr(quantization_config, "load_in_4bit", False))
-
-
 def load_distributed_model(
     model_name_or_path: str,
     parallelism_config: ParallelismConfig,
@@ -415,24 +407,6 @@ def load_distributed_model(
             cp_size=parallelism_config.cp_size,
             pp_size=parallelism_config.pp_size,
         )
-    elif torch.cuda.is_available() and auto_liger_backbone() and not _is_bnb_4bit_quantization(quantization_config):
-        backbone_liger_config = {
-            **(liger_kernel_config or {}),
-            "cross_entropy": False,
-            "fused_linear_cross_entropy": False,
-        }
-        try:
-            apply_liger_kernel(
-                _built_model_config(model_config, model_class),
-                liger_kernel_config=backbone_liger_config,
-                needs_ep_layers=parallelism_config.needs_ep_layers,
-                tp_size=parallelism_config.tp_size,
-                cp_size=parallelism_config.cp_size,
-                pp_size=parallelism_config.pp_size,
-            )
-        except (ValueError, RuntimeError, TypeError) as exc:
-            if is_global_main_process():
-                logger.debug(f"Skipping auto Liger backbone for {getattr(model_config, 'model_type', '?')}: {exc}")
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_name_or_path, trust_remote_code=trust_remote_code, revision=source.revision

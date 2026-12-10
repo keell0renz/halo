@@ -7,7 +7,6 @@ from collections.abc import Iterator
 
 import torch
 
-from halo.env import co_inference_rollout
 from halo.trainers.grpo.loss_forward_seam import (
     BALANCE_TOKEN_MASS_BLOCKER,
     LOSS_FORWARD_KNOB,
@@ -75,7 +74,7 @@ class OnlineLossForwardMixin(LossForwardSeamMixin):
 
     @property
     def _is_correction(self) -> bool:
-        return (self.use_vllm or co_inference_rollout()) and self.vllm_importance_sampling_correction
+        return bool(self.vllm_importance_sampling_correction)
 
     @property
     def _fuses_round(self) -> bool:

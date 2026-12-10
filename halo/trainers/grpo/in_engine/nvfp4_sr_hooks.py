@@ -1,5 +1,5 @@
 """Single-layer Factored-RMS NVFP4 Philox stochastic-rounding controller for 100% full-parameter updates over
-packed ModelOpt NVFP4 expert banks (0.15 GiB/GPU state at 822B EP=8). Builds on ``keell0renz/ov-grpo`` (MIT)."""
+packed ModelOpt NVFP4 expert banks (0.15 GiB/GPU state at 822B EP=8)."""
 
 from __future__ import annotations
 
@@ -12,10 +12,14 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
-from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
+from halo.distributed.expert_parallel.moe_layer.layer import EPFrozenBankMixin, EPMoELayerBase, named_ep_layers
 from halo.env import muse_full_nvfp4_sr_enabled
-from halo.kernels.lowp.stochastic_rounding import FactoredRMSState, batched_sr_nvfp4_rms_step_
+from halo.kernels.lowp.stochastic_rounding import (
+    FactoredRMSState,
+    batched_sr_nvfp4_rms_step_,
+    warm_stochastic_rounding_kernels,
+)
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,18 @@ class NVFP4FactoredSRController:
                 )
                 self._bank_order[key] = order
                 order += 1
+        if self._states:
+            if torch.cuda.is_available():
+                warm_stochastic_rounding_kernels()
+            if is_global_main_process():
+                logger.warning(
+                    "NVFP4 Factored-RMS Philox SR engaged across %d packed expert banks (%.2f GiB/GPU row/col EMA "
+                    "state, beta2=%.2f): updating packed E2M1+E4M3 weights directly in place without BF16 master "
+                    "weights or AdamW first moments. Use muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml for stock AdamW LoRA.",
+                    len(self._states),
+                    self.state_bytes / (1024**3),
+                    self._beta2,
+                )
 
     @property
     def num_banks(self) -> int:

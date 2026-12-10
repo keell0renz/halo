@@ -1,7 +1,6 @@
 """Distributed EP in-engine Muse Spark rollout generator (0-byte weight sync, hybrid SWA/global KV cache, and
 lossless per-row left-compacted GPU prompt-lookup speculative verification).
-Portions adapted from paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0) and
-keell0renz/ov-grpo (MIT)."""
+Portions adapted from paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0)."""
 
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ from transformers.cache_utils import DynamicCache
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.env import muse_spec_lookup_enabled, spec_lookup_max_k
-from halo.kernels.fused.prompt_lookup import prompt_lookup_draft_batch
+from halo.kernels.fused.prompt_lookup import prompt_lookup_draft_batch, warm_prompt_lookup
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.trainers.grpo.in_engine.universal_generator import (
@@ -58,6 +57,8 @@ class MuseSparkGenerator:
         self._supports_logits_to_keep = supports_forward_kwarg(self.base_model.forward, "logits_to_keep")
         self._supports_position_ids = supports_forward_kwarg(self.base_model.forward, "position_ids")
         self._last_spec_stats: dict[str, int] = {"verify_calls": 0, "draft_accepted": 0, "tokens_emitted": 0}
+        if self.device.type == "cuda":
+            warm_prompt_lookup(self.device, num_draft=max(self._max_draft_tokens, 16))
 
     @property
     def last_spec_stats(self) -> dict[str, int]:

@@ -1,6 +1,5 @@
 """Model-agnostic zero-state Philox sub-ULP stochastic-rounding ``post_accumulate_grad_hook`` for Full-FT GRPO,
-applying in-place BF16 RMS updates and freeing ``p.grad`` per parameter during reverse backward.
-Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
+applying in-place BF16 RMS updates and freeing ``p.grad`` per parameter during reverse backward."""
 
 from __future__ import annotations
 
@@ -11,22 +10,43 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from halo.env import env_flag
+from halo.env import ov_grpo_zero_state, ov_grpo_zero_state_override
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import has_trainable_nvfp4_banks
 
 logger = logging.getLogger(__name__)
 
 
-def ov_grpo_zero_state() -> bool:
-    """Whether stateless BF16 Philox stochastic-rounding Full-FT updates are explicitly enabled."""
-    return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
+def log_bf16_zero_state_warning(model: nn.Module) -> None:
+    """Log once on the main process when BF16 zero-state RMS-SR replaces AdamW."""
+    if getattr(model, "_halo_zero_state_warned", False) or not is_global_main_process():
+        return
+    model._halo_zero_state_warned = True  # type: ignore[attr-defined]
+    first_param = next(model.parameters(), None)
+    total_gib = 0.0
+    if first_param is not None and first_param.is_cuda and torch.cuda.is_available():
+        total_gib = torch.cuda.get_device_properties(first_param.device).total_memory / (1024**3)
+    resident_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if not hasattr(p, "to_local"))
+    trainable_elems = sum(p.numel() for p in model.parameters() if p.requires_grad and not hasattr(p, "to_local"))
+    est_adamw_gib = (resident_bytes + trainable_elems * 8 + 24 * (1024**3)) / (1024**3)
+    logger.warning(
+        "When AdamW cannot fit (requires %.1f GiB > %.1f GiB GPU HBM), OV-GRPO updates use stateless "
+        "RMS-normalized SGD with Philox BF16 stochastic rounding: param <- SR(param - lr * clamp(g / rms(g), -2, 2)). "
+        "Pass --use_peft=true or HALO_OV_GRPO_ZERO_STATE=0 for stock AdamW.",
+        est_adamw_gib,
+        total_gib,
+    )
 
 
 def should_enable_zero_state_sr(model: nn.Module) -> bool:
-    """Return True when explicitly requested, training full-parameter NVFP4 banks, or when Full-FT (>=10B trainable
-    BF16 params) would OOM AdamW on <=120 GiB GPU."""
-    if ov_grpo_zero_state() or has_trainable_nvfp4_banks(model):
+    """Return True when explicitly requested, training full-parameter NVFP4 banks, or when Full-FT AdamW exceeds HBM."""
+    if has_trainable_nvfp4_banks(model):
+        return True
+    override = ov_grpo_zero_state_override()
+    if override is not None:
+        return override
+    if ov_grpo_zero_state():
         return True
     if not torch.cuda.is_available():
         return False
@@ -109,4 +129,7 @@ class ZeroStatePhiloxSRController:
 
             self._handles.append(p.register_post_accumulate_grad_hook(_hook))
         self._num_params = idx
-        logger.info("Installed ZeroStatePhiloxSRController on %d trainable parameters (0 MB AdamW state).", idx)
+        logger.info(
+            "Installed ZeroStatePhiloxSRController on %d trainable parameters using stateless RMS-normalized Philox SR updates (no AdamW moment buffers).",
+            idx,
+        )

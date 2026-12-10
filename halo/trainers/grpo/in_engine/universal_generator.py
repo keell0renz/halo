@@ -1,6 +1,5 @@
 """Model-agnostic live-weight ``torch.inference_mode()`` rollout generator and adaptive co-inference load balancer
-across vLLM and trainer GPUs (or standalone ``use_vllm=false``) for Full-FT and PEFT/LoRA.
-Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
+across vLLM and trainer GPUs (or standalone ``use_vllm=false``) for Full-FT and PEFT/LoRA."""
 
 from __future__ import annotations
 

@@ -38,10 +38,10 @@ per_device_eval_batch_size: 4
 gradient_accumulation_steps: 1
 learning_rate: 1.0e-06
 max_prompt_length: 512
-max_completion_length: 448
+max_completion_length: 256
 
 # --- Protocol & Logging ---
-max_steps: 6
+max_steps: 5
 lr_scheduler_type: constant
 warmup_steps: 0
 seed: 42

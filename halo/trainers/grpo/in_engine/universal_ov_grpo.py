@@ -1,6 +1,5 @@
 """Universal zero-global-graph ``torch.inference_mode()`` OV-GRPO engine for Full-FT and PEFT/LoRA across dense, MoE,
-hybrid Mamba-2+MoE, and composite-VLM families (16k-tiled ``lm_head`` pullback + single-layer reverse pullback).
-Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo)."""
+hybrid Mamba-2+MoE, and composite-VLM families (16k-tiled ``lm_head`` pullback + single-layer reverse pullback)."""
 
 from __future__ import annotations
 
@@ -17,11 +16,10 @@ from torch.distributed.tensor.placement_types import Partial
 from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
-from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
-from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
-from halo.env import ov_grpo_zero_state
+from halo.distributed.expert_parallel.moe_layer.layer import EPFrozenBankMixin, named_ep_layers
+from halo.env import ov_grpo_zero_state, ov_grpo_zero_state_override
 from halo.hardware import available_host_ram_bytes
-from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_, warm_stochastic_rounding_kernels
 from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
 from halo.models.attention.selection import (
     effective_attn_implementation,
@@ -116,7 +114,12 @@ def compute_gpu_boundary_cache_budget(model: nn.Module, device: torch.device) ->
 def should_enable_universal_zero_state(model: nn.Module) -> bool:
     """Return True when Philox SR zero-state mode is explicitly requested, training full-parameter NVFP4 banks,
     or required to avoid Full-FT AdamW OOM."""
-    if ov_grpo_zero_state() or has_trainable_nvfp4_banks(model):
+    if has_trainable_nvfp4_banks(model):
+        return True
+    override = ov_grpo_zero_state_override()
+    if override is not None:
+        return override
+    if ov_grpo_zero_state():
         return True
     if not torch.cuda.is_available():
         return False
@@ -178,6 +181,8 @@ class UniversalOVGRPOEngine:
         self._force_zero_state = force_zero_state
         self._accepted_backbone_params = _resolve_accepted_kwargs(self.backbone.forward)
         self._step_counter = 0
+        if self.device.type == "cuda":
+            warm_stochastic_rounding_kernels()
         self._first_trainable_layer = 0
         self._zero_state = False
         self._has_dtensor = False
@@ -226,6 +231,31 @@ class UniversalOVGRPOEngine:
             if self._force_zero_state is not None
             else should_enable_universal_zero_state(self.model)
         )
+        if (
+            self._zero_state
+            and not getattr(self.model, "_halo_zero_state_warned", False)
+            and (not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0)
+        ):
+            self.model._halo_zero_state_warned = True  # type: ignore[attr-defined]
+            total_gib = (
+                torch.cuda.get_device_properties(self.device).total_memory / (1024**3)
+                if self.device.type == "cuda" and torch.cuda.is_available()
+                else 0.0
+            )
+            resident_bytes = sum(
+                p.numel() * p.element_size() for p in self.model.parameters() if not hasattr(p, "to_local")
+            )
+            trainable_elems = sum(
+                p.numel() for p in self.model.parameters() if p.requires_grad and not hasattr(p, "to_local")
+            )
+            est_adamw_gib = (resident_bytes + trainable_elems * 8 + 24 * (1024**3)) / (1024**3)
+            logger.warning(
+                "When AdamW cannot fit (requires %.1f GiB > %.1f GiB GPU HBM), OV-GRPO updates use stateless "
+                "RMS-normalized SGD with Philox BF16 stochastic rounding: param <- SR(param - lr * clamp(g / rms(g), -2, 2)). "
+                "Pass --use_peft=true or HALO_OV_GRPO_ZERO_STATE=0 for stock AdamW.",
+                est_adamw_gib,
+                total_gib,
+            )
         embed_trainable = self.embed_mod is not None and any(p.requires_grad for p in self.embed_mod.parameters())
         if embed_trainable:
             self._first_trainable_layer = 0

@@ -13,7 +13,7 @@ from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
-from halo.env import ov_grpo_inference_mode, sft_in_engine_enabled
+from halo.env import ov_grpo_inference_mode
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
@@ -217,7 +217,7 @@ class ModeSetupMixin:
             and not config.is_pp_mode
             and not config.is_tp_mode
             and model_has_frozen_banks(unwrapped)
-            and (sft_in_engine_enabled() or ov_grpo_inference_mode())
+            and ov_grpo_inference_mode()
             and self._replicated_non_experts_fit_vram(unwrapped)
         )
         if (

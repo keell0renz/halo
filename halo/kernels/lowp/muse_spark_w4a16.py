@@ -1,13 +1,14 @@
 """Fused CUDA W4A16 NVFP4 grouped MoE GEMM & SMEM-fused W13+SiLU+W2 launcher (SM80/SM90/SM100/SM120).
 
-Portions adapted from paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0), keell0renz OKC
-muse_moe_w4a16 (Apache-2.0), and CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)."""
+Portions adapted from paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0),
+alygg77/okc-muse-spark-kernels (Apache-2.0), vjeux/okc-2026 (Apache-2.0), Matsvei (OKC Apache-2.0),
+and CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)."""
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import logging
-import os
 from importlib import util as _import_util
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from typing import Any
 import torch
 
 from halo.env import muse_spark_w4a16_enabled
-from halo.hardware import supports_flash_attention
+from halo.hardware import resolve_exec_cache_dir, supports_flash_attention
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, register_w4a16_forward_hook
 
 logger = logging.getLogger(__name__)
@@ -88,11 +89,12 @@ def compile_muse_spark_w4a16() -> Any:
 
     major, minor = torch.cuda.get_device_capability()
     arch_suffix = "a" if (major, minor) in ((9, 0), (10, 0), (10, 3), (12, 0)) else ""
-    ext_name = f"halo_muse_spark_w4a16_sm{major}{minor}{arch_suffix}_v8"
+    src_hash = hashlib.sha256(_CSRC_PATH.read_bytes()).hexdigest()[:10]
+    ext_name = f"halo_muse_spark_w4a16_sm{major}{minor}{arch_suffix}_{src_hash}"
     native_gencode = f"-gencode=arch=compute_{major}{minor}{arch_suffix},code=sm_{major}{minor}{arch_suffix}"
     ptx_fallback_gencode = "-gencode=arch=compute_90,code=compute_90"
 
-    base_cache = Path(os.environ.get("TORCH_EXTENSIONS_DIR", os.path.expanduser("~/.cache/torch_extensions")))
+    base_cache = resolve_exec_cache_dir("torch_extensions")
     build_dir = base_cache / ext_name
     build_dir.mkdir(parents=True, exist_ok=True)
     lock_path = build_dir / ".compile.lock"
@@ -121,7 +123,7 @@ def compile_muse_spark_w4a16() -> Any:
                             name=mod_name,
                             sources=[str(_CSRC_PATH)],
                             build_directory=str(sub_dir),
-                            extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17", gencode_flag],
+                            extra_cuda_cflags=["-O3", "-std=c++17", gencode_flag],
                             verbose=False,
                         )
                         break

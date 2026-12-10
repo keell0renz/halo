@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
+from halo.distributed.expert_parallel.moe_layer.layer import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 

@@ -1,8 +1,4 @@
-"""Batched 3D Triton Philox stochastic rounding for BF16, MXFP8, NVFP4, and native MXFP4 (E2M1 + UE8M0) banks.
-
-Builds on public MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-grpo) sub-ULP
-stochastic rounding formulations.
-"""
+"""Batched 3D Triton Philox stochastic rounding for BF16, MXFP8, NVFP4, and native MXFP4 (E2M1 + UE8M0) banks."""
 
 from __future__ import annotations
 

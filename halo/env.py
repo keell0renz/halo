@@ -215,7 +215,7 @@ def incremental_weight_sync() -> bool:
 
 def co_inference_rollout() -> bool:
     """Whether online GRPO splits rollout batches concurrently across vLLM and live trainer GPUs."""
-    return env_flag("HALO_CO_INFERENCE_ROLLOUT", True)
+    return env_flag("HALO_CO_INFERENCE_ROLLOUT", False)
 
 
 def ov_grpo_inference_mode() -> bool:
@@ -238,14 +238,17 @@ def ov_grpo_zero_state() -> bool:
     return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
 
 
+def ov_grpo_zero_state_override() -> bool | None:
+    """Explicit ``HALO_OV_GRPO_ZERO_STATE`` override (``True``/``False``) when set, else ``None`` for auto."""
+    raw = os.environ.get("HALO_OV_GRPO_ZERO_STATE")
+    if raw is None or not raw.strip():
+        return None
+    return env_flag("HALO_OV_GRPO_ZERO_STATE", False)
+
+
 def fast_text_preparation() -> bool:
     """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
     return env_flag("HALO_FAST_TEXT_PREPARATION", True)
-
-
-def sft_in_engine_enabled() -> bool:
-    """Whether SFT runs 100% inference_mode forward + active-target 16k-tiled head CE + single-layer reverse pullback."""
-    return env_flag("HALO_SFT_IN_ENGINE", True)
 
 
 def muse_spark_w4a16_enabled() -> bool:
@@ -281,13 +284,3 @@ def spec_lookup_max_k() -> int:
 def moe_local_permute_enabled() -> bool:
     """Whether frozen MoE expert banks reorder locally within each EP rank by router cosine co-activation."""
     return env_flag("HALO_MOE_LOCAL_PERMUTE", False)
-
-
-def head_sniper_enabled() -> bool:
-    """Whether greedy ``temperature == 0`` decode uses the certified Cauchy-Schwarz rank-64 ``lm_head`` sniper."""
-    return env_flag("HALO_HEAD_SNIPER", True)
-
-
-def auto_liger_backbone() -> bool:
-    """Whether CUDA runs automatically apply backbone-only Liger kernels when ``use_liger_kernel`` is False."""
-    return env_flag("HALO_AUTO_LIGER_BACKBONE", True)

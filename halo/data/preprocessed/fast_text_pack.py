@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import ctypes
+import hashlib
 import logging
 import os
 import shutil
@@ -21,6 +22,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from halo.hardware import resolve_exec_cache_dir
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
 
 try:
@@ -416,9 +418,14 @@ def get_fast_prep_lib() -> ctypes.CDLL | None:
             return None
         compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
         if compiler is None:
+            logger.warning(
+                "fast_text_pack C++17 helper unavailable (no C++ compiler found); falling back to Python packing."
+            )
             _lib_failed = True
             return None
-        tmpdir = tempfile.TemporaryDirectory(prefix="halo_fast_prep_")
+        src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:12]
+        exec_root = resolve_exec_cache_dir("fast_prep")
+        tmpdir = tempfile.TemporaryDirectory(prefix=f"halo_fast_prep_{src_hash}_", dir=str(exec_root))
         atexit.register(_cleanup_temp_dir)
         _temp_dir = tmpdir
         src_path = os.path.join(tmpdir.name, "fast_prep.cpp")
@@ -427,6 +434,7 @@ def get_fast_prep_lib() -> ctypes.CDLL | None:
             fh.write(_CPP_SOURCE)
 
         flag_trials: tuple[list[str], ...] = ([],) if sys.platform == "darwin" else (["-fopenmp"], [])
+        last_reason = "compilation failed"
         for extra_flags in flag_trials:
             cmd = [compiler, "-O2", "-std=c++17", "-shared", "-fPIC", *extra_flags, src_path, "-o", so_path]
             res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -436,9 +444,13 @@ def get_fast_prep_lib() -> ctypes.CDLL | None:
                     _bind_signatures(lib)
                     _lib_handle = lib
                     return lib
-                except OSError:
+                except OSError as exc:
+                    last_reason = str(exc)
                     continue
+            elif res.stderr.strip():
+                last_reason = res.stderr.strip().splitlines()[-1][:200]
 
+        logger.warning("fast_text_pack C++17 helper unavailable (%s); falling back to Python packing.", last_reason)
         _lib_failed = True
         return None
 

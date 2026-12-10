@@ -253,7 +253,7 @@ class OfflineGRPOTrainer(
             if self._zero_state_sr is None:
                 self._zero_state_sr = ZeroStatePhiloxSRController(unwrapped)
             if is_global_main_process():
-                logger.info("Using zero-state dummy optimizer for 100% Full-FT Philox SR (0 MB AdamW state).")
+                logger.info("Using stateless RMS-normalized Philox SR updates (no AdamW moment buffers).")
             return self.optimizer
         return super().create_optimizer()
 
