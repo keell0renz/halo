@@ -19,7 +19,18 @@ from halo.checkpoint.hub_layout import export_conversions, reversed_export_trans
 from halo.diagnostics.profiling import log_cuda_memory
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, ep_layer_classes_for_config
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.distributed.fsdp import reshard_fsdp2_modules
+
+try:
+    from halo.distributed.fsdp import reshard_fsdp2_modules
+except ImportError:
+    from torch.distributed.fsdp import FSDPModule as _FSDPModule
+
+    def reshard_fsdp2_modules(model: torch.nn.Module) -> None:
+        for module in model.modules():
+            if isinstance(module, _FSDPModule):
+                module.reshard()
+
+
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
 from halo.env import env_flag, fast_weight_sync, incremental_weight_sync, weight_sync_gather_ahead
@@ -42,7 +53,7 @@ from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
-from halo.runtime.collectives import collective_side_stream
+from halo.runtime.collectives import all_gather_cat, collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
@@ -442,6 +453,12 @@ def _dense_co_load_group(name: str) -> str:
     return name.rpartition(".")[0]
 
 
+def _collective_device() -> torch.device:
+    if torch.cuda.is_available() and dist.is_available() and dist.is_initialized() and dist.get_backend() == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
 def _resolve_incremental_sender_key(sender: WeightSyncSender | None) -> int | None:
     """COLLECTIVE. Returns persistent ``id(sender)`` iff incremental dirty sync is enabled on a ``WeightSyncClientBase``."""
     if not incremental_weight_sync():
@@ -450,7 +467,7 @@ def _resolve_incremental_sender_key(sender: WeightSyncSender | None) -> int | No
     local_key = id(sender) if local_ok else 0
     if not (dist.is_available() and dist.is_initialized()):
         return local_key if local_ok else None
-    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    device = _collective_device()
     buf = torch.tensor([local_ok, local_key], dtype=torch.int64, device=device)
     dist.all_reduce(buf, op=dist.ReduceOp.MAX)
     if int(buf[0].item()) == 0:
@@ -532,9 +549,7 @@ def _compute_dirty_sets(
     hand_flag = 1 if has_hand_sliced else 0
 
     if dist.is_available() and dist.is_initialized():
-        device = (
-            torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
-        )
+        device = _collective_device()
         vec = torch.tensor([is_cold, hand_flag, *ep_flags, *dense_flags], dtype=torch.int32, device=device)
         dist.all_reduce(vec, op=dist.ReduceOp.MAX)
         reduced = vec.tolist()
@@ -709,23 +724,39 @@ def _send_ep_expert_weights(
     per_layer_active: dict[str, set[int]] = {}
     if allow_partial_experts:
         dist_multi = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        comm_dev = _collective_device() if dist_multi else torch.device("cpu")
         for lname, layer in layers:
-            if layer.ep_config.ep_size != 1 or layer.expert_tp_size != 1 or layer.has_expert_lora:
+            if layer.expert_tp_size != 1 or layer.has_expert_lora:
                 continue
             local_dirty = getattr(layer, "_halo_local_expert_dirty", None)
-            if not isinstance(local_dirty, torch.Tensor):
-                continue
+            has_local = isinstance(local_dirty, torch.Tensor) and local_dirty.ndim == 1 and local_dirty.numel() > 0
             if dist_multi:
-                buf = local_dirty.clone()
-                dist.all_reduce(buf, op=dist.ReduceOp.MAX)
-                mask_list = buf.tolist()
+                ok_t = torch.tensor([1 if has_local else 0], dtype=torch.int32, device=comm_dev)
+                dist.all_reduce(ok_t, op=dist.ReduceOp.MIN)
+                if int(ok_t.item()) == 0:
+                    continue
+                assert isinstance(local_dirty, torch.Tensor)
+                buf = local_dirty.to(device=comm_dev, dtype=torch.int32).contiguous()
+                ep_sz = layer.ep_config.ep_size
+                if ep_sz > 1:
+                    full_mask = all_gather_cat(buf, 0, layer.ep_config.dispatch_ep_group, ep_sz)
+                    if dist.get_world_size() > ep_sz:
+                        dist.all_reduce(full_mask, op=dist.ReduceOp.MAX)
+                    mask_list = full_mask.tolist()
+                else:
+                    dist.all_reduce(buf, op=dist.ReduceOp.MAX)
+                    mask_list = buf.tolist()
             else:
+                if not has_local:
+                    continue
+                assert isinstance(local_dirty, torch.Tensor)
                 mask_list = local_dirty.tolist()
             if forwarder is not None and forwarder.accepts_partial_experts(lname, layer):
                 per_layer_active[lname] = {i for i, v in enumerate(mask_list) if v != 0}
 
     ahead = weight_sync_gather_ahead()
-    stream = collective_side_stream() if ahead else None
+    stream = collective_side_stream() if (ahead and torch.cuda.is_available()) else None
+    gather_device = "cuda" if torch.cuda.is_available() else "cpu"
     issued: deque = deque()
 
     def issue(index: int) -> None:
@@ -735,7 +766,7 @@ def _send_ep_expert_weights(
         # The native expert LoRA is folded here; the PEFT adapters, never on experts, fold in the dense push.
         gather = partial(
             layer.start_gather_expert_state_dict,
-            device="cuda",
+            device=gather_device,
             merge_lora=True,
             retain=retain,
             dst=forwarding_rank,

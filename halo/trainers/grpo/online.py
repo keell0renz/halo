@@ -422,7 +422,9 @@ class DistributedOnlineGRPOTrainer(
         if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
-        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+        if (getattr(self, "use_vllm", False) or self.accelerator.num_processes > 1) and any(
+            hasattr(p, "to_local") or p.untyped_storage().size() == 0 for p in unwrapped.parameters()
+        ):
             return False
         return hidden_state_backbone(unwrapped) is not None and unwrapped.get_output_embeddings() is not None
 

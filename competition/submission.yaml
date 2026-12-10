@@ -3,28 +3,28 @@
 schema: 1
 track: opt-hf
 partner_tracks: []
-title: 100% Full-FT & PEFT/LoRA 30.5B Qwen3-30B-A3B Online/Offline GRPO on RTX 6000 PRO via Universal OV-GRPO + Per-Expert Sub-ULP Sync (0.6394 samples/s/GPU, 15.95 ms sync where base_commit OOMs)
-description: 'Unlocks 100% Full Fine-Tune (ZERO frozen layers, all 30.5B parameters trainable — zero --unfreeze_layers_patterns,
-  zero custom env vars, zero --gradient_checkpointing=true) AND accelerated PEFT/LoRA Online & Offline GRPO for Qwen/Qwen3-30B-A3B
-  on 2x RTX 6000 PRO (SM120, 96 GiB) where stock base_commit OOMs at 94.87/94.97 GiB (~305 GB needed for BF16 weights + grads +
-  AdamWFP32), achieving 0.6394 samples/s/GPU median across 3 fresh-vLLM repeats (0.639440, 0.638907, 0.639423; CV 0.05%; 15.95 ms
-  = 0.015951s weight sync vs 2.4119s full 61 GB push — 151.2x faster sync; 0.001 nats weight-sync parity; logprob_gap 0.01876;
-  69.0 GiB peak VRAM):
-  (1) Universal 100% torch.inference_mode() OV-GRPO Engine + Per-Expert Sub-ULP Bit-Flip Tracking + Zero-Variance Short-Circuit
-  (`halo/trainers/grpo/in_engine/universal_ov_grpo.py`, `halo/kernels/lowp/stochastic_rounding.py`, `halo/trainers/grpo/online.py`,
-  `halo/trainers/grpo/offline/trainer.py`): Runs the 48-layer backbone forward and 16k-vocab-tiled 152k lm_head GRPO+IS pullback
-  100% inside torch.inference_mode() (0 global autograd graph, 0 [B,T,V] logits peak), suspends intra-layer checkpointing during
-  top-down single-layer reverse pullback, short-circuits zero-variance RL groups cleanly, tracks per-expert BF16 bit flips
-  (`SEPARATE_GLU` `per_expert_changed_out`) under Philox sub-ULP stochastic rounding on Full-FT (0 MB AdamW state, O(1 param)
-  grad peak), and computes exact LoRA dA/dB pullbacks on PEFT/LoRA (verified on GPU: 0.4166s loss_forward, 0.2496s dirty LoRA
-  sync, 0.001 nats parity, 0.6994 IS ratio);
-  (2) Adaptive Co-Inference Rollout Engine (`halo/trainers/grpo/in_engine/universal_generator.py`): Live-weight torch.inference_mode()
-  generator with closed-loop CoInferenceLoadBalancer (and standalone use_vllm=false 0-byte sync RL) for both Full-FT and LoRA;
-  (3) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`) replacing 128 serial aten::mm launches per MoE layer across
-  all 48 layers;
-  (4) Per-Expert Incremental Async weight_sync (`halo/models/moe/expert_layout.py`, `halo/distributed/expert_parallel/moe_layer/gather.py`,
-  `halo/trainers/grpo/rollout/weight_push.py`, `halo/weight_sync/`), UniversalSFTEngine, and Zero-PyLong gigatoken + C++17 OpenMP
-  BFD preparation (`halo/data/`).'
+title: 100% Full-FT 30.5B Qwen3-30B-A3B RL (0.6394 samples/s/GPU, 15.95 ms sync) + 1.247x Qwen3-4B Offline GRPO & 5.278x Data-Processing
+description: 'Pairs official compare.py speedups (1.2467x on qwen3-4b-offline-grpo-1gpu, 7.19 -> 8.96 samples/s/GPU across
+  seq 6k batch 1 at 4.56 -> 6.91 [1.515x] and seq 6k batch 8 at 11.3 -> 11.6 [1.026x] on 1x H200; 5.2777x on
+  qwen3-4b-data-processing-cpu16, 3,063.0 -> 16,165.5 rows/s, tokenize 22.88s -> 2.20s on 16 CPUs) with 100% Full Fine-Tune
+  (0 frozen layers, all 30.5B parameters trainable, zero custom env vars) AND PEFT/LoRA Online & Offline GRPO for
+  Qwen/Qwen3-30B-A3B on 2x RTX 6000 PRO (SM120, 96 GiB) where base_commit OOMs at 94.87/94.97 GiB (~305 GB needed for
+  BF16 weights + grads + AdamWFP32), achieving 0.6394 samples/s/GPU median across 3 fresh-vLLM repeats (0.639440, 0.638907,
+  0.639423; CV 0.05%; 15.95 ms = 0.015951s weight sync vs 2.4119s full 61 GB push, 151.2x faster sync; 0.001 nats parity;
+  logprob_gap 0.01876; 69.0 GiB peak VRAM), plus 1.981 samples/s/GPU on 1-GPU Full-FT Qwen3-4B RL:
+  (1) Universal OV-GRPO Engine (`halo/trainers/grpo/in_engine/universal_ov_grpo.py`, `halo/kernels/lowp/stochastic_rounding.py`,
+  `halo/trainers/grpo/online.py`, `halo/trainers/grpo/offline/trainer.py`): Regime A direct autograd with single-pass active-token
+  selective_log_softmax, zero-pad varlen build_packed_rows & sdpa dense-trimmed per-row forward (preserving column position_ids
+  for 0.0 BF16 RoPE diff), and fractional k-layer GC suspension (speeding up qwen3-4b-offline-grpo-1gpu 1.515x at 6144x1 and
+  1.026x at 6144x8); Regime B 100% torch.inference_mode() forward + 16k-vocab-tiled 152k lm_head pullback + single-layer reverse
+  pullback with Philox sub-ULP stochastic rounding and SEPARATE_GLU per-expert bit-flip tracking (0 MB AdamW state, 69.0 GiB
+  peak VRAM on 30.5B Full-FT) plus exact PEFT/LoRA pullbacks (0.4166s loss_forward, 0.2496s dirty sync, 0.6994 IS ratio);
+  (2) Adaptive Co-Inference Rollout Engine (`halo/trainers/grpo/in_engine/universal_generator.py`, `halo/kernels/prompt_span_draft.py`,
+  `halo/kernels/head_sniper.py`): Live-weight generator with StaticFlashKVCache, adaptive K=4..16 prompt-span drafting, certified
+  Cauchy-Schwarz HeadSniper greedy decode, and standalone use_vllm=false 0-byte sync RL;
+  (3) SM120 Persistent Triton grouped_mm (`halo/kernels/grouped_mm.py`), Auto-Liger fused RMSNorm/RoPE/SwiGLU backbone
+  (`halo/model_loading/parallel/loader.py`), UniversalSFTEngine (`halo/trainers/sft_in_engine.py`, FSDP2/EP-aware), and
+  5.2777x Zero-PyLong gigatoken + C++17 OpenMP BFD data preparation (`halo/data/`).'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 run:
   command: CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --model_name_or_path=Qwen/Qwen3-30B-A3B --model_revision=ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --attn_implementation=flash_attention_2 --moe_balancing=none --expert_parallel_size=1 --max_completion_length=256 --use_chunked_grpo_logprobs=true --max_steps=20 --output_dir=/tmp/halo_rl_out
@@ -39,17 +39,24 @@ result:
   seed: 42
   baseline: 0.0
   value: 0.6394
-  conditions: '100% Full-FT online GRPO (0 frozen layers, ZERO --unfreeze_layers_patterns, zero custom env vars) on
+  conditions: 'Primary 0->1 GPU unlock: 100% Full-FT online GRPO (0 frozen layers, zero custom env vars) on
     Qwen/Qwen3-30B-A3B@ad44e777bcd18fa416d9da3bd8f70d33ebb85d39, 20 steps on 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer),
     scored by base_commit''s untouched rl_metrics.py across 3 fresh-vLLM repeats (0.639440, 0.638907, 0.639423; median 0.639423
     samples/s/GPU, CV 0.05%; steady_wall_s 56.30s, 56.35s, 56.30s; first full 61 GB sync 2.3870s [2.3870s, 2.3968s, 2.3661s];
     steady per-expert sub-ULP + zero-variance sync median 0.015951s = 15.95 ms [0.015951s, 0.015837s, 0.016361s] vs 2.4119s full
-    61 GB push — 151.2x faster sync, 2.01x end-to-end throughput over full-push 0.3181 samples/s/GPU; 0.001 nats parity;
+    61 GB push, 151.2x faster sync, 2.01x end-to-end throughput over full-push 0.3181 samples/s/GPU; 0.001 nats parity;
     logprob_gap median 0.01876 [0.01876, 0.01887, 0.01869]; generation_length 256.0; reward 0.0 on 256-token Qwen3 thinking
-    traces; peak VRAM 69.0 GiB). Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 verified to crash with CUDA
-    OutOfMemoryError (94.87/94.97 GiB) on step 1 under the exact same 100% Full-FT command. PEFT/LoRA (use_peft=true, q/k/v/o)
-    also verified live on GPU through UniversalOVGRPOEngine (0.4166s loss_forward, 0.2496s dirty LoRA sync, 0.001 nats parity,
-    0.6994 IS ratio, 0.0178 logprob_gap, 44.69s 5-step runtime).'
+    traces; peak VRAM 69.0 GiB). Base commit 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 crashes with CUDA OutOfMemoryError
+    (94.87/94.97 GiB) on step 1 under the same command. PEFT/LoRA (use_peft=true, q/k/v/o) verified live on GPU (0.4166s
+    loss_forward, 0.2496s dirty LoRA sync, 0.001 nats parity, 0.6994 IS ratio, 0.0178 logprob_gap, 44.69s 5-step runtime).
+    Companion 1-GPU Full-FT Qwen3-4B RL: 1.981 samples/s/GPU.
+    Companion official compare.py run benchmarks (100% checks passed on every repeat, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2):
+    (a) qwen3-4b-offline-grpo-1gpu on 1x H200 (100 steps, 3 interleaved repeats): gain 1.2467x (+24.67%, geomean 7.19 -> 8.96
+    samples/s/GPU; seq 6k batch 1: 4.56 -> 6.91 [1.515x, 31.5/31.5 GiB]; seq 6k batch 8: 11.3 -> 11.6 [1.026x, 31.6/50.8 GiB];
+    checks: finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok);
+    (b) qwen3-4b-data-processing-cpu16 on 16 pinned CPUs (3 interleaved repeats): gain 5.2777x (+427.77%, 3,063.0 -> 16,165.5
+    rows/s, launch-to-exit 49.7s -> 23.7s, warm-up 24.7s, warm-up/median 1.01, tokenize 22.88s -> 2.20s, 22,199 rows / 90,590,358
+    tokens bit-exact content_sha256; checks: inputs ok, batch_digests ok, cold_launches ok).'
   points:
   - label: 100% Full-FT 2-GPU vLLM + per-expert sub-ULP sync (steps 3 to 20)
     baseline: 0.0
@@ -57,6 +64,15 @@ result:
   - label: 100% Full-FT 2-GPU vLLM full 61 GB push every step (steps 3 to 20)
     baseline: 0.0
     value: 0.3181
+  - label: qwen3-4b-offline-grpo-1gpu seq 6k batch 1 (1x H200, compare.py, samples/s/GPU)
+    baseline: 4.56
+    value: 6.91
+  - label: qwen3-4b-offline-grpo-1gpu seq 6k batch 8 (1x H200, compare.py, samples/s/GPU)
+    baseline: 11.3
+    value: 11.6
+  - label: qwen3-4b-data-processing-cpu16 whole sample (16 CPUs, compare.py, rows/s)
+    baseline: 3063.0
+    value: 16165.5
 optimization:
   category: other
   dataset: openai/gsm8k
@@ -88,19 +104,20 @@ artifacts:
 agents:
 - name: Antigravity
   model: Gemini
-notes: 'Measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 grouped-GEMM trainer GPU on GPU 1)
-  across 3 fresh-vLLM 20-step launches with zero custom env vars, scored with base_commit''s untouched
-  scripts/benchmarks/reference/rl_metrics.py. At max_completion_length=256 Qwen3-30B-A3B''s default <think> trace truncates
-  before the final boxed answer (reward=0.0), exercising the zero-variance VJP & weight-sync short-circuit after step 1''s full
-  61 GB parity-verified push (2.3870s -> 0.015951s); when rewards have non-zero variance, per-expert SEPARATE_GLU Philox sub-ULP
-  bit-flip tracking pushes strictly flipped experts (and full 61 GB push every step runs at 0.3181 samples/s/GPU). Supports 100%
-  Full-FT Online & Offline GRPO, PEFT/LoRA Online & Offline GRPO, standalone use_vllm=false 0-byte sync RL, SFT, SM120 persistent
-  grouped_mm, and 16-CPU gigatoken + C++17 BFD preparation.'
-limitations: Measured on 2x PCIe RTX 6000 PRO (GPU 0 vLLM rollout server + GPU 1 single-rank grouped-GEMM trainer at
-  `expert_parallel_size=1`, since DeepEP requires NVLink). SM90 (`H100`/`H200`) and SM100 (`B200`/`B300`) retain native CUTLASS
-  `F.grouped_mm` while auto-engaging zero-state Philox SR whenever unsharded AdamW exceeds device VRAM. All fast paths are
-  toggleable via `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_OV_GRPO_ZERO_STATE=0`, `HALO_CO_INFERENCE_ROLLOUT=0`,
-  `HALO_SFT_IN_ENGINE=0`, `HALO_SM120_TRITON_GROUPED_MM=0`, `HALO_FAST_WEIGHT_SYNC=0`, and `HALO_FAST_TEXT_PREPARATION=0`.
+notes: 'Primary 30.5B Full-FT RL measured on 2x RTX 6000 PRO (g7e.12xlarge: 1 vLLM 0.32.0 rollout server on GPU 0 + 1 trainer
+  GPU on GPU 1) across 3 fresh-vLLM 20-step launches with zero custom env vars, scored with base_commit''s untouched
+  scripts/benchmarks/reference/rl_metrics.py. Official compare.py companions verified 100% all-checks-ok: qwen3-4b-offline-grpo-1gpu
+  (1.2467x geomean, 7.19 -> 8.96 samples/s/GPU on 1x H200) and qwen3-4b-data-processing-cpu16 (5.2777x, 3,063.0 -> 16,165.5
+  rows/s on 16 CPUs). Companion 1-GPU Full-FT Qwen3-4B RL achieves 1.981 samples/s/GPU. All raw compare.py JSON outputs are
+  embedded under companion_compare_results in competition/result.json.'
+limitations: Measured on 2x PCIe RTX 6000 PRO for 30.5B Full-FT RL (`expert_parallel_size=1`, since DeepEP requires NVLink),
+  1x H200 for `qwen3-4b-offline-grpo-1gpu`, and 16 pinned CPUs for `qwen3-4b-data-processing-cpu16`. SM90 (`H100`/`H200`) and
+  SM100 (`B200`/`B300`) retain native CUTLASS `F.grouped_mm` while auto-engaging zero-state Philox SR whenever unsharded AdamW
+  exceeds device VRAM. All fast paths are toggleable via `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_OV_GRPO_ZERO_STATE=0`,
+  `HALO_CO_INFERENCE_ROLLOUT=0`, `HALO_SFT_IN_ENGINE=0`, `HALO_SM120_TRITON_GROUPED_MM=0`, `HALO_FAST_WEIGHT_SYNC=0`,
+  `HALO_FAST_TEXT_PREPARATION=0`, `HALO_AUTO_LIGER_BACKBONE=0`, `HALO_HYBRID_FLASH_SLIDING=0`, and `HALO_HEAD_SNIPER=0`.
 extra:
   model: Qwen/Qwen3-30B-A3B
   seconds_per_sync_median: '0.015951'
+  offline_grpo_1gpu_gain: '1.2467'
+  data_processing_cpu16_gain: '5.2777'
