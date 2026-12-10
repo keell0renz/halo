@@ -40,6 +40,7 @@ from halo.data.preprocessed.fast_text_pack import (
     finalize_arrow_token_chunk,
     find_verified_gigatoken,
     get_fast_prep_lib,
+    reset_rust_tokenizer_state,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -505,6 +506,7 @@ def _tokenize_raw_text_fast(
     truncate = not config.pack_sequences
     cap = config.max_length - 1 if add_eos else config.max_length
     num_proc = resolve_map_num_proc(config.num_proc)
+    reset_rust_tokenizer_state(backend)
 
     raw_col = dataset.data.column(config.text_field)
     tables: list[pa.Table | None] | None = None
@@ -518,10 +520,10 @@ def _tokenize_raw_text_fast(
             probe_samples = valid_col.slice(0, min(32, n_valid)).to_pylist()
             with ThreadPoolExecutor(max_workers=1) as init_pool:
                 lib_fut = init_pool.submit(get_fast_prep_lib)
-                giga_pair = find_verified_gigatoken(tokenizer, backend, probe_samples)
+                giga_triple = find_verified_gigatoken(tokenizer, backend, probe_samples)
                 fast_lib = lib_fut.result()
-            if giga_pair is not None and fast_lib is not None:
-                gtok, ak = giga_pair
+            if giga_triple is not None and fast_lib is not None:
+                gtok, ak, accepts_ak_array = giga_triple
                 n_slices = max(1, min(n_valid, num_proc * 2))
                 slice_len = math.ceil(n_valid / n_slices)
                 arrow_slices = [valid_col.slice(i, min(slice_len, n_valid - i)) for i in range(0, n_valid, slice_len)]
@@ -530,8 +532,8 @@ def _tokenize_raw_text_fast(
                 def _encode_arrow_slice(sub_col: pa.ChunkedArray) -> pa.Table | None:
                     if len(sub_col) == 0:
                         return None
-                    ak_in = ak.drop_none(ak.from_arrow(sub_col))
-                    ak_out = gtok.encode_batch(ak_in, parallel=False)
+                    batch_in = ak.drop_none(ak.from_arrow(sub_col)) if accepts_ak_array else sub_col.to_pylist()
+                    ak_out = gtok.encode_batch(batch_in, parallel=False)
                     pa_raw = ak.to_arrow(ak_out, list_to32=False, extensionarray=False)
                     if isinstance(pa_raw, pa.ChunkedArray):
                         pa_raw = pa_raw.combine_chunks()
@@ -550,6 +552,7 @@ def _tokenize_raw_text_fast(
                         tables = list(pool.map(_encode_arrow_slice, arrow_slices))
 
     if tables is None:
+        reset_rust_tokenizer_state(backend)
         texts = raw_col.to_pylist()
         chunk_size = max(256, math.ceil(original_len / max(1, num_proc * 4)))
         chunks = [texts[i : i + chunk_size] for i in range(0, original_len, chunk_size)]

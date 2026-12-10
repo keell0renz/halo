@@ -28,7 +28,7 @@ from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, 
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.grpo.in_engine.universal_ov_grpo import should_enable_universal_zero_state
 from halo.trainers.metrics.world_metrics import WorldMetrics
-from halo.trainers.sft_in_engine import UniversalSFTEngine
+from halo.trainers.sft_in_engine import UniversalSFTEngine, resolve_router_aux_loss_fn
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +161,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 not self.parallelism_config.is_cp_mode
                 and not self.parallelism_config.is_pp_mode
                 and not self.parallelism_config.is_tp_mode
+                and not self.aux_loss_enabled
+                and not any(hasattr(p, "to_local") for p in unwrapped.parameters())
                 and should_enable_universal_zero_state(unwrapped)
             ):
                 unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
@@ -177,9 +179,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if not (sft_in_engine_enabled() and torch.cuda.is_available()):
             return False
         pc = self.parallelism_config
-        if pc.is_cp_mode or pc.is_pp_mode or pc.is_tp_mode or pc.has_ep_group:
+        if pc.is_cp_mode or pc.is_pp_mode or pc.is_tp_mode:
             return False
-        if self.aux_loss_enabled or self.label_smoother is not None or self.compute_loss_func is not None:
+        if self.label_smoother is not None or self.compute_loss_func is not None:
             return False
         if getattr(self.args, "loss_type", "nll") not in (None, "nll"):
             return False
@@ -191,7 +193,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         base_cls_name = type(base_transformers_model(unwrapped)).__name__.lower()
         if getattr(unwrapped, "mtp_heads", None) is not None or "mtp" in base_cls_name or "inkling" in base_cls_name:
             return False
-        if any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+        if self.aux_loss_enabled and resolve_router_aux_loss_fn(unwrapped) is None:
             return False
         return (
             hidden_state_backbone(unwrapped) is not None
@@ -230,14 +232,22 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss_scale = 1.0
             grad_accum_divisor = float(self.current_gradient_accumulation_steps)
 
+        aux_coef = 0.0
+        if self.aux_loss_enabled:
+            inputs = {**inputs, "output_router_logits": True}
+            aux_coef = float(require_router_aux_loss_coef(base_transformers_model(unwrapped).config))
+
         sft_out = self._sft_engine.run_microbatch(
             inputs=inputs,
             loss_scale=loss_scale,
             denom_tokens=denom_tokens,
             grad_accum_divisor=grad_accum_divisor,
+            grad_accum_steps=int(self.current_gradient_accumulation_steps),
+            aux_loss_coef=aux_coef,
             sync_grads=bool(self.accelerator.sync_gradients),
             lr_zero_state=float(getattr(self.args, "learning_rate", 1e-5)),
             autocast_ctx=self.compute_loss_context_manager,
+            finish_fsdp2=False,
         )
 
         metrics = self._loss_metrics["train"]
@@ -247,6 +257,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         attention_mask = inputs.get("attention_mask")
         attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
         metrics.sum("attended_tokens", attended)
+        aux_out = sft_out.get("aux_loss")
+        if aux_out is not None:
+            metrics.fraction("aux_loss", aux_out.detach().mean(), 1)
         return sft_out["loss"]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
