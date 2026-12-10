@@ -16,9 +16,9 @@ We enable single-node full-822B online GRPO for `unsloth/Muse-Spark-Open-816B-A4
 
 ## Result
 
-Headline: `null` to 0.027959 samples/s/GPU median across 3 repeats, 0.036795, 0.027960, and 0.024373, on 1x 8x H200 at 141.0 GiB/GPU, `unsloth/Muse-Spark-Open-816B-A42B-NVFP4`, seed 42. `base_commit` fails immediately with `ValueError`. GSM8K reward median is 0.9609 across 0.9609, 0.9531, and 0.9844, logprob_gap median is 0.025057 nats, 0-byte sync median is 0.000000889s, and peak VRAM is 121.29/123.84 GiB, scored by untouched `rl_metrics.py` in `competition/rl_metrics/repeat_{1,2,3}.json`.
+Headline: `null` to 0.044868 samples/s/GPU median across 3 repeats (0.041628, 0.048687, and 0.044868) on 1x 8x H200 at 141.0 GiB/GPU under `--read-only --tmpfs /tmp:noexec`, `unsloth/Muse-Spark-Open-816B-A42B-NVFP4`, seed 42. `base_commit` fails immediately with `ValueError`. GSM8K reward median is 0.9479 across 0.9583, 0.9479, and 0.9479, and logprob_gap median is 0.020277 nats. Zero-byte sync median is 0.000000823s, warm load median is 30.708s, and peak VRAM is 120.51/121.65 GiB, scored by untouched `rl_metrics.py` in `competition/rl_metrics/repeat_{1,2,3}.json` and `repeat_{1,2,3}.log`.
 
-- 822B Muse Spark Open 100% Full-FT Online GRPO on 8x H200: null -> 0.027959 samples/s/GPU
+- 822B Muse Spark Open 100% Full-FT Online GRPO on 8x H200: null -> 0.044868 samples/s/GPU
 
 ## How to reproduce
 
@@ -32,7 +32,7 @@ For stock `AdamW` without FSDP, run Attention+Expert LoRA:
 torchrun --nproc_per_node=8 scripts/training/grpo/online.py competition/configs/muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml --output_dir=/tmp/halo_muse_spark_lora_rl
 ```
 
-Needs 8 H200 GPUs and takes 6 minutes with `max_completion_length: 256` and `max_steps: 5`.
+Needs 8 H200 GPUs and takes 10 minutes with `max_completion_length: 256` and `max_steps: 5`.
 
 ## What it builds on
 

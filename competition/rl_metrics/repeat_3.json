@@ -1,62 +1,56 @@
 {
  "method": "grpo-online",
- "num_steps": 6,
+ "num_steps": 5,
  "measured_from_step": 3,
  "step_wall_s": [
   null,
-  165.27859687805176,
-  167.38471174240112,
-  179.55678176879883,
-  158.82645416259766,
-  150.69525814056396
+  107.44855380058289,
+  89.42819857597351,
+  95.30578303337097,
+  82.71425151824951
  ],
  "samples_per_step": 32,
- "steady_wall_s": 656.4632058143616,
- "steady_samples": 128,
- "cluster_samples_per_second": 0.1949842715727111,
- "samples_per_second_per_gpu": 0.024373033946588886,
+ "steady_wall_s": 267.448233127594,
+ "steady_samples": 96,
+ "cluster_samples_per_second": 0.3589479686493214,
+ "samples_per_second_per_gpu": 0.04486849608116517,
  "gpus": 8,
  "rewards": [
-  0.8125,
-  1.0,
-  1.0,
+  0.5625,
   0.9375,
-  1.0,
+  0.90625,
+  0.9375,
   1.0
  ],
- "reward_window_mean": 0.984375,
+ "reward_window_mean": 0.9479166666666666,
  "gap_key": "sampling/sampling_logp_difference/mean",
  "logprob_gaps": [
-  0.025153212249279022,
-  0.027155883610248566,
-  0.02846141904592514,
-  0.027229953557252884,
-  0.023231718689203262,
-  0.023758402094244957
+  0.023689845576882362,
+  0.02046295441687107,
+  0.028484825044870377,
+  0.031056798994541168,
+  0.030387921258807182
  ],
- "logprob_gap_window_mean": 0.02567037334665656,
+ "logprob_gap_window_mean": 0.029976515099406242,
  "length_key": "completions/mean_length",
  "generation_lengths": [
-  416.375,
-  364.3125,
-  378.25,
-  402.8125,
-  349.34375,
-  323.375
+  250.59375,
+  236.65625,
+  183.6875,
+  219.84375,
+  190.09375
  ],
- "generation_length_window_mean": 363.4453125,
+ "generation_length_window_mean": 197.875,
  "sync_s": [
-  4.194000212009996e-06,
-  1.151000105892308e-06,
-  8.879997039912269e-07,
-  8.009992598090321e-07,
-  8.33999365568161e-07,
-  1.0000003385357559e-06
+  4.7879998419375625e-06,
+  1.0149999525310704e-06,
+  8.310000794153893e-07,
+  8.029999207792571e-07,
+  1.0619996828609146e-06
  ],
- "first_sync_s": 4.194000212009996e-06,
- "seconds_per_sync": 8.609995347796939e-07,
+ "first_sync_s": 4.7879998419375625e-06,
+ "seconds_per_sync": 8.310000794153893e-07,
  "rollouts_per_step": [
-  null,
   null,
   null,
   null,
@@ -64,15 +58,13 @@
   null
  ],
  "losses": [
-  0.01719197817146778,
-  0.0,
-  0.0,
-  -0.06431904435157776,
-  0.0,
+  0.01795106753706932,
+  -0.04978419467806816,
+  0.03637252002954483,
+  0.03933374956250191,
   0.0
  ],
  "grad_norms": [
-  0.0,
   0.0,
   0.0,
   0.0,
@@ -82,7 +74,7 @@
  "training_args": {
   "per_device_train_batch_size": 4,
   "num_train_epochs": 3.0,
-  "max_steps": 6,
+  "max_steps": 5,
   "learning_rate": 1e-06,
   "lr_scheduler_type": "constant",
   "lr_scheduler_kwargs": null,
@@ -212,7 +204,7 @@
   "cast_lm_head_to_fp32": false,
   "num_generations": 4,
   "num_generations_eval": null,
-  "max_completion_length": 448,
+  "max_completion_length": 256,
   "ds3_gather_for_generation": true,
   "shuffle_dataset": true,
   "pad_to_multiple_of": null,
@@ -285,11 +277,11 @@
   "use_transformers_paged": false,
   "vllm_importance_sampling_cap": null
  },
- "load_seconds": 31.153,
+ "load_seconds": 30.708,
  "load_method": "lazy_safetensors",
  "parity_probe_nats": null,
- "config_sha256": "10a837c7ffd6567b1248ce537a17912da1cf9e55abe7448c439bb1162723422c",
- "halo_commit": "c0531d56adf16a2ba0d52ec8fe679823bde0b4b5",
+ "config_sha256": "22436b513100a6b93a69942df24ad6b8ec32b1f568e45902557ca55a21c58b3f",
+ "halo_commit": "55213e3896d945a8a845b4a0ba1ee060ebaf6e3a",
  "kit_sha256": {
   "scripts/benchmarks/reference/rl_metrics.py": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
  }
