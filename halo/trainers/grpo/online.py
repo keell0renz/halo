@@ -464,7 +464,9 @@ class DistributedOnlineGRPOTrainer(
         if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
-        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+        if (getattr(self, "use_vllm", False) or self.accelerator.num_processes > 1) and any(
+            hasattr(p, "to_local") or p.untyped_storage().size() == 0 for p in unwrapped.parameters()
+        ):
             return False
         return hidden_state_backbone(unwrapped) is not None and unwrapped.get_output_embeddings() is not None
 
@@ -648,6 +650,13 @@ class DistributedOnlineGRPOTrainer(
         if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
+        # Under use_vllm + multi-rank FSDP2 / EP >= 2, non-expert parameters (e.g. embed_tokens) are resharded to
+        # 0-sized storage between forwards; let vLLM + weight_push.py own rollouts cleanly without co-inference crash.
+        has_sharded_or_empty = any(
+            hasattr(p, "to_local") or p.untyped_storage().size() == 0 for p in unwrapped.parameters()
+        )
+        if getattr(self, "use_vllm", False) and (pc.has_ep_group or has_sharded_or_empty):
+            return False
         base_model = unwrapped.get_base_model() if hasattr(unwrapped, "get_base_model") else unwrapped
         if getattr(getattr(base_model, "config", None), "model_type", None) != "gpt_oss":
             return False
@@ -675,7 +684,9 @@ class DistributedOnlineGRPOTrainer(
             return
 
         unwrapped = self.accelerator.unwrap_model(self.model)
-        ep_grp = self.parallelism_config.ep_group if self.parallelism_config.has_ep_group else None
+        ep_grp = getattr(self.parallelism_config, "ep_group", None)
+        if ep_grp is None and self.parallelism_config.has_ep_group:
+            ep_grp = self.parallelism_config.ep_config().dispatch_ep_group
         self._gptoss_weight_view = GptOssLiveWeightView(unwrapped, ep_group=ep_grp)
         max_prompt = int(getattr(self, "max_prompt_length", 512) or 512)
         max_comp = int(getattr(self, "max_completion_length", 1024) or 1024)
@@ -714,24 +725,28 @@ class DistributedOnlineGRPOTrainer(
         all_prompt_ids = [list(p) for p in all_prompt_ids]
         total_n = len(all_prompt_ids)
 
-        # Compute split: GPU 0 (vLLM) gets n_vllm seqs, remaining (total_n - n_vllm) split evenly across W ranks
+        # Compute split: GPU 0 (vLLM) gets n_vllm seqs, remaining (total_n - n_vllm) split across trainer GPUs.
+        # Under EP >= 2, all EP ranks hold disjoint expert halves and decode rem_indices in lockstep via EP all_reduce.
+        ep_sz = self._gptoss_weight_view.ep_size
         vllm_override = env_int("HALO_CO_INFERENCE_VLLM_SEQS", -1)
         if vllm_override is not None and vllm_override >= 0:
             n_vllm = min(total_n, vllm_override)
-        elif world_size == 1:
-            # Balanced 50/50 split between vLLM (GPU 0) and CUDA-Graph in-engine generator (GPU 1)
+        elif world_size == 1 or ep_sz > 1:
+            # Balanced 50/50 split between vLLM (GPU 0) and the trainer EP group (GPU 1..W).
             n_vllm = max(1, total_n // 2)
         else:
-            # e.g. 3 GPUs (W=2, total_n=8) -> n_vllm=2 on GPU 0, 3 on GPU 1, 3 on GPU 2
+            # Independent DP replicas without EP sharding.
             n_vllm = max(1, total_n // (world_size + 2))
 
         vllm_indices = list(range(0, n_vllm))
         rem_indices = list(range(n_vllm, total_n))
-        # Partition rem_indices evenly across W trainer ranks
-        rank_slices: list[list[int]] = [[] for _ in range(world_size)]
-        for pos, g_idx in enumerate(rem_indices):
-            rank_slices[pos % world_size].append(g_idx)
-        my_indices = rank_slices[rank]
+        if ep_sz > 1:
+            my_indices = rem_indices
+        else:
+            rank_slices: list[list[int]] = [[] for _ in range(world_size)]
+            for pos, g_idx in enumerate(rem_indices):
+                rank_slices[pos % world_size].append(g_idx)
+            my_indices = rank_slices[rank]
 
         vgen = self.vllm_generation
         temperature = float(getattr(vgen, "temperature", getattr(self, "temperature", 1.0)))
@@ -793,8 +808,9 @@ class DistributedOnlineGRPOTrainer(
                 eos_token_ids=stop_ids,
                 seed=None,
             )
-            for g_idx, c_ids, lps in zip(my_indices, gen_out["completion_ids"], gen_out["logprobs"], strict=True):
-                local_results.append((g_idx, c_ids, lps))
+            if ep_sz <= 1 or self._gptoss_weight_view.ep_rank == 0:
+                for g_idx, c_ids, lps in zip(my_indices, gen_out["completion_ids"], gen_out["logprobs"], strict=True):
+                    local_results.append((g_idx, c_ids, lps))
 
         # Collect vLLM HTTP result on rank 0
         if vllm_future is not None:
