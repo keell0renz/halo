@@ -1,0 +1,12 @@
+{
+  "reward_window_mean": 0.18055555555555555,
+  "logprob_gap_window_mean": 0.007428132851297657,
+  "generation_length_window_mean": 246.04166666666666,
+  "seconds_per_sync": 0.026640604250133038,
+  "first_sync_s": 1.9978944063186646,
+  "steady_wall_s": 61.20073390007019,
+  "steady_samples": 72,
+  "rate": 0.5882282401838765,
+  "halo_commit": "7103eb276a023f56c6b599697a5acc73de082a7d",
+  "samples_per_second_per_gpu": 0.5882282401838765
+}
