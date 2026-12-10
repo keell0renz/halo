@@ -14,7 +14,8 @@ from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBank
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import muse_spark_fused_ops_enabled
 from halo.kernels.fused.muse_spark_ops import muse_spark_post_expert_norm_scale
-from halo.kernels.lowp.muse_spark_w4a16 import warm_muse_spark_w4a16
+from halo.kernels.lowp.frozen_bank import warm_fused_lowp_grouped_mm_kernels
+from halo.kernels.lowp.muse_spark_w4a16 import muse_spark_w4a16_fused_ffn, warm_muse_spark_w4a16
 from halo.models.moe.family_specs import MUSE_SPARK
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import get_local_rank
@@ -59,6 +60,37 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             logits = F.linear(flat.float(), self.gate.weight.float())
         return logits * self.gate.output_multiplier
 
+    def _grouped_expert_ffn(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Small-M inference fast-path: single-pass SMEM-fused W13+SiLU+W2 NVFP4 (zero intermediate HBM roundtrip)
+        followed by exact ``(1+w)`` ``post_expert_norm``; skips cleanly when grad or expert LoRA is active."""
+        act = getattr(self, "act_fn", None)
+        if (
+            not torch.is_grad_enabled()
+            and self.has_frozen_banks
+            and self._stores_fused_glu
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and (act is F.silu or isinstance(act, nn.SiLU))
+        ):
+            fused = muse_spark_w4a16_fused_ffn(
+                sorted_tokens.to(output_dtype),
+                self.build_frozen_bank("gate_up_proj"),
+                self.build_frozen_bank("down_proj"),
+                offs,
+            )
+            if fused is not None:
+                norm = self.experts.post_expert_norm
+                if muse_spark_fused_ops_enabled() and fused.is_cuda and fused.dtype == torch.bfloat16:
+                    eps = float(getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-5)))
+                    return muse_spark_post_expert_norm_scale(fused, norm.weight, eps=eps)
+                return norm(fused)
+        return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         norm = self.experts.post_expert_norm
         if not torch.is_grad_enabled():
@@ -93,12 +125,15 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
 
     def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
         if not self._expert_kernels_warmed and self.has_frozen_banks and device.type == "cuda":
+            banks = self.frozen_expert_banks()
             if get_local_rank() == 0:
                 warm_muse_spark_w4a16(device)
+                warm_fused_lowp_grouped_mm_kernels(banks)
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 barrier()
             if get_local_rank() != 0:
                 warm_muse_spark_w4a16(device)
+                warm_fused_lowp_grouped_mm_kernels(banks)
         super()._warm_expert_kernels(device, dtype, hidden, top_k)
 
     def _dispatch_compute_combine(

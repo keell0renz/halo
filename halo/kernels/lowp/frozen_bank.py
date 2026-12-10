@@ -16,8 +16,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.env import fused_lowp_grouped_mm
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
+from halo.kernels.lowp.dequant_triton import (
+    FUSED_DEQUANT_BLOCK,
+    dequantize_bank_triton,
+    fused_lowp_grouped_mm_bwd_dx,
+    fused_lowp_grouped_mm_fwd,
+    supports_fused_dequant,
+    supports_fused_lowp_grouped_mm,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
@@ -125,15 +133,44 @@ class FrozenExpertBank:
         return scale.repeat_interleave(self.out_features // scale.shape[1], dim=1)
 
 
-def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
-    """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
-    compiles it. A bank on the eager path launches nothing."""
-    warmed = set()
+def warm_fused_lowp_grouped_mm_kernels(banks: Iterable[FrozenExpertBank]) -> None:
+    """Pre-compile SM90+ persistent Tensor-Core lowp ``grouped_mm`` fwd + bwd_dx kernels for all ``BLOCK_M`` buckets
+    at load time so no rank ever Triton-JITs mid-step under DeepEP."""
+    if not fused_lowp_grouped_mm():
+        return
+    warmed: set[tuple[QuantFormat, int, bool]] = set()
     for bank in banks:
+        if not supports_fused_lowp_grouped_mm(bank.data, bank.in_features, bank.out_features):
+            continue
+        even_n = bank.out_features % 64 == 0
+        variant = (bank.quant_format, bank.in_features, even_n)
+        if variant in warmed:
+            continue
+        warmed.add(variant)
+        dev = bank.data.device
+        d1 = bank.data[:1]
+        s1 = bank.scales[:1]
+        g1 = None if bank.global_scale is None else bank.global_scale[:1]
+        with torch.no_grad():
+            for rows in (16, 64, 160):
+                offs = torch.tensor([rows], device=dev, dtype=torch.int32)
+                a = torch.zeros((rows, bank.in_features), device=dev, dtype=torch.bfloat16)
+                dy = torch.zeros((rows, bank.out_features), device=dev, dtype=torch.bfloat16)
+                _ = fused_lowp_grouped_mm_fwd(a, d1, s1, g1, bank.quant_format, offs)
+                _ = fused_lowp_grouped_mm_bwd_dx(dy, d1, s1, g1, bank.quant_format, offs)
+
+
+def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
+    """Launch the fused dequant (and SM90+ persistent Tensor-Core lowp grouped_mm) on one expert of each format and
+    ``K`` among ``banks``, as a kernel's first launch compiles it. A bank on the eager path launches nothing."""
+    bank_list = list(banks)
+    warmed = set()
+    for bank in bank_list:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
             bank.dequantize_linear(0, 1)
+    warm_fused_lowp_grouped_mm_kernels(bank_list)
 
 
 def build_frozen_banks(
@@ -179,6 +216,13 @@ class _FrozenBankGroupedMM(Function):
             fused_out = w4a16_forward(mat_a, bank, offs)
             if fused_out is not None:
                 return fused_out
+        if (
+            fused_lowp_grouped_mm()
+            and offs is not None
+            and mat_a.dtype == torch.bfloat16
+            and supports_fused_lowp_grouped_mm(bank.data, bank.in_features, bank.out_features)
+        ):
+            return fused_lowp_grouped_mm_fwd(mat_a, bank.data, bank.scales, bank.global_scale, bank.quant_format, offs)
         return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
 
     @staticmethod
@@ -192,9 +236,24 @@ class _FrozenBankGroupedMM(Function):
         needs_b = ctx.grad_weight_callback is not None
         grad_a = None
         if needs_a:
-            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-            grad_a, _ = grouped_mm_grads(mat_a, weight, grad_output, offs, needs_a=True, needs_b=False)
-            del weight
+            if (
+                fused_lowp_grouped_mm()
+                and offs is not None
+                and grad_output.dtype == torch.bfloat16
+                and supports_fused_lowp_grouped_mm(ctx.bank.data, ctx.bank.in_features, ctx.bank.out_features)
+            ):
+                dy = grad_output
+                if any(s == 0 for s in dy.stride()):
+                    dy = (
+                        torch.empty(dy.shape, dtype=dy.dtype, device=dy.device) if dy.numel() == 0 else dy.contiguous()
+                    )
+                grad_a = fused_lowp_grouped_mm_bwd_dx(
+                    dy, ctx.bank.data, ctx.bank.scales, ctx.bank.global_scale, ctx.bank.quant_format, offs
+                )
+            else:
+                weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+                grad_a, _ = grouped_mm_grads(mat_a, weight, grad_output, offs, needs_a=True, needs_b=False)
+                del weight
         if needs_b:
             _, grad_b = grouped_mm_grads(mat_a, None, grad_output, offs, needs_a=False, needs_b=True)
             del mat_a

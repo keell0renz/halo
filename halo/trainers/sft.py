@@ -191,7 +191,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         base_cls_name = type(base_transformers_model(unwrapped)).__name__.lower()
         if getattr(unwrapped, "mtp_heads", None) is not None or "mtp" in base_cls_name or "inkling" in base_cls_name:
             return False
-        if any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+        if any(hasattr(p, "to_local") for p in unwrapped.parameters()) and should_enable_universal_zero_state(
+            unwrapped
+        ):
             return False
         return (
             hidden_state_backbone(unwrapped) is not None

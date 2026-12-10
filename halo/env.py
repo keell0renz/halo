@@ -266,3 +266,28 @@ def muse_spec_lookup_enabled() -> bool:
 def muse_full_nvfp4_sr_enabled() -> bool:
     """Whether full-parameter training over NVFP4 expert banks uses Factored-RMS Philox stochastic rounding."""
     return env_flag("HALO_MUSE_FULL_NVFP4_SR", True)
+
+
+def fused_lowp_grouped_mm() -> bool:
+    """Whether SM90+ GPUs dispatch NVFP4/MXFP8 frozen expert banks through the persistent Tensor-Core Triton GEMM."""
+    return env_flag("HALO_FUSED_LOWP_GROUPED_MM", True)
+
+
+def spec_lookup_max_k() -> int:
+    """Upper bound on adaptive prompt-lookup speculative draft length K (4 -> 8 -> 16); ``0`` disables lookup."""
+    return env_non_negative_int("HALO_SPEC_LOOKUP_MAX_K", 16)
+
+
+def moe_local_permute_enabled() -> bool:
+    """Whether frozen MoE expert banks reorder locally within each EP rank by router cosine co-activation."""
+    return env_flag("HALO_MOE_LOCAL_PERMUTE", False)
+
+
+def head_sniper_enabled() -> bool:
+    """Whether greedy ``temperature == 0`` decode uses the certified Cauchy-Schwarz rank-64 ``lm_head`` sniper."""
+    return env_flag("HALO_HEAD_SNIPER", True)
+
+
+def auto_liger_backbone() -> bool:
+    """Whether CUDA runs automatically apply backbone-only Liger kernels when ``use_liger_kernel`` is False."""
+    return env_flag("HALO_AUTO_LIGER_BACKBONE", True)

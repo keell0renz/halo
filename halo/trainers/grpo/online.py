@@ -434,7 +434,15 @@ class DistributedOnlineGRPOTrainer(
         if pc.has_ep_group and self.use_vllm:
             return False
         unwrapped = self.accelerator.unwrap_model(self.model)
-        if self.accelerator.num_processes > 1 and any(hasattr(p, "to_local") for p in unwrapped.parameters()):
+        if (self.accelerator.num_processes > 1 or self.use_vllm) and any(
+            hasattr(p, "to_local") for p in unwrapped.parameters()
+        ):
+            return False
+        embed_mod = unwrapped.get_input_embeddings()
+        embed_w = getattr(embed_mod, "weight", None) if embed_mod is not None else None
+        if isinstance(embed_w, torch.Tensor) and (
+            hasattr(embed_w, "to_local") or embed_w.untyped_storage().size() == 0
+        ):
             return False
         return hidden_state_backbone(unwrapped) is not None and unwrapped.get_output_embeddings() is not None
 
@@ -460,7 +468,10 @@ class DistributedOnlineGRPOTrainer(
             return
         unwrapped = self.accelerator.unwrap_model(self.model)
         if self.parallelism_config.has_ep_group:
-            ep_group = self.parallelism_config.ep_config().dispatch_ep_group
+            ep_group = (
+                getattr(self.parallelism_config, "ep_group", None)
+                or self.parallelism_config.ep_config().dispatch_ep_group
+            )
             self._universal_generator = MuseSparkGenerator(
                 unwrapped, pad_token_id=self.pad_token_id, ep_group=ep_group
             )

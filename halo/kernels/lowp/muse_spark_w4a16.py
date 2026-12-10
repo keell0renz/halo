@@ -1,9 +1,7 @@
-"""Fused CUDA W4A16 NVFP4 grouped MoE GEMM launcher with file-locked multi-arch compilation (SM80/SM90/SM100/SM120)
-and automatic Triton fallback.
+"""Fused CUDA W4A16 NVFP4 grouped MoE GEMM & SMEM-fused W13+SiLU+W2 launcher (SM80/SM90/SM100/SM120).
 
-Portions adapted from paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0) and
-keell0renz OKC muse_moe_w4a16 (Apache-2.0).
-"""
+Portions adapted from paradigmxyz/muse-spark-open-kernel-challenge PR #1 (@pjmullin3, Apache-2.0), keell0renz OKC
+muse_moe_w4a16 (Apache-2.0), and CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)."""
 
 from __future__ import annotations
 
@@ -23,6 +21,8 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank, register_w4a16_forwa
 logger = logging.getLogger(__name__)
 
 _CSRC_PATH = Path(__file__).resolve().parent / "csrc" / "muse_spark_w4a16.cu"
+_FUSED_FFN_SLICE_M = 4
+_FUSED_FFN_MAX_SMEM_BYTES = 48 * 1024
 _compiled_ext: Any = None
 _compile_attempted = False
 
@@ -43,6 +43,37 @@ def supports_muse_spark_w4a16(mat_a: torch.Tensor, bank: FrozenExpertBank, offs:
     return avg_tokens_per_expert <= 10.0
 
 
+def supports_muse_spark_w4a16_fused_ffn(
+    mat_a: torch.Tensor,
+    gate_up_bank: FrozenExpertBank,
+    down_bank: FrozenExpertBank,
+    offs: torch.Tensor | None,
+) -> bool:
+    """Whether ``(mat_a, gate_up_bank, down_bank, offs)`` qualifies for single-pass SMEM-fused W13+SiLU+W2."""
+    if not muse_spark_w4a16_enabled():
+        return False
+    if not (mat_a.is_cuda and gate_up_bank.data.is_cuda and down_bank.data.is_cuda and supports_flash_attention()):
+        return False
+    if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
+        return False
+    if mat_a.dtype != torch.bfloat16 or offs is None:
+        return False
+    if gate_up_bank.global_scale is None or down_bank.global_scale is None:
+        return False
+    if gate_up_bank.num_experts != down_bank.num_experts:
+        return False
+    inter = down_bank.in_features
+    hidden = gate_up_bank.in_features
+    if gate_up_bank.out_features != 2 * inter or down_bank.out_features != hidden:
+        return False
+    if hidden % 16 != 0 or inter % 16 != 0:
+        return False
+    if _FUSED_FFN_SLICE_M * inter * 2 > _FUSED_FFN_MAX_SMEM_BYTES:
+        return False
+    avg_tokens_per_expert = mat_a.shape[0] / max(gate_up_bank.num_experts, 1)
+    return avg_tokens_per_expert <= 4.0
+
+
 def compile_muse_spark_w4a16() -> Any:
     """File-locked compilation/loading of the CUDA W4A16 extension across SM80/SM90/SM100/SM120; safe under EP."""
     global _compiled_ext, _compile_attempted
@@ -56,8 +87,8 @@ def compile_muse_spark_w4a16() -> Any:
     from torch.utils.cpp_extension import load  # noqa: PLC0415
 
     major, minor = torch.cuda.get_device_capability()
-    ext_name = f"halo_muse_spark_w4a16_sm{major}{minor}_v6"
-    arch_suffix = "a" if (major, minor) == (9, 0) else ""
+    arch_suffix = "a" if (major, minor) in ((9, 0), (10, 0), (10, 3), (12, 0)) else ""
+    ext_name = f"halo_muse_spark_w4a16_sm{major}{minor}{arch_suffix}_v8"
     native_gencode = f"-gencode=arch=compute_{major}{minor}{arch_suffix},code=sm_{major}{minor}{arch_suffix}"
     ptx_fallback_gencode = "-gencode=arch=compute_90,code=compute_90"
 
@@ -128,8 +159,32 @@ def muse_spark_w4a16_forward(
     )
 
 
+def muse_spark_w4a16_fused_ffn(
+    mat_a: torch.Tensor,
+    gate_up_bank: FrozenExpertBank,
+    down_bank: FrozenExpertBank,
+    offs: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Single-pass SMEM-fused W13+SiLU+W2 NVFP4 forward for small-M inference decode (``M_avg <= 4``)."""
+    if not supports_muse_spark_w4a16_fused_ffn(mat_a, gate_up_bank, down_bank, offs):
+        return None
+    ext = _compiled_ext
+    if ext is None or not hasattr(ext, "fused_swiglu_ffn"):
+        return None
+    return ext.fused_swiglu_ffn(
+        mat_a.contiguous(),
+        gate_up_bank.data.contiguous(),
+        gate_up_bank.scales.contiguous(),
+        gate_up_bank.global_scale.float().contiguous(),
+        down_bank.data.contiguous(),
+        down_bank.scales.contiguous(),
+        down_bank.global_scale.float().contiguous(),
+        offs.to(torch.int32).contiguous(),
+    )
+
+
 def warm_muse_spark_w4a16(device: torch.device) -> bool:
-    """Compile and run a tiny dummy launch at model load so no rank ever JIT-compiles mid-step under DeepEP."""
+    """Compile and run tiny dummy launches at model load so no rank ever JIT-compiles mid-step under DeepEP."""
     if not (muse_spark_w4a16_enabled() and device.type == "cuda" and supports_flash_attention()):
         return False
     ext = compile_muse_spark_w4a16()
@@ -143,4 +198,9 @@ def warm_muse_spark_w4a16(device: torch.device) -> bool:
         g = torch.ones((2, 2), device=device, dtype=torch.float32)
         offs = torch.tensor([2, 4], device=device, dtype=torch.int32)
         ext.grouped_gemm(x, w, s, g, offs, 16)
+        if hasattr(ext, "fused_swiglu_ffn"):
+            w2 = torch.zeros((2, 64, 8), device=device, dtype=torch.uint8)
+            s2 = torch.full((2, 64, 1), 0x38, device=device, dtype=torch.uint8)
+            g2 = torch.ones((2,), device=device, dtype=torch.float32)
+            ext.fused_swiglu_ffn(x, w, s, g, w2, s2, g2, offs)
     return True

@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor.placement_types import Partial
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
@@ -35,6 +36,7 @@ from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import (
 )
 from halo.trainers.grpo.in_engine.universal_ov_grpo import (
     ZeroStateHookHandle,
+    agree_min_int_world,
     compute_gpu_boundary_cache_budget,
     extract_linear_and_lora,
     find_final_norm,
@@ -47,7 +49,7 @@ from halo.trainers.grpo.in_engine.universal_ov_grpo import (
 
 logger = logging.getLogger(__name__)
 
-_DIRECT_HEADROOM_RESERVE_BYTES = 10 * (1024**3)  # 10 GiB safety cushion for Regime A
+_DIRECT_HEADROOM_RESERVE_BYTES = 8 * (1024**3)  # 8 GiB safety cushion for Regime A GC suspension
 _EXCLUDED_BACKBONE_KEYS = frozenset({"labels", "return_loss", "_prediction_loss_only", "num_items_in_batch"})
 
 
@@ -101,6 +103,9 @@ class UniversalSFTEngine:
         self._step_counter = 0
         self._first_trainable_layer = 0
         self._zero_state = False
+        self._has_dtensor = False
+        self._param_bytes = 0
+        self._trainable_numel = 0
         self._param_index_map: dict[int, int] = {id(p): idx for idx, p in enumerate(model.parameters())}
         self._ep_sharded_params: dict[int, tuple[Any, int]] = ep_sharded_param_groups(model)
         self._ep_dp_hooked_params: set[int] = ep_dp_hooked_param_ids(model)
@@ -122,6 +127,20 @@ class UniversalSFTEngine:
 
     def refresh_trainability(self) -> None:
         """Scan live ``requires_grad`` flags across base weights, NVFP4 banks, and PEFT/LoRA adapters."""
+        self._has_dtensor = any(hasattr(p, "to_local") for p in self.model.parameters())
+        seen_ids: set[int] = set()
+        p_bytes = 0
+        t_numel = 0
+        for p in self.model.parameters():
+            pid = id(p)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            p_bytes += int(p.numel() * p.element_size())
+            if p.requires_grad:
+                t_numel += int(p.numel())
+        self._param_bytes = p_bytes
+        self._trainable_numel = t_numel
         self._zero_state = (
             bool(self._force_zero_state)
             if self._force_zero_state is not None
@@ -192,14 +211,22 @@ class UniversalSFTEngine:
         m_active = int(nz.shape[0])
 
         world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
-        use_direct = (
-            not self._zero_state and world_size == 1 and m_active > 0 and self._fits_direct_no_recompute(bsz * seq_len)
+        # Whenever an optimizer (AdamW / AdamWBF16 / PEFT LoRA) owns updates, always run Regime A (exact autograd
+        # backbone + 16k-vocab-tiled head CE, with layer-budgeted GC suspension) — never Regime B pullback.
+        use_direct = not self._zero_state
+        local_gc_suspend = self._budget_gc_suspend_layers(bsz * seq_len) if use_direct else 0
+        gc_suspend_layers = (
+            (agree_min_int_world(local_gc_suspend, self.device) if world_size > 1 else local_gc_suspend)
+            if use_direct
+            else 0
         )
 
         if self._step_counter == 1:
             logger.info(
-                "UniversalSFTEngine step 1 (regime=%s, zero_state=%s, first_trainable_layer=%d/%d, active_tokens=%d/%d)",
-                "direct_zero_recompute" if use_direct else "single_layer_pullback",
+                "UniversalSFTEngine step 1 (regime=%s, gc_suspend_layers=%d/%d, zero_state=%s, first_trainable_layer=%d/%d, active_tokens=%d/%d)",
+                "direct_autograd" if use_direct else "single_layer_pullback",
+                gc_suspend_layers,
+                self.num_layers,
                 self._zero_state,
                 self._first_trainable_layer,
                 self.num_layers,
@@ -216,6 +243,8 @@ class UniversalSFTEngine:
                 loss_scale=loss_scale,
                 denom_tokens=denom_tokens,
                 grad_accum_divisor=grad_accum_divisor,
+                sync_grads=sync_grads,
+                gc_suspend_layers=gc_suspend_layers,
                 ctx_fn=ctx_fn,
             )
 
@@ -246,18 +275,30 @@ class UniversalSFTEngine:
         kw["use_cache"] = False
         return kw
 
-    def _fits_direct_no_recompute(self, total_tokens: int) -> bool:
+    def _budget_gc_suspend_layers(self, total_tokens: int) -> int:
+        """Layer-budgeted GC suspension count, reserving unallocated Step-1 AdamW optimizer state + 8 GiB headroom."""
         if not torch.cuda.is_available() or self.device.type != "cuda":
-            return False
+            return 0
         n_train_layers = max(1, self.num_layers - self._first_trainable_layer)
-        # Conservative per-token BF16 activation footprint (QKV+O+FA_out+LSE+MLP_gate/up/silu+norms).
-        bytes_per_tok_layer = (14 * self.hidden_size + 6 * self.intermediate_size) * 2
-        est_bytes = int(total_tokens * n_train_layers * bytes_per_tok_layer * 1.5)
+        bytes_per_layer = int(total_tokens * (6 * self.hidden_size + 4 * self.intermediate_size) * 2 * 1.25)
+        if bytes_per_layer <= 0:
+            return n_train_layers
         dev_idx = 0 if self.device.index is None else self.device.index
         total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
         used_mem = torch.cuda.memory_allocated(dev_idx)
-        free_mem = total_mem - used_mem
-        return (est_bytes + _DIRECT_HEADROOM_RESERVE_BYTES) < free_mem
+        opt_reserve = 0
+        if not self._zero_state and self._trainable_numel > 0:
+            est_opt_bytes = 12 * self._trainable_numel
+            if used_mem < self._param_bytes + (est_opt_bytes // 2):
+                opt_reserve = est_opt_bytes
+        avail_bytes = total_mem - used_mem - opt_reserve - _DIRECT_HEADROOM_RESERVE_BYTES
+        if avail_bytes <= 0:
+            return 0
+        return min(n_train_layers, int(avail_bytes // bytes_per_layer))
+
+    def _fits_direct_no_recompute(self, total_tokens: int) -> bool:
+        n_train_layers = max(1, self.num_layers - self._first_trainable_layer)
+        return self._budget_gc_suspend_layers(total_tokens) >= n_train_layers
 
     def _run_direct_no_recompute(
         self,
@@ -269,19 +310,61 @@ class UniversalSFTEngine:
         loss_scale: float,
         denom_tokens: torch.Tensor | float | None,
         grad_accum_divisor: float,
+        sync_grads: bool,
+        gc_suspend_layers: int,
         ctx_fn: Any,
     ) -> dict[str, torch.Tensor]:
-        """Regime A: 1.0x autograd backbone forward (checkpointing suspended) + 16k-tiled head + 1.0x backward."""
-        saved_gc = suspend_gradient_checkpointing(self.layer_backbone)
+        """Regime A: autograd backbone (layer-budgeted GC suspension) + 16k-tiled active-target head CE + backward."""
+        saved_gc = suspend_gradient_checkpointing(
+            self.layer_backbone,
+            max_layers=gc_suspend_layers,
+            layers=self.layers[self._first_trainable_layer :],
+        )
         try:
             with torch.enable_grad(), ctx_fn():
+                bb_kw = backbone_kwargs
+                # Tied-embedding FSDP2: embed_tokens belongs to root `self.model`, not `self.backbone`.
+                # Gather its DTensor with differentiable Partial reduce-scatter so `self.backbone` gets plain inputs.
+                if (
+                    self.embed_mod is not None
+                    and hasattr(self.embed_mod, "weight")
+                    and hasattr(self.embed_mod.weight, "full_tensor")
+                    and "input_ids" in bb_kw
+                    and "inputs_embeds" not in bb_kw
+                    and (self._accepted_backbone_params is None or "inputs_embeds" in self._accepted_backbone_params)
+                ):
+                    emb_w = self.embed_mod.weight
+                    emb_mesh = emb_w.device_mesh
+                    emb_full = emb_w.full_tensor(grad_placements=(Partial(),) * emb_mesh.ndim)
+                    if emb_mesh.size() > 1:
+                        inv_m = 1.0 / float(emb_mesh.size())
+                        emb_full.register_hook(lambda g, s=inv_m: g * s)
+                    in_embeds = F.embedding(
+                        bb_kw["input_ids"], emb_full, padding_idx=getattr(self.embed_mod, "padding_idx", None)
+                    )
+                    if hasattr(self.embed_mod, "embed_scale"):
+                        in_embeds = in_embeds * self.embed_mod.embed_scale
+                    bb_kw = {k: v for k, v in bb_kw.items() if k != "input_ids"}
+                    bb_kw["inputs_embeds"] = in_embeds
                 bump_forward_generation()
-                backbone_out = self.backbone(**backbone_kwargs)
+                backbone_out = self.backbone(**bb_kw)
                 last_hidden = (
                     backbone_out.last_hidden_state if hasattr(backbone_out, "last_hidden_state") else backbone_out[0]
                 )  # [B, S_full, D]
         finally:
             restore_gradient_checkpointing(saved_gc)
+
+        if int(nz.shape[0]) == 0:
+            zero_f = torch.zeros((), device=self.device, dtype=torch.float32)
+            zero_i = torch.zeros((), device=self.device, dtype=torch.long)
+            last_hidden.backward(torch.zeros_like(last_hidden))
+            base_w, base_b, lm_lora = extract_linear_and_lora(self.lm_head)
+            for p in (base_w, base_b, *(lm_lora[:2] if lm_lora is not None else ())):
+                if p is not None and p.requires_grad and hasattr(p, "full_tensor"):
+                    self._apply_or_accum_grad(
+                        p, torch.zeros_like(get_raw_tensor_data(p)), sync_grads=False, lr_zero=0.0
+                    )
+            return {"loss": zero_f, "correct_sum": zero_i, "entropy_sum": zero_f, "active_tokens": zero_i}
 
         s_full = int(last_hidden.shape[1])
         lbl_len = int(labels.shape[1])
@@ -307,6 +390,18 @@ class UniversalSFTEngine:
         del h_active
         last_hidden.backward(d_h)
         del last_hidden, d_h
+
+        world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+        if sync_grads and not self._ep_sweep_reduces_world and world_size > 1:
+            ws = float(world_size)
+            for p in self.model.parameters():
+                if not (p.requires_grad and p.grad is not None and not hasattr(p, "to_local")):
+                    continue
+                pid = id(p)
+                if pid in self._ep_sharded_params or pid in self._ep_dp_hooked_params:
+                    continue
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad.div_(ws)
 
         return {
             "loss": head_res["loss"],
@@ -490,6 +585,13 @@ class UniversalSFTEngine:
         del last_hidden
 
         lr_eff = float(lr_zero_state) / float(max(grad_accum_divisor, 1.0))
+        base_w_lm, _, _ = extract_linear_and_lora(self.lm_head)
+        tied_zero_state_w = (
+            self._zero_state
+            and self.embed_mod is not None
+            and getattr(self.embed_mod, "weight", None) is base_w_lm
+            and bool(base_w_lm.requires_grad)
+        )
         head_res = self._tiled_head_ce_and_pullback(
             h_active=h_active,
             target_ids=target_ids,
@@ -498,7 +600,9 @@ class UniversalSFTEngine:
             grad_accum_divisor=grad_accum_divisor,
             sync_grads=sync_grads,
             lr_eff=lr_eff,
+            defer_tied_lm_w=tied_zero_state_w,
         )
+        deferred_tied_dw: torch.Tensor | None = head_res.get("deferred_tied_dw")
 
         d_h = torch.zeros(hidden_shape, device=self.device, dtype=hidden_dtype)  # [B, S_full, D]
         d_h[row_idx, pred_pos] = head_res["d_h_active"].clone().to(hidden_dtype)
@@ -663,7 +767,10 @@ class UniversalSFTEngine:
                 parked_global.clear()
 
         if first_li == 0 and self.embed_mod is not None and any(p.requires_grad for p in self.embed_mod.parameters()):
-            emb_hooks = self._arm_layer_zero_state_hooks(self.embed_mod, lr_zero=lr_eff, sync_grads=sync_grads)
+            skip_ids = {id(base_w_lm)} if deferred_tied_dw is not None else None
+            emb_hooks = self._arm_layer_zero_state_hooks(
+                self.embed_mod, lr_zero=lr_eff, sync_grads=sync_grads, skip_param_ids=skip_ids
+            )
             if self.embed_norm is not None:
                 emb_hooks.extend(
                     self._arm_layer_zero_state_hooks(self.embed_norm, lr_zero=lr_eff, sync_grads=sync_grads)
@@ -677,6 +784,14 @@ class UniversalSFTEngine:
             finally:
                 for hh in emb_hooks:
                     hh.remove()
+            if deferred_tied_dw is not None:
+                emb_g = base_w_lm.grad
+                d_w_total = deferred_tied_dw.to(emb_g.dtype) + emb_g if emb_g is not None else deferred_tied_dw
+                base_w_lm.grad = None
+                self._apply_or_accum_grad(base_w_lm, d_w_total, sync_grads=sync_grads, lr_zero=lr_eff)
+                deferred_tied_dw = None
+        if deferred_tied_dw is not None:
+            self._apply_or_accum_grad(base_w_lm, deferred_tied_dw, sync_grads=sync_grads, lr_zero=lr_eff)
 
         world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
         if not self._zero_state and sync_grads and not self._ep_sweep_reduces_world and world_size > 1:
@@ -707,7 +822,8 @@ class UniversalSFTEngine:
         grad_accum_divisor: float,
         sync_grads: bool,
         lr_eff: float,
-    ) -> dict[str, torch.Tensor]:
+        defer_tied_lm_w: bool = False,
+    ) -> dict[str, Any]:
         """Exact 16k-vocab-tiled ``HeadTransform`` CE, ``argmax`` accuracy, Shannon entropy, and ``lm_head`` VJP."""
         m_act, hidden_d = h_active.shape
         device = h_active.device
@@ -724,14 +840,20 @@ class UniversalSFTEngine:
             vocab_n = int(w_kept.shape[0])
 
             h_lora_a: torch.Tensor | None = None
+            lora_a_raw: torch.Tensor | None = None
+            lora_b_raw: torch.Tensor | None = None
             lora_b_data: torch.Tensor | None = None
             lora_scale = 0.0
             if lm_lora is not None:
                 la, lb, sc = lm_lora
                 lora_scale = float(sc)
+                lora_a_raw = get_raw_tensor_data(la)
+                lora_b_raw = get_raw_tensor_data(lb)
                 # Match BF16 autocast convention when base_w is BF16 and LoRA weights are FP32.
-                la_cast = la.data.to(w_kept.dtype) if w_kept.dtype == torch.bfloat16 else la.data
-                lb_cast = lb.data[:vocab_n].to(w_kept.dtype) if w_kept.dtype == torch.bfloat16 else lb.data[:vocab_n]
+                la_cast = lora_a_raw.to(w_kept.dtype) if w_kept.dtype == torch.bfloat16 else lora_a_raw
+                lb_cast = (
+                    lora_b_raw[:vocab_n].to(w_kept.dtype) if w_kept.dtype == torch.bfloat16 else lora_b_raw[:vocab_n]
+                )
                 h_lora_a = F.linear(h_scaled.to(la_cast.dtype), la_cast)  # [M, R]
                 lora_b_data = lb_cast
 
@@ -796,16 +918,16 @@ class UniversalSFTEngine:
 
             # Pass 2: exact d_h_active and optional lm_head dW / dB / LoRA dA, dB.
             d_h_scaled = torch.zeros((m_act, hidden_d), device=device, dtype=torch.float32)
-            d_w_lm = torch.zeros_like(base_w.data) if compute_lm_w else None
-            d_b_lm = torch.zeros_like(base_b.data) if (compute_lm_b and base_b is not None) else None
+            d_w_lm = torch.zeros_like(w_raw) if compute_lm_w else None
+            d_b_lm = torch.zeros_like(b_raw) if (compute_lm_b and b_raw is not None) else None
             d_la_lm = (
-                torch.zeros_like(lm_lora[0].data, dtype=torch.float32)
-                if (compute_lm_lora and lm_lora is not None)
+                torch.zeros_like(lora_a_raw, dtype=torch.float32)
+                if (compute_lm_lora and lora_a_raw is not None)
                 else None
             )
             d_lb_lm = (
-                torch.zeros_like(lm_lora[1].data, dtype=torch.float32)
-                if (compute_lm_lora and lm_lora is not None)
+                torch.zeros_like(lora_b_raw, dtype=torch.float32)
+                if (compute_lm_lora and lora_b_raw is not None)
                 else None
             )
 
@@ -843,9 +965,9 @@ class UniversalSFTEngine:
                 d_z_cast = d_z.to(w_t.dtype)
                 d_h_scaled.add_((d_z_cast @ w_t).float())
 
-                if lora_b_data is not None and lm_lora is not None:
+                if lora_b_data is not None and lora_a_raw is not None:
                     d_ha_tile = (d_z_cast @ lora_b_data[v0:v1].to(d_z_cast.dtype)).float()
-                    d_h_scaled.add_(d_ha_tile @ lm_lora[0].data.float(), alpha=lora_scale)
+                    d_h_scaled.add_(d_ha_tile @ lora_a_raw.float(), alpha=lora_scale)
                     if d_la_lm is not None:
                         d_la_lm.add_(d_ha_tile.T @ h_scaled.float(), alpha=lora_scale)
                     if d_lb_lm is not None and h_lora_a is not None:
@@ -859,8 +981,12 @@ class UniversalSFTEngine:
             if self.head_transform.hidden_scale is not None:
                 d_h_scaled.mul_(self.head_transform.hidden_scale)
 
+        deferred_tied_dw: torch.Tensor | None = None
         if d_w_lm is not None:
-            self._apply_or_accum_grad(base_w, d_w_lm, sync_grads=sync_grads, lr_zero=lr_eff)
+            if defer_tied_lm_w:
+                deferred_tied_dw = d_w_lm.clone()
+            else:
+                self._apply_or_accum_grad(base_w, d_w_lm, sync_grads=sync_grads, lr_zero=lr_eff)
         if d_b_lm is not None and base_b is not None:
             self._apply_or_accum_grad(base_b, d_b_lm, sync_grads=sync_grads, lr_zero=lr_eff)
         if lm_lora is not None and d_la_lm is not None and d_lb_lm is not None:
@@ -873,6 +999,7 @@ class UniversalSFTEngine:
             "correct_sum": correct_sum.clone().detach(),
             "entropy_sum": entropy_sum.clone().detach(),
             "active_tokens": active_tokens.clone().detach(),
+            "deferred_tied_dw": deferred_tied_dw,
         }
 
     def _apply_or_accum_grad(
@@ -907,6 +1034,14 @@ class UniversalSFTEngine:
         else:
             del sync_grads
             g_cast = g.to(dtype=param.dtype)
+            if hasattr(param, "full_tensor"):
+                mesh = param.device_mesh
+                mesh_size = int(mesh.size())
+                g_dt = g_cast / float(mesh_size) if mesh_size > 1 else g_cast
+                with torch.enable_grad():
+                    p_full = param.full_tensor(grad_placements=(Partial(),) * mesh.ndim)
+                    p_full.backward(g_dt)
+                return
             if param.grad is None:
                 param.grad = g_cast
             else:
@@ -918,6 +1053,7 @@ class UniversalSFTEngine:
         *,
         lr_zero: float,
         sync_grads: bool,
+        skip_param_ids: set[int] | None = None,
     ) -> list[Any]:
         if not self._zero_state:
             return []
@@ -927,6 +1063,8 @@ class UniversalSFTEngine:
         step_id = self._step_counter
         for p_idx, param in enumerate(module.parameters()):
             if not param.requires_grad or hasattr(param, "to_local"):
+                continue
+            if skip_param_ids is not None and id(param) in skip_param_ids:
                 continue
             ep_info = self._ep_sharded_params.get(id(param))
             det_idx = self._param_index_map.get(id(param), p_idx)

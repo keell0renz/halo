@@ -5,6 +5,7 @@ Builds on MIT-licensed ``keell0renz/ov-grpo`` (https://github.com/keell0renz/ov-
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 from typing import Any
 
@@ -12,6 +13,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor.placement_types import Partial
+from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
@@ -19,10 +22,23 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.env import ov_grpo_zero_state
 from halo.hardware import available_host_ram_bytes
 from halo.kernels.lowp.stochastic_rounding import stochastic_rms_step_bf16_
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.selection import (
+    effective_attn_implementation,
+    is_document_isolating_attn_implementation,
+    is_flash_attn_implementation,
+)
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, HeadTransform, resolve_head_transform
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.segment_markers import (
+    find_unmarked_sequence_mixer,
+    has_dense_packing_leak,
+    packing_isolation_is_measured,
+    segment_markers_for,
+)
 from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import (
     NVFP4FactoredSRController,
     ep_dp_hooked_param_ids,
@@ -31,6 +47,7 @@ from halo.trainers.grpo.in_engine.nvfp4_sr_hooks import (
     has_trainable_nvfp4_banks,
 )
 from halo.trainers.grpo.objective.logratio import clamp_ref_logps
+from halo.trainers.grpo.packed_forward import PackedRows, build_packed_rows
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +55,28 @@ _FINAL_NORM_ATTRS: tuple[str, ...] = ("norm", "norm_f", "final_layernorm", "ln_f
 _MIN_GPU_BOUNDARY_CACHE_BYTES = 1 * (1024**3)
 _MAX_GPU_BOUNDARY_CACHE_BYTES = 64 * (1024**3)
 _BOUNDARY_VRAM_RESERVE_BYTES = 34 * (1024**3)
+_DIRECT_HEADROOM_RESERVE_BYTES = 8 * (1024**3)
+_SINGLE_PASS_LOGITS_MAX_BYTES = 4 * (1024**3)
+
+
+def agree_bool_world(flag: bool, device: torch.device) -> bool:
+    """COLLECTIVE: return logical AND of ``flag`` across the default process group so all ranks agree on GC policy."""
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+        return bool(flag)
+    dev = device if dist.get_backend() == "nccl" else torch.device("cpu")
+    t = torch.tensor([1 if flag else 0], device=dev, dtype=torch.int32)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return bool(t.item())
+
+
+def agree_min_int_world(value: int, device: torch.device) -> int:
+    """COLLECTIVE: agree on the minimum integer across all ranks (e.g. fractional GC-suspended layer count)."""
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+        return int(value)
+    dev = device if dist.get_backend() == "nccl" else torch.device("cpu")
+    t = torch.tensor([int(value)], device=dev, dtype=torch.int32)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return int(t.item())
 
 
 def compute_gpu_boundary_cache_budget(model: nn.Module, device: torch.device) -> int:
@@ -131,12 +170,19 @@ class UniversalOVGRPOEngine:
 
         tcfg = text_config(getattr(self.base_model, "config", None))
         self.hidden_size = int(getattr(tcfg, "hidden_size", 4096) or 4096)
+        self.intermediate_size = int(
+            getattr(tcfg, "intermediate_size", self.hidden_size * 3) or (self.hidden_size * 3)
+        )
         self.device = next(model.parameters()).device
         self.vocab_tile = int(vocab_tile)
         self._force_zero_state = force_zero_state
+        self._accepted_backbone_params = _resolve_accepted_kwargs(self.backbone.forward)
         self._step_counter = 0
         self._first_trainable_layer = 0
         self._zero_state = False
+        self._has_dtensor = False
+        self._param_bytes = 0
+        self._trainable_numel = 0
         self._param_index_map: dict[int, int] = {id(p): idx for idx, p in enumerate(model.parameters())}
         self._ep_sharded_params: dict[int, tuple[Any, int]] = ep_sharded_param_groups(model)
         self._ep_dp_hooked_params: set[int] = ep_dp_hooked_param_ids(model)
@@ -161,6 +207,20 @@ class UniversalOVGRPOEngine:
 
     def refresh_trainability(self) -> None:
         """Scan live ``requires_grad`` flags across base weights, NVFP4 banks, and PEFT/LoRA adapters."""
+        self._has_dtensor = any(hasattr(p, "to_local") for p in self.model.parameters())
+        seen_ids: set[int] = set()
+        p_bytes = 0
+        t_numel = 0
+        for p in self.model.parameters():
+            pid = id(p)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            p_bytes += int(p.numel() * p.element_size())
+            if p.requires_grad:
+                t_numel += int(p.numel())
+        self._param_bytes = p_bytes
+        self._trainable_numel = t_numel
         self._zero_state = (
             bool(self._force_zero_state)
             if self._force_zero_state is not None
@@ -216,6 +276,11 @@ class UniversalOVGRPOEngine:
 
         comp_bool = completion_mask.bool()  # [B, C]
         if not bool(comp_bool.any()):
+            if not self._zero_state and not self._has_dtensor:
+                with torch.inference_mode(False):
+                    for p in self.model.parameters():
+                        if p.requires_grad and p.grad is None:
+                            p.grad = torch.zeros_like(p)
             return {
                 "loss": torch.zeros((), device=self.device, dtype=torch.float32),
                 "logps_2d": torch.zeros((bsz, comp_width), device=self.device, dtype=torch.float32),
@@ -233,13 +298,97 @@ class UniversalOVGRPOEngine:
         attention_mask = torch.cat([prompt_mask, comp_mask_trim], dim=1)  # [B, P + C_eff]
 
         first_li = self._first_trainable_layer
+        world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+        use_direct = not self._zero_state
+        packed_bundle = (
+            self._maybe_build_packed_rows(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                p_len=p_len,
+                active_c=active_c,
+                comp_bool_trim=comp_bool[:, :active_c],
+            )
+            if use_direct
+            else None
+        )
+        dense_bundle = (
+            self._try_build_dense_row_spans(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                p_len=p_len,
+                active_c=active_c,
+                comp_bool_trim=comp_bool[:, :active_c],
+            )
+            if (
+                use_direct
+                and packed_bundle is None
+                and bsz > 1
+                and not self._has_dtensor
+                and not self._ep_sharded_params
+            )
+            else None
+        )
+        if packed_bundle is not None:
+            budget_tokens = int(packed_bundle[0].input_ids.numel())
+        elif dense_bundle is not None:
+            budget_tokens = dense_bundle[2]
+        else:
+            budget_tokens = int(input_ids.numel())
+        local_gc_suspend = self._budget_gc_suspend_layers(budget_tokens) if use_direct else 0
+        gc_suspend_layers = (
+            (agree_min_int_world(local_gc_suspend, self.device) if world_size > 1 else local_gc_suspend)
+            if use_direct
+            else 0
+        )
+
         if self._step_counter == 1:
             logger.info(
-                "UniversalOVGRPOEngine executing step 1 (zero_state=%s, first_trainable_layer=%d/%d, active_c=%d)",
+                "UniversalOVGRPOEngine executing step 1 (regime=%s, mode=%s, tokens=%d/%d, gc_suspend_layers=%d/%d, zero_state=%s, first_trainable_layer=%d/%d, active_c=%d)",
+                "direct_autograd" if use_direct else "single_layer_pullback",
+                "packed"
+                if packed_bundle is not None
+                else ("dense_trimmed" if dense_bundle is not None else "2d_masked"),
+                budget_tokens,
+                int(input_ids.numel()),
+                gc_suspend_layers,
+                self.num_layers,
                 self._zero_state,
                 first_li,
                 self.num_layers,
                 active_c,
+            )
+
+        if use_direct:
+            return self._run_direct_no_recompute(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                packed_bundle=packed_bundle,
+                dense_bundle=dense_bundle,
+                p_len=p_len,
+                comp_width=comp_width,
+                active_c=active_c,
+                comp_bool=comp_bool,
+                comp_ids_trim=comp_ids_trim,
+                advantages=advantages,
+                sampling_per_token_logps=sampling_per_token_logps,
+                old_per_token_logps=old_per_token_logps,
+                ref_per_token_logps=ref_per_token_logps,
+                temperature=temperature,
+                beta=beta,
+                epsilon=epsilon,
+                epsilon_high=epsilon_high,
+                loss_type=loss_type,
+                pg_formulation=pg_formulation,
+                offline_row_denom=offline_row_denom,
+                min_log_prob=min_log_prob,
+                is_mode=is_mode,
+                is_clip_min=is_clip_min,
+                is_clip_max=is_clip_max,
+                num_items_in_batch=num_items_in_batch,
+                grad_accum_steps=grad_accum_steps,
+                sync_grads=sync_grads,
+                gc_suspend_layers=gc_suspend_layers,
+                autocast_ctx=autocast_ctx,
             )
         cap_layer_inputs: list[tuple[tuple[Any, ...], dict[str, Any]] | None] = [None] * self.num_layers
         cap_pre_norm: list[torch.Tensor | None] = [None]
@@ -431,10 +580,21 @@ class UniversalOVGRPOEngine:
                 compute_lora=compute_lm_lora,
             )
 
-        # Apply or accumulate lm_head gradients immediately and free vocab-sized buffers before layer loop.
+        # Apply or accumulate lm_head gradients immediately (deferring tied lm_head/embed_tokens under zero_state
+        # so embed_mod reads the unmutated weight and receives one combined Philox SR step).
         lr_eff = float(lr_zero_state) / float(max(grad_accum_steps, 1))
+        tied_zero_state_w = (
+            self._zero_state
+            and self.embed_mod is not None
+            and getattr(self.embed_mod, "weight", None) is base_w
+            and bool(base_w.requires_grad)
+        )
+        deferred_tied_dw: torch.Tensor | None = None
         if d_w_lm is not None:
-            self._apply_or_accum_grad(base_w, d_w_lm, sync_grads=sync_grads, lr_zero=lr_eff)
+            if tied_zero_state_w:
+                deferred_tied_dw = d_w_lm.clone()
+            else:
+                self._apply_or_accum_grad(base_w, d_w_lm, sync_grads=sync_grads, lr_zero=lr_eff)
             del d_w_lm
         if d_b_lm is not None and base_b is not None:
             self._apply_or_accum_grad(base_b, d_b_lm, sync_grads=sync_grads, lr_zero=lr_eff)
@@ -563,7 +723,10 @@ class UniversalOVGRPOEngine:
 
         # 3c. Optional input embedding pullback (Full-FT when embed_tokens / embeddings is trainable).
         if first_li == 0 and self.embed_mod is not None and any(p.requires_grad for p in self.embed_mod.parameters()):
-            emb_hooks = self._arm_layer_zero_state_hooks(self.embed_mod, lr_zero=lr_eff, sync_grads=sync_grads)
+            skip_ids = {id(base_w)} if deferred_tied_dw is not None else None
+            emb_hooks = self._arm_layer_zero_state_hooks(
+                self.embed_mod, lr_zero=lr_eff, sync_grads=sync_grads, skip_param_ids=skip_ids
+            )
             if self.embed_norm is not None:
                 emb_hooks.extend(
                     self._arm_layer_zero_state_hooks(self.embed_norm, lr_zero=lr_eff, sync_grads=sync_grads)
@@ -577,6 +740,14 @@ class UniversalOVGRPOEngine:
             finally:
                 for hh in emb_hooks:
                     hh.remove()
+            if deferred_tied_dw is not None:
+                emb_g = base_w.grad
+                d_w_total = deferred_tied_dw.to(emb_g.dtype) + emb_g if emb_g is not None else deferred_tied_dw
+                base_w.grad = None
+                self._apply_or_accum_grad(base_w, d_w_total, sync_grads=sync_grads, lr_zero=lr_eff)
+                deferred_tied_dw = None
+        if deferred_tied_dw is not None:
+            self._apply_or_accum_grad(base_w, deferred_tied_dw, sync_grads=sync_grads, lr_zero=lr_eff)
 
         if self._zero_state:
             self._commit_dirty_tracking_step()
@@ -615,6 +786,456 @@ class UniversalOVGRPOEngine:
         }
 
     # --- internal ---
+
+    def _can_pack_varlen_rows(self, bsz: int) -> bool:
+        """Whether Regime A can flatten ``B > 1`` variable-length rows into 1 pad-free varlen sequence safely."""
+        if bsz <= 1:
+            return False
+        cfg = getattr(self.base_model, "config", None)
+        if cfg is None or attention_reads_row_positions(cfg):
+            return False
+        if self._accepted_backbone_params is not None and "position_ids" not in self._accepted_backbone_params:
+            return False
+        if find_unmarked_sequence_mixer(cfg) is not None or not packing_isolation_is_measured(cfg):
+            return False
+        attn_impl = effective_attn_implementation(cfg)
+        if has_live_attention_sinks(self.base_model) and attn_impl != "flash_attention_4":
+            return False
+        if is_document_isolating_attn_implementation(attn_impl):
+            return True
+        return attn_impl == "sdpa_flex_sliding" and not (
+            has_dense_packing_leak(cfg) and not is_flash_attn_implementation(attn_impl)
+        )
+
+    def _try_build_dense_row_spans(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        p_len: int,
+        active_c: int,
+        comp_bool_trim: torch.Tensor,
+    ) -> tuple[list[tuple[int, int]], torch.Tensor, int] | None:
+        """Trim each row to contiguous real tokens ``[lo, hi)`` for per-row ``attention_mask=None`` SDPA forward."""
+        bsz = int(input_ids.shape[0])
+        if self._accepted_backbone_params is not None and "position_ids" not in self._accepted_backbone_params:
+            return None
+        try:
+            spans, n_comps = _dense_row_spans(attention_mask, active_c)
+        except ValueError:
+            return None
+        if len(spans) != bsz or any((hi - lo) < 1 for lo, hi in spans):
+            return None
+        for b, ((lo, hi), n_c) in enumerate(zip(spans, n_comps, strict=True)):
+            if n_c > 0 and (hi != p_len + n_c or lo > p_len - 1):
+                return None
+            if int(comp_bool_trim[b].sum().item()) != n_c:
+                return None
+            if n_c > 0 and not bool(comp_bool_trim[b, :n_c].all().item()):
+                return None
+        total_real = sum(hi - lo for lo, hi in spans)
+        if total_real >= int(input_ids.numel()):
+            return None
+        active_indices: list[int] = []
+        cursor = 0
+        for (lo, hi), n_c in zip(spans, n_comps, strict=True):
+            if n_c > 0:
+                base_off = cursor + (p_len - 1 - lo)
+                active_indices.extend(range(base_off, base_off + n_c))
+            cursor += hi - lo
+        active_hidden_idx = torch.tensor(active_indices, device=input_ids.device, dtype=torch.long)
+        return spans, active_hidden_idx, total_real
+
+    def _maybe_build_packed_rows(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        p_len: int,
+        active_c: int,
+        comp_bool_trim: torch.Tensor,
+    ) -> tuple[PackedRows, torch.Tensor] | None:
+        """Flatten ``[B, P + C_eff]`` into pad-free ``(PackedRows, active_hidden_index)`` aligned 1:1 with ``nz``."""
+        bsz = int(input_ids.shape[0])
+        if not self._can_pack_varlen_rows(bsz):
+            return None
+        try:
+            spans, n_comps = _dense_row_spans(attention_mask, active_c)
+        except ValueError:
+            return None
+        if len(spans) != bsz or any((hi - lo) < 1 for lo, hi in spans):
+            return None
+        # Verify every active completion token aligns with contiguous [p_len, p_len + n_comp) per row.
+        for b, ((lo, hi), n_c) in enumerate(zip(spans, n_comps, strict=True)):
+            if n_c > 0 and (hi != p_len + n_c or lo > p_len - 1):
+                return None
+            if int(comp_bool_trim[b].sum().item()) != n_c:
+                return None
+            if n_c > 0 and not bool(comp_bool_trim[b, :n_c].all().item()):
+                return None
+        widths = [max(n_c, 1) for n_c in n_comps]
+        cfg = getattr(self.base_model, "config", None)
+        packed = build_packed_rows(input_ids, spans, widths, segment_markers_for(cfg))
+        if self._accepted_backbone_params is not None and any(
+            k not in self._accepted_backbone_params for k in packed.kwargs
+        ):
+            return None
+        keep_pos = [c < n_c for n_c, w in zip(n_comps, widths, strict=True) for c in range(w)]
+        keep_mask = torch.tensor(keep_pos, device=packed.hidden_index.device, dtype=torch.bool)
+        active_hidden_idx = packed.hidden_index[keep_mask]
+        return packed, active_hidden_idx
+
+    def _budget_gc_suspend_layers(self, total_tokens: int) -> int:
+        """Layer-budgeted GC suspension count, reserving unallocated Step-1 AdamW optimizer state + 8 GiB headroom."""
+        if not torch.cuda.is_available() or self.device.type != "cuda":
+            return 0
+        n_train_layers = max(1, self.num_layers - self._first_trainable_layer)
+        bytes_per_layer = int(total_tokens * (6 * self.hidden_size + 4 * self.intermediate_size) * 2 * 1.25)
+        if bytes_per_layer <= 0:
+            return n_train_layers
+        dev_idx = 0 if self.device.index is None else self.device.index
+        total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
+        used_mem = torch.cuda.memory_allocated(dev_idx)
+        opt_reserve = 0
+        if not self._zero_state and self._trainable_numel > 0:
+            est_opt_bytes = 12 * self._trainable_numel
+            if used_mem < self._param_bytes + (est_opt_bytes // 2):
+                opt_reserve = est_opt_bytes
+        avail_bytes = total_mem - used_mem - opt_reserve - _DIRECT_HEADROOM_RESERVE_BYTES
+        if avail_bytes <= 0:
+            return 0
+        return min(n_train_layers, int(avail_bytes // bytes_per_layer))
+
+    def _fits_direct_no_recompute(self, total_tokens: int) -> bool:
+        n_train_layers = max(1, self.num_layers - self._first_trainable_layer)
+        return self._budget_gc_suspend_layers(total_tokens) >= n_train_layers
+
+    def _run_direct_no_recompute(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        packed_bundle: tuple[PackedRows, torch.Tensor] | None,
+        dense_bundle: tuple[list[tuple[int, int]], torch.Tensor, int] | None,
+        p_len: int,
+        comp_width: int,
+        active_c: int,
+        comp_bool: torch.Tensor,
+        comp_ids_trim: torch.Tensor,
+        advantages: torch.Tensor,
+        sampling_per_token_logps: torch.Tensor | None,
+        old_per_token_logps: torch.Tensor | None,
+        ref_per_token_logps: torch.Tensor | None,
+        temperature: float,
+        beta: float,
+        epsilon: float,
+        epsilon_high: float | None,
+        loss_type: str,
+        pg_formulation: str,
+        offline_row_denom: torch.Tensor | None,
+        min_log_prob: float | None,
+        is_mode: str,
+        is_clip_min: float | None,
+        is_clip_max: float | None,
+        num_items_in_batch: torch.Tensor | float | None,
+        grad_accum_steps: int,
+        sync_grads: bool,
+        gc_suspend_layers: int,
+        autocast_ctx: Any,
+    ) -> dict[str, Any]:
+        """Regime A: autograd backbone (varlen-packed or dense-trimmed when supported) + single-pass/tiled head."""
+        bsz = input_ids.shape[0]
+        ctx_fn = autocast_ctx if callable(autocast_ctx) else contextlib.nullcontext
+        saved_gc = suspend_gradient_checkpointing(
+            self.layer_backbone,
+            max_layers=gc_suspend_layers,
+            layers=self.layers[self._first_trainable_layer :],
+        )
+        try:
+            with torch.enable_grad(), ctx_fn():
+                if dense_bundle is not None:
+                    dense_spans, active_hidden_idx, _ = dense_bundle
+                    row_hiddens: list[torch.Tensor] = []
+                    for b, (lo, hi) in enumerate(dense_spans):
+                        bump_forward_generation()
+                        row_pos = torch.arange(lo, hi, device=input_ids.device, dtype=torch.long).unsqueeze(0)
+                        row_out = self.backbone(
+                            input_ids=input_ids[b : b + 1, lo:hi],
+                            attention_mask=None,
+                            position_ids=row_pos,
+                            use_cache=False,
+                        )
+                        row_hiddens.append(
+                            row_out.last_hidden_state if hasattr(row_out, "last_hidden_state") else row_out[0]
+                        )
+                    last_hidden = torch.cat(row_hiddens, dim=1)
+                else:
+                    if packed_bundle is not None:
+                        packed_rows, active_hidden_idx = packed_bundle
+                        bb_ids = packed_rows.input_ids
+                        bb_kw: dict[str, Any] = {
+                            "input_ids": bb_ids,
+                            "attention_mask": None,
+                            "position_ids": packed_rows.position_ids,
+                            "use_cache": False,
+                            **packed_rows.kwargs,
+                        }
+                    else:
+                        active_hidden_idx = None
+                        bb_ids = input_ids
+                        bb_kw = {"input_ids": bb_ids, "attention_mask": attention_mask, "use_cache": False}
+                    if (
+                        self.embed_mod is not None
+                        and hasattr(self.embed_mod, "weight")
+                        and hasattr(self.embed_mod.weight, "full_tensor")
+                        and (
+                            self._accepted_backbone_params is None or "inputs_embeds" in self._accepted_backbone_params
+                        )
+                    ):
+                        emb_w = self.embed_mod.weight
+                        emb_mesh = emb_w.device_mesh
+                        emb_full = emb_w.full_tensor(grad_placements=(Partial(),) * emb_mesh.ndim)
+                        if emb_mesh.size() > 1:
+                            inv_m = 1.0 / float(emb_mesh.size())
+                            emb_full.register_hook(lambda g, s=inv_m: g * s)
+                        in_embeds = F.embedding(
+                            bb_ids, emb_full, padding_idx=getattr(self.embed_mod, "padding_idx", None)
+                        )
+                        if hasattr(self.embed_mod, "embed_scale"):
+                            in_embeds = in_embeds * self.embed_mod.embed_scale
+                        bb_kw = {k: v for k, v in bb_kw.items() if k != "input_ids"}
+                        bb_kw["inputs_embeds"] = in_embeds
+                    bump_forward_generation()
+                    backbone_out = self.backbone(**bb_kw)
+                    last_hidden = (
+                        backbone_out.last_hidden_state
+                        if hasattr(backbone_out, "last_hidden_state")
+                        else backbone_out[0]
+                    )
+        finally:
+            restore_gradient_checkpointing(saved_gc)
+
+        nz = comp_bool[:, :active_c].nonzero(as_tuple=False)
+        row_idx = nz[:, 0]
+        col_idx = nz[:, 1]
+        pred_t = (p_len - 1) + col_idx
+        target_ids = comp_ids_trim[row_idx, col_idx]
+
+        adv_tok = advantages.float()[row_idx] if advantages.dim() == 1 else advantages.float()[row_idx, col_idx]
+        samp_lp_tok = (
+            sampling_per_token_logps.float()[row_idx, col_idx] if sampling_per_token_logps is not None else None
+        )
+        old_lp_tok = old_per_token_logps.float()[row_idx, col_idx] if old_per_token_logps is not None else None
+        ref_lp_tok = ref_per_token_logps.float()[row_idx, col_idx] if ref_per_token_logps is not None else None
+        seq_comp_lens = comp_bool.float().sum(dim=1)
+
+        base_w, base_b, lm_lora = extract_linear_and_lora(self.lm_head)
+        inv_temp = 1.0 / max(float(temperature), 1e-6)
+        m_comp = int(target_ids.shape[0])
+        vocab_size = int(base_w.shape[0])
+        use_single_pass_head = (
+            (m_comp * vocab_size * 2) <= _SINGLE_PASS_LOGITS_MAX_BYTES
+            and self.head_transform == IDENTITY_HEAD_TRANSFORM
+            and lm_lora is None
+            and not hasattr(base_w, "full_tensor")
+        )
+        world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+
+        if use_single_pass_head:
+            with torch.enable_grad(), ctx_fn():
+                h_pred_grad = (
+                    last_hidden[0, active_hidden_idx]
+                    if active_hidden_idx is not None
+                    else last_hidden[row_idx, pred_t]
+                )
+                logits_active = F.linear(h_pred_grad, base_w, base_b)
+                if temperature != 1.0:
+                    logits_active = logits_active * inv_temp
+                cur_lp_grad = selective_log_softmax(logits_active.unsqueeze(0), target_ids.unsqueeze(0)).squeeze(0)
+            with torch.no_grad():
+                cur_lp_tok = cur_lp_grad.detach().float()
+                loss_scalar, coeff_tok, w_is_tok, w_is_seq = _compute_grpo_loss_and_coeff(
+                    cur_lp_tok=cur_lp_tok,
+                    adv_tok=adv_tok,
+                    row_idx=row_idx,
+                    seq_comp_lens=seq_comp_lens,
+                    bsz=bsz,
+                    samp_lp_tok=samp_lp_tok,
+                    old_lp_tok=old_lp_tok,
+                    ref_lp_tok=ref_lp_tok,
+                    beta=beta,
+                    epsilon=epsilon,
+                    epsilon_high=epsilon_high,
+                    loss_type=loss_type,
+                    pg_formulation=pg_formulation,
+                    offline_row_denom=offline_row_denom,
+                    min_log_prob=min_log_prob,
+                    is_mode=is_mode,
+                    is_clip_min=is_clip_min,
+                    is_clip_max=is_clip_max,
+                    num_items_in_batch=num_items_in_batch,
+                )
+                grad_coeff_tok = coeff_tok / float(max(grad_accum_steps, 1))
+                local_has_signal = int(bool(grad_coeff_tok.any()))
+
+            if world_size > 1 and sync_grads:
+                sig_dev = self.device if dist.get_backend() == "nccl" else torch.device("cpu")
+                sig_t = torch.tensor([local_has_signal], device=sig_dev, dtype=torch.int32)
+                dist.all_reduce(sig_t, op=dist.ReduceOp.MAX)
+                has_grad_signal = bool(sig_t.item())
+            else:
+                has_grad_signal = bool(local_has_signal)
+
+            if not has_grad_signal:
+                if self._has_dtensor:
+                    cur_lp_grad.backward(torch.zeros_like(cur_lp_grad))
+                else:
+                    del logits_active, cur_lp_grad, h_pred_grad, last_hidden
+                    with torch.inference_mode(False):
+                        for p in self.model.parameters():
+                            if p.requires_grad and p.grad is None:
+                                p.grad = torch.zeros_like(p)
+            else:
+                cur_lp_grad.backward(grad_coeff_tok.to(cur_lp_grad.dtype))
+                del logits_active, cur_lp_grad, h_pred_grad, last_hidden
+                if sync_grads and not self._ep_sweep_reduces_world and world_size > 1:
+                    ws = float(world_size)
+                    for p in self.model.parameters():
+                        if not (p.requires_grad and p.grad is not None and not hasattr(p, "to_local")):
+                            continue
+                        pid = id(p)
+                        if pid in self._ep_sharded_params or pid in self._ep_dp_hooked_params:
+                            continue
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                        p.grad.div_(ws)
+        else:
+            h_pred = (
+                last_hidden.detach()[0, active_hidden_idx]
+                if active_hidden_idx is not None
+                else last_hidden.detach()[row_idx, pred_t]
+            )
+            with torch.inference_mode():
+                cur_lp_tok, lse_vocab = _tiled_head_logprobs(
+                    h_pred=h_pred,
+                    w_base=base_w,
+                    b_base=base_b,
+                    lora=lm_lora,
+                    head_transform=self.head_transform,
+                    target_ids=target_ids,
+                    inv_temp=inv_temp,
+                    vocab_tile=self.vocab_tile,
+                )
+                loss_scalar, coeff_tok, w_is_tok, w_is_seq = _compute_grpo_loss_and_coeff(
+                    cur_lp_tok=cur_lp_tok,
+                    adv_tok=adv_tok,
+                    row_idx=row_idx,
+                    seq_comp_lens=seq_comp_lens,
+                    bsz=bsz,
+                    samp_lp_tok=samp_lp_tok,
+                    old_lp_tok=old_lp_tok,
+                    ref_lp_tok=ref_lp_tok,
+                    beta=beta,
+                    epsilon=epsilon,
+                    epsilon_high=epsilon_high,
+                    loss_type=loss_type,
+                    pg_formulation=pg_formulation,
+                    offline_row_denom=offline_row_denom,
+                    min_log_prob=min_log_prob,
+                    is_mode=is_mode,
+                    is_clip_min=is_clip_min,
+                    is_clip_max=is_clip_max,
+                    num_items_in_batch=num_items_in_batch,
+                )
+                grad_coeff_tok = coeff_tok / float(max(grad_accum_steps, 1))
+                local_has_signal = int(bool(grad_coeff_tok.any()))
+
+            if world_size > 1 and sync_grads:
+                sig_dev = self.device if dist.get_backend() == "nccl" else torch.device("cpu")
+                sig_t = torch.tensor([local_has_signal], device=sig_dev, dtype=torch.int32)
+                dist.all_reduce(sig_t, op=dist.ReduceOp.MAX)
+                has_grad_signal = bool(sig_t.item())
+            else:
+                has_grad_signal = bool(local_has_signal)
+
+            if not has_grad_signal:
+                if self._has_dtensor:
+                    last_hidden.backward(torch.zeros_like(last_hidden))
+                    for p in (base_w, base_b, *(lm_lora[:2] if lm_lora is not None else ())):
+                        if p is not None and p.requires_grad and hasattr(p, "full_tensor"):
+                            self._apply_or_accum_grad(
+                                p, torch.zeros_like(get_raw_tensor_data(p)), sync_grads=sync_grads, lr_zero=0.0
+                            )
+                else:
+                    del last_hidden
+                    with torch.inference_mode(False):
+                        for p in self.model.parameters():
+                            if p.requires_grad and p.grad is None:
+                                p.grad = torch.zeros_like(p)
+            else:
+                with torch.inference_mode():
+                    compute_lm_w = bool(base_w.requires_grad)
+                    compute_lm_b = bool(base_b is not None and base_b.requires_grad)
+                    compute_lm_lora = bool(
+                        lm_lora is not None and (lm_lora[0].requires_grad or lm_lora[1].requires_grad)
+                    )
+                    d_h_pred, d_w_lm, d_b_lm, d_la_lm, d_lb_lm = _tiled_head_pullback(
+                        h_pred=h_pred,
+                        w_base=base_w,
+                        b_base=base_b,
+                        lora=lm_lora,
+                        head_transform=self.head_transform,
+                        target_ids=target_ids,
+                        lse_vocab=lse_vocab,
+                        grad_coeff_tok=grad_coeff_tok,
+                        inv_temp=inv_temp,
+                        vocab_tile=self.vocab_tile,
+                        compute_dw=compute_lm_w,
+                        compute_db=compute_lm_b,
+                        compute_lora=compute_lm_lora,
+                    )
+
+                if d_w_lm is not None:
+                    self._apply_or_accum_grad(base_w, d_w_lm, sync_grads=sync_grads, lr_zero=0.0)
+                    del d_w_lm
+                if d_b_lm is not None and base_b is not None:
+                    self._apply_or_accum_grad(base_b, d_b_lm, sync_grads=sync_grads, lr_zero=0.0)
+                    del d_b_lm
+                if lm_lora is not None and d_la_lm is not None and d_lb_lm is not None:
+                    self._apply_or_accum_grad(lm_lora[0], d_la_lm, sync_grads=sync_grads, lr_zero=0.0)
+                    self._apply_or_accum_grad(lm_lora[1], d_lb_lm, sync_grads=sync_grads, lr_zero=0.0)
+                    del d_la_lm, d_lb_lm
+
+                d_h = torch.zeros_like(last_hidden)
+                if active_hidden_idx is not None:
+                    d_h[0, active_hidden_idx] = d_h_pred.to(last_hidden.dtype)
+                else:
+                    d_h[row_idx, pred_t] = d_h_pred.to(last_hidden.dtype)
+                del d_h_pred, h_pred
+                last_hidden.backward(d_h)
+                del last_hidden, d_h
+
+                if sync_grads and not self._ep_sweep_reduces_world and world_size > 1:
+                    ws = float(world_size)
+                    for p in self.model.parameters():
+                        if not (p.requires_grad and p.grad is not None and not hasattr(p, "to_local")):
+                            continue
+                        pid = id(p)
+                        if pid in self._ep_sharded_params or pid in self._ep_dp_hooked_params:
+                            continue
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                        p.grad.div_(ws)
+
+        logps_2d = torch.zeros((bsz, comp_width), device=self.device, dtype=torch.float32)
+        ratio_2d = torch.ones((bsz, comp_width), device=self.device, dtype=torch.float32)
+        logps_2d[row_idx, col_idx] = cur_lp_tok.clone()
+        ratio_2d[row_idx, col_idx] = w_is_tok.clone()
+        ratio_seq_2d = w_is_seq.clone().unsqueeze(1)
+        return {
+            "loss": loss_scalar.clone().detach(),
+            "logps_2d": logps_2d,
+            "ratio_2d": ratio_2d,
+            "ratio_seq_2d": ratio_seq_2d,
+        }
 
     def _begin_dirty_tracking_step(self) -> None:
         if self._dirty_slots is None:
@@ -699,7 +1320,16 @@ class UniversalOVGRPOEngine:
                 param.data.add_((-lr_zero / rms) * g_f.to(param.data.dtype))
             param.grad = None
         else:
+            del sync_grads
             g_cast = g.to(dtype=param.dtype)
+            if hasattr(param, "full_tensor"):
+                mesh = param.device_mesh
+                mesh_size = int(mesh.size())
+                g_dt = g_cast / float(mesh_size) if mesh_size > 1 else g_cast
+                with torch.enable_grad():
+                    p_full = param.full_tensor(grad_placements=(Partial(),) * mesh.ndim)
+                    p_full.backward(g_dt)
+                return
             if param.grad is None:
                 param.grad = g_cast
             else:
@@ -711,6 +1341,7 @@ class UniversalOVGRPOEngine:
         *,
         lr_zero: float,
         sync_grads: bool,
+        skip_param_ids: set[int] | None = None,
     ) -> list[Any]:
         """Attach immediate post-accumulate Philox SR hooks on trainable params of ``module`` when in zero-state mode."""
         if not self._zero_state:
@@ -721,6 +1352,8 @@ class UniversalOVGRPOEngine:
         step_id = self._step_counter
         for p_idx, param in enumerate(module.parameters()):
             if not param.requires_grad or hasattr(param, "to_local"):
+                continue
+            if skip_param_ids is not None and id(param) in skip_param_ids:
                 continue
             ep_info = self._ep_sharded_params.get(id(param))
             det_idx = self._param_index_map.get(id(param), p_idx)
@@ -776,9 +1409,26 @@ class ZeroStateHookHandle:
         self._handle.remove()
 
 
-def suspend_gradient_checkpointing(module: nn.Module) -> list[nn.Module]:
-    """Temporarily disable intra-layer ``gradient_checkpointing`` flags since Stage 3 already isolates 1 layer."""
+def suspend_gradient_checkpointing(
+    module: nn.Module,
+    *,
+    max_layers: int | None = None,
+    layers: Any = None,
+) -> list[nn.Module]:
+    """Temporarily disable intra-layer ``gradient_checkpointing`` flags (all layers, or top ``max_layers``)."""
     toggled: list[nn.Module] = []
+    if max_layers is not None:
+        if max_layers <= 0:
+            return toggled
+        layer_list = list(layers) if layers is not None else []
+        if layer_list and max_layers < len(layer_list):
+            for layer_mod in reversed(layer_list):
+                if len(toggled) >= max_layers:
+                    break
+                if getattr(layer_mod, "gradient_checkpointing", False) is True:
+                    layer_mod.gradient_checkpointing = False  # type: ignore[assignment]
+                    toggled.append(layer_mod)
+            return toggled
     for sub in module.modules():
         if getattr(sub, "gradient_checkpointing", False) is True:
             sub.gradient_checkpointing = False  # type: ignore[assignment]
@@ -836,7 +1486,10 @@ def resolve_regular_tensors(obj: Any, memo: dict[int, torch.Tensor]) -> Any:
 
 
 def get_raw_tensor_data(t: torch.Tensor) -> torch.Tensor:
-    return t.detach().full_tensor() if hasattr(t, "full_tensor") else t.data
+    if hasattr(t, "full_tensor"):
+        with torch.inference_mode(False), torch.no_grad():
+            return t.detach().full_tensor()
+    return t.data
 
 
 def _tiled_head_logprobs(
@@ -866,8 +1519,10 @@ def _tiled_head_logprobs(
     if lora is not None:
         la, lb, sc = lora
         lora_scale = float(sc)
-        h_lora_a = F.linear(h_scaled.to(la.dtype), la.data)  # [M, R]
-        lora_b_data = lb.data[:vocab_n]
+        la_raw = get_raw_tensor_data(la)
+        lb_raw = get_raw_tensor_data(lb)
+        h_lora_a = F.linear(h_scaled.to(la_raw.dtype), la_raw)  # [M, R]
+        lora_b_data = lb_raw[:vocab_n]
 
     max_val = torch.full((m_comp,), float("-inf"), device=device, dtype=torch.float32)
     sum_exp = torch.zeros((m_comp,), device=device, dtype=torch.float32)
@@ -930,19 +1585,23 @@ def _tiled_head_pullback(
     vocab_n = int(w_kept.shape[0])
 
     h_lora_a: torch.Tensor | None = None
+    lora_a_raw: torch.Tensor | None = None
+    lora_b_raw: torch.Tensor | None = None
     lora_b_data: torch.Tensor | None = None
     lora_scale = 0.0
     if lora is not None:
         la, lb, sc = lora
         lora_scale = float(sc)
-        h_lora_a = F.linear(h_scaled.to(la.dtype), la.data)  # [M, R]
-        lora_b_data = lb.data[:vocab_n]
+        lora_a_raw = get_raw_tensor_data(la)
+        lora_b_raw = get_raw_tensor_data(lb)
+        h_lora_a = F.linear(h_scaled.to(lora_a_raw.dtype), lora_a_raw)  # [M, R]
+        lora_b_data = lora_b_raw[:vocab_n]
 
     d_h_scaled = torch.zeros((m_comp, hidden_d), device=device, dtype=torch.float32)
-    d_w_lm = torch.zeros_like(w_base.data) if compute_dw else None
-    d_b_lm = torch.zeros_like(b_base.data) if (compute_db and b_base is not None) else None
-    d_la_lm = torch.zeros_like(lora[0].data, dtype=torch.float32) if (compute_lora and lora is not None) else None
-    d_lb_lm = torch.zeros_like(lora[1].data, dtype=torch.float32) if (compute_lora and lora is not None) else None
+    d_w_lm = torch.zeros_like(w_raw) if compute_dw else None
+    d_b_lm = torch.zeros_like(b_raw) if (compute_db and b_raw is not None) else None
+    d_la_lm = torch.zeros_like(lora_a_raw, dtype=torch.float32) if (compute_lora and lora_a_raw is not None) else None
+    d_lb_lm = torch.zeros_like(lora_b_raw, dtype=torch.float32) if (compute_lora and lora_b_raw is not None) else None
 
     for v0 in range(0, vocab_n, vocab_tile):
         v1 = min(v0 + vocab_tile, vocab_n)
@@ -980,9 +1639,9 @@ def _tiled_head_pullback(
         d_z_cast = d_z.to(w_t.dtype)  # [M, tile]
         d_h_scaled.add_((d_z_cast @ w_t).float())
 
-        if lora_b_data is not None and lora is not None:
+        if lora_b_data is not None and lora_a_raw is not None:
             d_ha_tile = (d_z_cast @ lora_b_data[v0:v1].to(d_z_cast.dtype)).float()  # [M, R]
-            d_h_scaled.add_((d_ha_tile @ lora[0].data.float()), alpha=lora_scale)
+            d_h_scaled.add_((d_ha_tile @ lora_a_raw.float()), alpha=lora_scale)
             if d_la_lm is not None:
                 d_la_lm.add_(d_ha_tile.T @ h_scaled.float(), alpha=lora_scale)
             if d_lb_lm is not None and h_lora_a is not None:
@@ -1135,3 +1794,43 @@ def _compute_grpo_loss_and_coeff(
         loss_scalar = per_tok_obj.sum() / denom
 
     return loss_scalar, coeff_tok, w_is_tok, w_is_seq
+
+
+def _dense_row_spans(
+    attention_mask: torch.Tensor, completion_width: int = 0
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Real-token span ``[lo, hi)`` per row and count in the last ``completion_width`` cols (1 D2H sync)."""
+    real = attention_mask.detach().bool()
+    width = real.size(1)
+    columns = torch.arange(width, device=real.device)
+    lo = torch.where(real, columns, width).amin(dim=1)
+    hi = torch.where(real, columns + 1, 0).amax(dim=1)
+    malformed = real.sum(dim=1) != (hi - lo)
+    completion = real[:, -completion_width:].sum(dim=1) if completion_width > 0 else torch.zeros_like(lo)
+    thin = (hi - lo) < 2
+    widen_left = thin & (lo > 0)
+    table = torch.stack(
+        [
+            torch.where(widen_left, lo - 1, lo),
+            torch.where(thin & ~widen_left, hi + 1, hi),
+            completion,
+            malformed.long(),
+        ],
+        dim=1,
+    ).cpu()
+    if bool(table[:, 3].any()):
+        raise ValueError("Non-contiguous or empty attention_mask row cannot be varlen-packed.")
+    spans = [(int(r[0]), int(r[1])) for r in table[:, :2].tolist()]
+    n_comps = [int(c) for c in table[:, 2].tolist()]
+    return spans, n_comps
+
+
+def _resolve_accepted_kwargs(fn: Any) -> frozenset[str] | None:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            return None
+    return frozenset(sig.parameters.keys())

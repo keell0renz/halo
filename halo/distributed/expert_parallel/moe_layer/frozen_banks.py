@@ -10,12 +10,14 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
+from halo.env import moe_local_permute_enabled
 from halo.kernels.lowp.frozen_bank import (
     FrozenExpertBank,
     build_frozen_banks,
     frozen_bank_grouped_mm,
     frozen_bank_linear_single,
 )
+from halo.models.moe.expert_order import permute_router_and_banks
 from halo.models.moe.family_specs import MoEFamilySpec
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's global scale.
@@ -81,6 +83,31 @@ class EPFrozenBankMixin:
         banks = build_frozen_banks(
             experts, slots, self.expert_start, self.expert_end, already_sharded=weights_already_sharded
         )
+        if moe_local_permute_enabled():
+            router = self._live_router_module() if hasattr(self, "_live_router_module") else None
+            r_weight = getattr(router, "weight", None) if router is not None else None
+            if (
+                router is not None
+                and isinstance(r_weight, torch.Tensor)
+                and not r_weight.is_meta
+                and r_weight.dim() == 2
+                and r_weight.shape[0] == self.num_experts
+                and not any(b.data.is_meta for b in banks.values())
+            ):
+                n_group = int(getattr(self, "n_group", 1) or 1)
+                bias_target = self._native_balancing_target() if hasattr(self, "_native_balancing_target") else None
+                bias_owner, bias_attr = bias_target if bias_target is not None else (router, "e_score_correction_bias")
+                banks, local_perm = permute_router_and_banks(
+                    router,
+                    banks,
+                    expert_start=self.expert_start,
+                    expert_end=self.expert_end,
+                    experts_per_rank=self.experts_per_rank,
+                    n_group=n_group,
+                    bias_owner=bias_owner,
+                    bias_attr=bias_attr,
+                )
+                self.register_buffer("_local_expert_perm", local_perm, persistent=False)
         self._frozen_formats = {name: bank.quant_format for name, bank in banks.items()}
         self._frozen_bank_grad_callbacks: dict[str, Callable[[torch.Tensor], None]] = {}
         for name, bank in banks.items():

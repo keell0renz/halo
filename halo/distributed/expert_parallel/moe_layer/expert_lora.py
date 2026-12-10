@@ -15,6 +15,7 @@ from halo.checkpoint.adapters import adapter_layout_mismatch, expert_lora_checkp
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.grouped_mm import GROUPED_MM_STRIDE_ALIGNMENT_BYTES
 from halo.models.moe.expert_lora_spec import EXPERT_LORA_SUFFIXES
+from halo.models.moe.expert_order import inverse_expert_order
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.dtensor import copy_full_tensor, materialize_dtensor
@@ -116,8 +117,12 @@ class EPExpertLoraMixin:
         ``experts.<attr>.lora_{A,B}``; ``{}`` without adapters or ``retain``. Never ETP-sharded, since
         ``ParallelismConfig`` rejects expert LoRA under expert TP."""
         state: dict[str, torch.Tensor] = {}
+        local_perm = getattr(self, "_local_expert_perm", None)
+        inv_perm = inverse_expert_order(local_perm) if isinstance(local_perm, torch.Tensor) else None
         for name, key in self._expert_lora_slots():
             adapter = materialize_dtensor(getattr(self, name).data)
+            if inv_perm is not None:
+                adapter = adapter.index_select(0, inv_perm.to(adapter.device))
             adapter = all_gather_cat(adapter, 0, self.ep_config.dispatch_ep_group, self.ep_config.ep_size)
             if retain:
                 state[key] = adapter.contiguous().cpu()
@@ -135,8 +140,12 @@ class EPExpertLoraMixin:
     def load_expert_lora_state_dict(self, layer_state: dict) -> None:
         """Load :meth:`gather_expert_lora_state_dict`'s output into the live adapters, slicing this rank's experts.
         COLLECTIVE where the adapters are FSDP2 DTensors (ep1 with ``fsdp_shard_ep1_experts``)."""
+        local_perm = getattr(self, "_local_expert_perm", None)
         for name, key in self._expert_lora_slots():
-            copy_full_tensor(getattr(self, name), layer_state[key][self.expert_start : self.expert_end])
+            local_slice = layer_state[key][self.expert_start : self.expert_end]
+            if isinstance(local_perm, torch.Tensor):
+                local_slice = local_slice.index_select(0, local_perm.to(local_slice.device))
+            copy_full_tensor(getattr(self, name), local_slice)
 
 
 def expert_lora_layers(model: nn.Module) -> list[tuple[str, EPExpertLoraMixin]]:

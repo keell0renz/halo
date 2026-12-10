@@ -466,6 +466,11 @@ def finalize_arrow_token_chunk(
     if lib is None:
         return None
 
+    if not (pa.types.is_list(raw_list_array.type) or pa.types.is_large_list(raw_list_array.type)):
+        return None
+    if raw_list_array.null_count > 0 or raw_list_array.values.null_count > 0:
+        return None
+
     # Slice-safe offset extraction: slice offsets start at raw_list_array.offset into buffers()[1].
     offsets_arr = raw_list_array.offsets
     offsets_np = offsets_arr.to_numpy(zero_copy_only=False)
@@ -476,7 +481,10 @@ def finalize_arrow_token_chunk(
     offsets_np = np.ascontiguousarray(offsets_np)
 
     # raw_list_array.values holds the full child array starting at index 0 (which offsets_np indexes into directly).
-    vals_np = np.ascontiguousarray(raw_list_array.values.to_numpy(zero_copy_only=False))
+    vals_np = raw_list_array.values.to_numpy(zero_copy_only=False)
+    if vals_np.dtype not in (np.int32, np.uint32):
+        vals_np = vals_np.astype(np.int32)
+    vals_np = np.ascontiguousarray(vals_np)
 
     out_rows = ctypes.c_int64(0)
     out_tokens = ctypes.c_int64(0)
@@ -631,26 +639,91 @@ def pack_bfd_table_fast(
     return pa.Table.from_arrays(arrays, names=names)
 
 
+def clear_backend_truncation_and_padding(backend: Any) -> None:
+    """Reset stale Rust ``tokenizers`` truncation/padding state before direct ``backend.encode_batch_fast`` calls."""
+    if hasattr(backend, "no_truncation"):
+        backend.no_truncation()
+    if hasattr(backend, "no_padding"):
+        backend.no_padding()
+
+
 def find_verified_gigatoken(
     tokenizer: Any,
     backend: Any,
     sample_texts: list[str],
-) -> tuple[Any, Any] | None:
-    """Return ``(gigatoken.Tokenizer, awkward_module)`` when installed and bit-identical on probes and sample rows."""
+    *,
+    cap: int | None = None,
+    eos_id: int | None = None,
+    truncate: bool = False,
+    add_eos: bool = False,
+) -> tuple[Any, Any, bool] | None:
+    """Return ``(gigatoken.Tokenizer, awkward_module, accepts_ak_array)`` when bit-identical end-to-end on probes."""
     if gigatoken is None or ak is None:
         return None
+    probes = [p for p in sample_texts[:32] if isinstance(p, str) and p]
+    if not probes:
+        return None
     try:
-        resolve_tokenizer_backend(tokenizer, "gigatoken")
+        try:
+            resolve_tokenizer_backend(tokenizer, "gigatoken")
+        finally:
+            # resolve_tokenizer_backend probes truncation at max_length=4, leaving the Rust backend truncated.
+            clear_backend_truncation_and_padding(backend)
+            tok_backend = getattr(tokenizer, "backend_tokenizer", None)
+            if tok_backend is not None and tok_backend is not backend:
+                clear_backend_truncation_and_padding(tok_backend)
         gtok = gigatoken.Tokenizer(tokenizer)
-        probes = [p for p in sample_texts[:32] if isinstance(p, str) and p]
-        if probes:
-            expected = [enc.ids for enc in backend.encode_batch_fast(probes, add_special_tokens=False)]
-            actual = gtok.encode_batch(probes, parallel=False).tolist()
-            if expected != actual:
-                return None
-        return gtok, ak
+        expected = [enc.ids for enc in backend.encode_batch_fast(probes, add_special_tokens=False)]
+        probe_cap = (1 << 20) if cap is None else cap
+        expected_fin: list[list[int]] = []
+        for ids in expected:
+            row = ids[:probe_cap] if (truncate and len(ids) > probe_cap) else list(ids)
+            if add_eos and eos_id is not None:
+                row.append(eos_id)
+            if row:
+                expected_fin.append(row)
     except Exception:
         return None
+
+    def _verify_ak_output(ak_out: Any) -> bool:
+        pa_raw = ak.to_arrow(ak_out, list_to32=False, extensionarray=False)
+        if isinstance(pa_raw, pa.ChunkedArray):
+            pa_raw = pa_raw.combine_chunks()
+        if pa_raw.to_pylist() != expected:
+            return False
+        if expected_fin and get_fast_prep_lib() is not None:
+            tbl = finalize_arrow_token_chunk(
+                pa_raw,
+                cap=probe_cap,
+                eos_id=eos_id if cap is not None else None,
+                truncate=truncate if cap is not None else False,
+                add_eos=add_eos if cap is not None else False,
+            )
+            if tbl is None or tbl.column("input_ids").to_pylist() != expected_fin:
+                return False
+        return True
+
+    ak_ok = True
+    for pa_type in (pa.string(), pa.large_string()):
+        try:
+            ak_probe = ak.drop_none(ak.from_arrow(pa.array(probes, type=pa_type)))
+            ak_out = gtok.encode_batch(ak_probe, parallel=False)
+            if not _verify_ak_output(ak_out):
+                ak_ok = False
+                break
+        except Exception:
+            ak_ok = False
+            break
+    if ak_ok:
+        return gtok, ak, True
+
+    try:
+        list_out = gtok.encode_batch(probes, parallel=False)
+        if _verify_ak_output(list_out):
+            return gtok, ak, False
+    except Exception:
+        return None
+    return None
 
 
 # --- internal ---

@@ -67,7 +67,7 @@ if HAS_TRITON:
         score = tl.where(run >= MIN_MATCH, run.to(tl.int64) * max_len + p.to(tl.int64), -1)
         tl.store(part_ptr + b * n_blocks + blk, tl.max(score, axis=0))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["K", "max_len", "n_blocks"])
     def _prompt_lookup_merge_kernel(
         hist_ptr,
         seq_lens_ptr,
@@ -78,7 +78,7 @@ if HAS_TRITON:
         draft_stride,
         max_len,
         n_blocks,
-        K: tl.constexpr,
+        K,
         K_P2: tl.constexpr,
         NB_P2: tl.constexpr,
     ):
@@ -146,7 +146,7 @@ def prompt_lookup_draft_batch(
             max_len,
             n_blocks,
             K=num_draft,
-            K_P2=triton.next_power_of_2(num_draft),
+            K_P2=triton.next_power_of_2(max(num_draft, 16)),
             NB_P2=triton.next_power_of_2(n_blocks),
         )
         return draft, fired_i32.bool()
@@ -154,13 +154,16 @@ def prompt_lookup_draft_batch(
     return _prompt_lookup_cpu(history_ids, seq_lens, num_draft=num_draft, min_match=min_match, max_match=max_match)
 
 
-def warm_prompt_lookup(device: torch.device, num_draft: int = 4) -> None:
-    """Pre-compile prompt-lookup Triton kernels at load time so decode never JITs under DeepEP."""
+def warm_prompt_lookup(device: torch.device, num_draft: int = 16) -> None:
+    """Pre-compile prompt-lookup Triton kernels at load time across adaptive K (1..16) and sequence-block counts so
+    decode never JITs under DeepEP."""
     if not (HAS_TRITON and device.type == "cuda"):
         return
-    hist = torch.zeros((2, 64), device=device, dtype=torch.int64)
-    lens = torch.tensor([16, 16], device=device, dtype=torch.int64)
-    prompt_lookup_draft_batch(hist, lens, num_draft=num_draft)
+    k_warm = max(int(num_draft), 16)
+    for max_len in (64, 1024, 4096, 16384):
+        hist = torch.zeros((2, max_len), device=device, dtype=torch.int64)
+        lens = torch.tensor([min(16, max_len), min(16, max_len)], device=device, dtype=torch.int64)
+        prompt_lookup_draft_batch(hist, lens, num_draft=k_warm)
 
 
 # --- internal ---
