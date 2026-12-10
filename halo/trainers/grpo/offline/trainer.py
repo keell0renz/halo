@@ -235,7 +235,7 @@ class OfflineGRPOTrainer(
     def create_optimizer(self):
         """Skip AdamWBF16 state allocation when 100% Full-FT zero-state Philox SR owns parameter updates."""
         unwrapped = self.accelerator.unwrap_model(self.model)
-        if should_enable_zero_state_sr(unwrapped):
+        if not any(hasattr(p, "to_local") for p in unwrapped.parameters()) and should_enable_zero_state_sr(unwrapped):
             unwrapped._halo_zero_state_fullft = True  # type: ignore[attr-defined]
             if getattr(self.args, "gradient_checkpointing", False):
                 self.args.gradient_checkpointing_kwargs = {
@@ -364,7 +364,7 @@ class OfflineGRPOTrainer(
         if self._pp_runner is not None:
             return False
         pc = self.parallelism_config
-        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode or pc.has_ep_group:
+        if pc.is_tp_mode or pc.is_cp_mode or pc.is_pp_mode:
             return False
         if self.beta != 0.0 and REF_PER_TOKEN_LOGPS_COLUMN not in inputs:
             return False
@@ -382,8 +382,6 @@ class OfflineGRPOTrainer(
         ):
             return False
         unwrapped = self.accelerator.unwrap_model(model)
-        if any(hasattr(p, "to_local") for p in unwrapped.parameters()):
-            return False
         return (
             hidden_state_backbone(unwrapped) is not None
             and backbone_with_layers(unwrapped) is not None
@@ -408,6 +406,7 @@ class OfflineGRPOTrainer(
             else:
                 row_denom = group_sizes * divisor
             live_min_lp = self._live_min_log_prob
+            grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
             ov_out = self._universal_ov_grpo.run_microbatch(
                 prompt_ids=inputs["prompt_input_ids"],
                 prompt_mask=inputs["prompt_attention_mask"],
@@ -421,10 +420,11 @@ class OfflineGRPOTrainer(
                 pg_formulation=str(self.args.policy_gradient_formulation),
                 offline_row_denom=row_denom,
                 min_log_prob=live_min_lp,
-                grad_accum_steps=int(getattr(self.args, "gradient_accumulation_steps", 1)),
+                grad_accum_steps=grad_accum,
                 sync_grads=bool(self.accelerator.sync_gradients),
                 lr_zero_state=lr_zero,
                 autocast_ctx=lambda: peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
+                finish_fsdp2=False,
             )
             with torch.no_grad():
                 _, sample_values = self._token_objective(
@@ -434,7 +434,7 @@ class OfflineGRPOTrainer(
                     live_min_lp,
                 )
                 self._record_sign_metrics(sample_values, inputs["advantage"], comp_mask)
-            return ov_out["loss"]
+            return ov_out["loss"] / float(grad_accum)
 
         if self._zero_state_sr is None:
             unwrapped = self.accelerator.unwrap_model(model)
