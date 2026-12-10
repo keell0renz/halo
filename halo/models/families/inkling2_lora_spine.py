@@ -184,7 +184,8 @@ class _VisitRecord:
     pass_idx: int  # -1 for pre/post loop, 0..num_passes-1 for loop passes
     loop_i: int  # -1 for pre/post loop, 0..num_loop_layers-1 for loop passes
     h_in: torch.Tensor  # [B, L, D]
-    block_refs: tuple[torch.Tensor, ...]  # shared boundary [B, L, D] slices
+    b_in: torch.Tensor  # zero-copy view [B, L, K_in, D] of pass boundary buffer
+    b_mlp: torch.Tensor  # zero-copy view [B, L, K_mlp, D] of pass boundary buffer
     h_post_attn: torch.Tensor | None  # [B, L, D] (saved for Tier >= 0.5)
     attn_out: torch.Tensor | None  # [B, L, Hq, Dh] (saved for Tier >= 0.5)
     lse: torch.Tensor | None  # [B, Hq, L] float32 (saved for Tier >= 0.5)
@@ -230,12 +231,6 @@ def _vram_reserves(device: torch.device) -> tuple[int, int, int]:
     tier1 = min(9 * (1024**3), int(0.10 * total))
     attn = min(6 * (1024**3), int(0.07 * total))
     return tier2, tier1, attn
-
-
-def _stack_blocks(refs: tuple[torch.Tensor, ...], template: torch.Tensor) -> torch.Tensor:
-    if not refs:
-        return template.new_zeros(*template.shape[:-1], 0, template.shape[-1])
-    return torch.stack(refs, dim=-2)
 
 
 def _is_full_layer(layer: nn.Module) -> bool:
@@ -412,7 +407,8 @@ def _forward_visit(
     pass_idx: int,
     loop_i: int,
     h_in: torch.Tensor,  # [B, L, D]
-    block_refs: tuple[torch.Tensor, ...],
+    b_in: torch.Tensor,  # [B, L, K_in, D] zero-copy view
+    b_mlp: torch.Tensor,  # [B, L, K_mlp, D] zero-copy view
     prev_b: torch.Tensor | None,
     prev_h: torch.Tensor | None,
     position_ids: torch.Tensor,
@@ -428,7 +424,6 @@ def _forward_visit(
 ) -> tuple[torch.Tensor, _VisitRecord]:
     dtype = h_in.dtype
     bsz, seq_len, hidden = h_in.shape
-    b_in = _stack_blocks(block_refs, h_in)
 
     q_in, k_in, v_in = _compute_attn_prologue(text_model, layer, h_in, b_in, prev_b, prev_h, loop_i, dtype)
 
@@ -471,16 +466,9 @@ def _forward_visit(
     )
     del o_out, q_in, k_in, v_in
 
-    residual = h_post_attn.float()
-    if layer.is_block_boundary:
-        b_mlp = torch.cat([b_in, h_in.unsqueeze(-2)], dim=-2)
-    else:
-        b_mlp = b_in
-        residual = h_in.float() + residual
-    del b_in
+    residual = h_post_attn.float() if layer.is_block_boundary else (h_in.float() + h_post_attn.float())
 
     mlp_in = _compute_mlp_prologue(text_model, layer, residual, b_mlp, prev_b, prev_h, loop_i, dtype)
-    del b_mlp
 
     mlp = layer.mlp
     save_attn = False
@@ -558,7 +546,8 @@ def _forward_visit(
         pass_idx=pass_idx,
         loop_i=loop_i,
         h_in=h_in,
-        block_refs=block_refs,
+        b_in=b_in,
+        b_mlp=b_mlp,
         h_post_attn=h_post_attn if save_attn else None,
         attn_out=attn_out if save_attn else None,
         lse=lse if save_attn else None,
@@ -674,14 +663,14 @@ def _backward_visit(
     bounds_map: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]],
     layer_param_indices: tuple[int, ...],
     trainable_params: tuple[torch.Tensor, ...],
-    param_grads_f32: list[torch.Tensor],
+    param_grads_f32: list[torch.Tensor | None],
     *,
     is_last_visit: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     layer = text_model.layers[rec.layer_idx]
     dtype = d_h_out.dtype
     bsz, seq_len, _ = d_h_out.shape
-    b_in = _stack_blocks(rec.block_refs, rec.h_in)
+    b_in = rec.b_in
 
     # Tier 0 (Regime B): neither h_post_attn nor MoE was cached — recompute the full visit cleanly via autograd.
     if rec.h_post_attn is None:
@@ -716,9 +705,9 @@ def _backward_visit(
         scale_output=True,
     )
 
-    # 2. Reconstruct residual + b_mlp and run MLP prologue under enable_grad for exact (d_res, d_b_mlp, d_prev).
+    # 2. Reconstruct residual + zero-copy b_mlp and run MLP prologue under enable_grad for exact (d_res, d_b_mlp, d_prev).
     residual = rec.h_post_attn.float() if layer.is_block_boundary else (rec.h_in.float() + rec.h_post_attn.float())
-    b_mlp = torch.cat([b_in, rec.h_in.unsqueeze(-2)], dim=-2) if layer.is_block_boundary else b_in
+    b_mlp = rec.b_mlp
 
     with torch.enable_grad():
         res_leaf = residual.detach().requires_grad_(True)
@@ -836,7 +825,10 @@ def _backward_visit(
     for p_offset, param_idx in enumerate(layer_param_indices):
         g = attn_grads[n_state_in + p_offset]
         if g is not None:
-            param_grads_f32[param_idx].add_(g.float())
+            if param_grads_f32[param_idx] is None:
+                param_grads_f32[param_idx] = g.float()
+            else:
+                param_grads_f32[param_idx].add_(g.float())
 
     return d_h_in, d_b_in
 
@@ -859,7 +851,7 @@ def _backward_visit_tier0(
     bounds_map: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]],
     layer_param_indices: tuple[int, ...],
     trainable_params: tuple[torch.Tensor, ...],
-    param_grads_f32: list[torch.Tensor],
+    param_grads_f32: list[torch.Tensor | None],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Regime B (16k/32k) full-visit recompute backward keeping peak VRAM < 42 GiB."""
     dtype = d_h_out.dtype
@@ -951,7 +943,10 @@ def _backward_visit_tier0(
     for p_offset, param_idx in enumerate(layer_param_indices):
         g = grads[n_state_in + p_offset]
         if g is not None:
-            param_grads_f32[param_idx].add_(g.float())
+            if param_grads_f32[param_idx] is None:
+                param_grads_f32[param_idx] = g.float()
+            else:
+                param_grads_f32[param_idx].add_(g.float())
     return d_h_in, d_b_in
 
 
@@ -995,11 +990,24 @@ class _Inkling2ExactLoRASpineFn(Function):
 
         with torch.no_grad():
             hidden = inputs_embeds.detach()
-            block_refs: list[torch.Tensor] = []
+            d_dim = hidden.shape[-1]
+            n_pre_b = sum(1 for l_idx in range(0, loop_start) if text_model.layers[l_idx].is_block_boundary)
+            n_loop_b = sum(1 for l_idx in range(loop_start, loop_end) if text_model.layers[l_idx].is_block_boundary)
+            n_post_b = sum(1 for l_idx in range(loop_end, num_layers) if text_model.layers[l_idx].is_block_boundary)
+
+            pending = _pending_loop_bank_bytes(text_model, n_tok, hidden.dtype)
+            pre_buf = hidden.new_empty((bsz, seq_len, n_pre_b, d_dim))
+            cur_k = 0
 
             for l_idx in range(0, loop_start):
-                pending = _pending_loop_bank_bytes(text_model, n_tok, hidden.dtype)
                 layer = text_model.layers[l_idx]
+                b_in = pre_buf[:, :, :cur_k, :]
+                if layer.is_block_boundary:
+                    pre_buf[:, :, cur_k, :] = hidden
+                    cur_k += 1
+                    b_mlp = pre_buf[:, :, :cur_k, :]
+                else:
+                    b_mlp = b_in
                 h_new, rec = _forward_visit(
                     text_model,
                     layer,
@@ -1007,7 +1015,8 @@ class _Inkling2ExactLoRASpineFn(Function):
                     -1,
                     -1,
                     hidden,
-                    tuple(block_refs),
+                    b_in,
+                    b_mlp,
                     None,
                     None,
                     position_ids,
@@ -1021,84 +1030,84 @@ class _Inkling2ExactLoRASpineFn(Function):
                     attn_reserve=attn_res,
                 )
                 pre_records.append(rec)
-                if layer.is_block_boundary:
-                    block_refs.append(hidden)
                 hidden = h_new
 
             pre_loop_h = hidden
-            pre_loop_refs = tuple(block_refs)
-            num_pre_loop_blocks = len(pre_loop_refs)
+            num_pre_loop_blocks = n_pre_b
 
-            # Pass 0 over loop layers
-            for loop_i, l_idx in enumerate(range(loop_start, loop_end)):
-                pending = _pending_loop_bank_bytes(text_model, n_tok, hidden.dtype)
-                layer = text_model.layers[l_idx]
-                h_new, rec = _forward_visit(
-                    text_model,
-                    layer,
-                    l_idx,
-                    0,
-                    loop_i,
-                    hidden,
-                    tuple(block_refs),
-                    None,
-                    None,
-                    position_ids,
-                    conv_mask,
-                    doc_positions,
-                    bounds_map,
-                    regime_b=regime_b,
-                    pending_bank_bytes=pending,
-                    tier2_reserve=tier2_res,
-                    tier1_reserve=tier1_res,
-                    attn_reserve=attn_res,
-                )
-                loop_records[0].append(rec)
-                if layer.is_block_boundary:
-                    block_refs.append(hidden)
-                hidden = h_new
+            if loop_end > loop_start and num_passes > 0:
+                prev_pass_buf: torch.Tensor | None = None
+                active_buf = pre_buf
+                for p_idx in range(num_passes):
+                    is_last_pass = p_idx == num_passes - 1
+                    pass_cap = n_pre_b + n_loop_b + (n_post_b if is_last_pass else 0)
+                    pass_buf = hidden.new_empty((bsz, seq_len, pass_cap, d_dim))
+                    if n_pre_b > 0:
+                        pass_buf[:, :, :n_pre_b, :].copy_(pre_buf)
+                    cur_k = n_pre_b
 
-            # Subsequent loop passes
-            for p_idx in range(1, num_passes):
-                prev_refs = tuple(block_refs[num_pre_loop_blocks + 1 :])
-                prev_b = _stack_blocks(prev_refs, hidden)
-                prev_h = hidden
-                loop_prev_states[p_idx] = (prev_b, prev_h)
-                hidden = pre_loop_h
-                block_refs = list(pre_loop_refs)
+                    if p_idx > 0:
+                        assert prev_pass_buf is not None
+                        prev_b = prev_pass_buf[:, :, n_pre_b + 1 : n_pre_b + n_loop_b, :]
+                        prev_h = hidden
+                        loop_prev_states[p_idx] = (prev_b, prev_h)
+                        hidden = pre_loop_h
+                    else:
+                        prev_b = prev_h = None
 
-                for loop_i, l_idx in enumerate(range(loop_start, loop_end)):
-                    pending = _pending_loop_bank_bytes(text_model, n_tok, hidden.dtype)
-                    layer = text_model.layers[l_idx]
-                    h_new, rec = _forward_visit(
-                        text_model,
-                        layer,
-                        l_idx,
-                        p_idx,
-                        loop_i,
-                        hidden,
-                        tuple(block_refs),
-                        prev_b,
-                        prev_h,
-                        position_ids,
-                        conv_mask,
-                        doc_positions,
-                        bounds_map,
-                        regime_b=regime_b,
-                        pending_bank_bytes=pending,
-                        tier2_reserve=tier2_res,
-                        tier1_reserve=tier1_res,
-                        attn_reserve=attn_res,
-                    )
-                    loop_records[p_idx].append(rec)
-                    if layer.is_block_boundary:
-                        block_refs.append(hidden)
-                    hidden = h_new
+                    for loop_i, l_idx in enumerate(range(loop_start, loop_end)):
+                        if pending > 0:
+                            pending = _pending_loop_bank_bytes(text_model, n_tok, hidden.dtype)
+                        layer = text_model.layers[l_idx]
+                        b_in = pass_buf[:, :, :cur_k, :]
+                        if layer.is_block_boundary:
+                            pass_buf[:, :, cur_k, :] = hidden
+                            cur_k += 1
+                            b_mlp = pass_buf[:, :, :cur_k, :]
+                        else:
+                            b_mlp = b_in
+                        h_new, rec = _forward_visit(
+                            text_model,
+                            layer,
+                            l_idx,
+                            p_idx,
+                            loop_i,
+                            hidden,
+                            b_in,
+                            b_mlp,
+                            prev_b,
+                            prev_h,
+                            position_ids,
+                            conv_mask,
+                            doc_positions,
+                            bounds_map,
+                            regime_b=regime_b,
+                            pending_bank_bytes=pending,
+                            tier2_reserve=tier2_res,
+                            tier1_reserve=tier1_res,
+                            attn_reserve=attn_res,
+                        )
+                        loop_records[p_idx].append(rec)
+                        hidden = h_new
+
+                    prev_pass_buf = pass_buf
+                    active_buf = pass_buf
+            else:
+                active_buf = hidden.new_empty((bsz, seq_len, n_pre_b + n_post_b, d_dim))
+                if n_pre_b > 0:
+                    active_buf[:, :, :n_pre_b, :].copy_(pre_buf)
+                cur_k = n_pre_b
 
             # Post-loop layers
             for l_idx in range(loop_end, num_layers):
-                pending = _pending_loop_bank_bytes(text_model, n_tok, hidden.dtype)
                 layer = text_model.layers[l_idx]
+                b_in = active_buf[:, :, :cur_k, :]
+                if layer.is_block_boundary:
+                    active_buf[:, :, cur_k, :] = hidden
+                    cur_k += 1
+                    b_mlp = active_buf[:, :, :cur_k, :]
+                else:
+                    b_mlp = b_in
                 h_new, rec = _forward_visit(
                     text_model,
                     layer,
@@ -1106,7 +1115,8 @@ class _Inkling2ExactLoRASpineFn(Function):
                     -1,
                     -1,
                     hidden,
-                    tuple(block_refs),
+                    b_in,
+                    b_mlp,
                     None,
                     None,
                     position_ids,
@@ -1120,13 +1130,10 @@ class _Inkling2ExactLoRASpineFn(Function):
                     attn_reserve=attn_res,
                 )
                 post_records.append(rec)
-                if layer.is_block_boundary:
-                    block_refs.append(hidden)
                 hidden = h_new
 
             coda_h = hidden
-            coda_refs = tuple(block_refs)
-            coda_blocks = _stack_blocks(coda_refs, coda_h)
+            coda_blocks = active_buf[:, :, :cur_k, :]
             h_fin = text_model.final_input(coda_blocks, coda_h)[0]
             last_hidden = text_model.norm(h_fin).to(inputs_embeds.dtype)
 
@@ -1142,7 +1149,7 @@ class _Inkling2ExactLoRASpineFn(Function):
         ctx.loop_prev_states = loop_prev_states
         ctx.post_records = post_records
         ctx.coda_h = coda_h
-        ctx.coda_refs = coda_refs
+        ctx.coda_blocks = coda_blocks
         ctx.pre_loop_h = pre_loop_h
         ctx.num_pre_loop_blocks = num_pre_loop_blocks
         ctx.loop_bounds = (loop_start, loop_end, num_passes)
@@ -1166,10 +1173,10 @@ class _Inkling2ExactLoRASpineFn(Function):
         num_pre_loop_blocks: int = ctx.num_pre_loop_blocks
         in_dtype: torch.dtype = ctx.in_dtype
 
-        param_grads_f32 = [torch.zeros_like(p, dtype=torch.float32) for p in trainable_params]
+        param_grads_f32: list[torch.Tensor | None] = [None] * len(trainable_params)
 
         # 1. Final norm + final_input backward
-        coda_blocks = _stack_blocks(ctx.coda_refs, ctx.coda_h)
+        coda_blocks = ctx.coda_blocks
         with torch.enable_grad():
             h_leaf = ctx.coda_h.detach().requires_grad_(True)
             b_leaf = coda_blocks.detach().requires_grad_(True)
@@ -1283,7 +1290,7 @@ class _Inkling2ExactLoRASpineFn(Function):
 
         d_inputs_embeds = d_h if ctx.needs_input_grad[0] else None
         out_param_grads = tuple(
-            g.to(p.dtype) if need else None
+            (g.to(p.dtype) if g is not None else torch.zeros_like(p)) if need else None
             for g, p, need in zip(param_grads_f32, trainable_params, ctx.needs_input_grad[7:], strict=True)
         )
         return (d_inputs_embeds, None, None, None, None, None, None, *out_param_grads)

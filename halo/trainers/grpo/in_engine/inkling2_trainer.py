@@ -18,7 +18,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 
 import halo.model_loading.parallel.ep as ep_lazy_loader
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.env import sm120_triton_grouped_mm
+from halo.env import fused_lowp_grouped_mm, fused_lowp_max_routed_tokens, sm120_triton_grouped_mm
 from halo.kernels.grouped_mm import fast_grouped_mm, warm_grouped_mm_kernels
 from halo.kernels.inkling2_flash_attention import (
     compute_compact_rel_logits,
@@ -28,6 +28,11 @@ from halo.kernels.inkling2_flash_attention import (
 )
 from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
 from halo.kernels.inkling2_ops import warm_inkling2_ops_kernels
+from halo.kernels.lowp.dequant_triton import (
+    fused_lowp_grouped_mm_bwd_dx,
+    fused_lowp_grouped_mm_fwd,
+    supports_fused_lowp_grouped_mm,
+)
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, warm_fused_dequant_kernels
 from halo.kernels.lowp.stochastic_rounding import (
     batched_sr_mxfp8_rms_step_,
@@ -2050,6 +2055,16 @@ class _QuantizedBankGroupedLinearFn(Function):
             ctx.save_for_backward(x_perm, offs)
         else:
             ctx.save_for_backward(offs)
+        if (
+            fused_lowp_grouped_mm()
+            and x_perm.is_cuda
+            and x_perm.dtype == torch.bfloat16
+            and x_perm.shape[0] <= fused_lowp_max_routed_tokens()
+            and supports_fused_lowp_grouped_mm(bank.data, bank.in_features, bank.out_features)
+        ):
+            return fused_lowp_grouped_mm_fwd(
+                x_perm, bank.data, bank.scales, bank.global_scale, bank.quant_format, offs.to(torch.int32)
+            )
         active_offs = _active_offs_for_bank(x_perm, offs)
         w_ekn = bank.dequantize_linear(active_offs=active_offs).to(x_perm.dtype).transpose(1, 2)
         return _grouped_mm_dispatch(x_perm, w_ekn, offs)
@@ -2072,6 +2087,23 @@ class _QuantizedBankGroupedLinearFn(Function):
             return ga, None, None, None, None
 
         (offs,) = ctx.saved_tensors
+        if (
+            ctx.needs_input_grad[0]
+            and fused_lowp_grouped_mm()
+            and grad_out.is_cuda
+            and grad_out.dtype == torch.bfloat16
+            and grad_out.shape[0] <= fused_lowp_max_routed_tokens()
+            and supports_fused_lowp_grouped_mm(ctx.bank.data, ctx.bank.in_features, ctx.bank.out_features)
+        ):
+            ga = fused_lowp_grouped_mm_bwd_dx(
+                grad_out,
+                ctx.bank.data,
+                ctx.bank.scales,
+                ctx.bank.global_scale,
+                ctx.bank.quant_format,
+                offs.to(torch.int32),
+            )
+            return ga, None, None, None, None
         active_offs = _active_offs_for_bank(grad_out, offs)
         w_ekn = ctx.bank.dequantize_linear(active_offs=active_offs).to(grad_out.dtype).transpose(1, 2)
         ga, _ = _grouped_mm_bwd_dispatch(

@@ -13,6 +13,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTar
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.models.moe.expert_order import permute_ep_frozen_banks
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -65,6 +66,18 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
         banks = build_frozen_banks(
             experts, slots, self.expert_start, self.expert_end, already_sharded=weights_already_sharded
         )
+        # Within-rank co-activation permutation applies only to frozen attention-LoRA runs (no expert LoRA adapters
+        # and no multi-group routing), keeping every expert strictly inside its own EP rank.
+        if (
+            not self.ep_config.expert_lora
+            and self.n_group == 1
+            and getattr(self, "gate", None) is not None
+            and not getattr(self.gate, "_local_expert_permuted", False)
+        ):
+            banks, perm = permute_ep_frozen_banks(self.gate, banks, ep_size=self.ep_size, ep_rank=self.ep_rank)
+            if perm is not None:
+                self.gate._local_expert_permuted = True
+                self._expert_perm = perm
         self._frozen_formats = {name: bank.quant_format for name, bank in banks.items()}
         for name, bank in banks.items():
             # Not persistent: a bank reloads from the release, and no checkpoint of this layer may carry it.

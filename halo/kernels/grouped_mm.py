@@ -103,7 +103,7 @@ def warm_grouped_mm_kernels(device: torch.device | None = None, *, dtype: torch.
     e_cnt = 4
     w_enk = torch.zeros((e_cnt, 256, 256), device=dev, dtype=dtype)
     w_ekn = w_enk.transpose(1, 2)
-    for m_total in (16, 256, 512):
+    for m_total in (16, 64, 256, 512):
         a = torch.zeros((m_total, 256), device=dev, dtype=dtype)
         offs = torch.arange(1, e_cnt + 1, device=dev, dtype=torch.int32) * (m_total // e_cnt)
         _ = fast_grouped_mm(a, w_ekn, offs=offs)
@@ -364,11 +364,15 @@ def _triton_grouped_mm_2d_3d(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: tor
         return torch.zeros((m_rows, n_cols), dtype=mat_a.dtype, device=mat_a.device)
 
     out = torch.empty((m_rows, n_cols), dtype=mat_a.dtype, device=mat_a.device)
-    offs_c = offs.contiguous()
-    if m_rows <= num_experts * 32:
-        block_m, block_n, block_k, num_warps, num_stages = 32, 128, 64, 4, 3
+    offs_c = offs if offs.is_contiguous() else offs.contiguous()
+    # On SM120 (99 KiB SRAM/SM), num_stages=2 keeps (16/32/64, 128, 64) BF16 tiles <= 48 KiB/CTA so 2 CTAs/SM
+    # run concurrently without 2-wave persistent tail serialization.
+    if m_rows <= num_experts * 16:
+        block_m, block_n, block_k, num_warps, num_stages = 16, 128, 64, 4, 2
+    elif m_rows <= num_experts * 32:
+        block_m, block_n, block_k, num_warps, num_stages = 32, 128, 64, 4, 2
     elif m_rows <= num_experts * 96:
-        block_m, block_n, block_k, num_warps, num_stages = 64, 128, 64, 4, 3
+        block_m, block_n, block_k, num_warps, num_stages = 64, 128, 64, 4, 2
     else:
         block_m, block_n, block_k, num_warps, num_stages = 128, 128, 64, 8, 2
 

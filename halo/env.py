@@ -229,7 +229,7 @@ def inkling2_flash_attn_sft() -> bool:
 
 
 def fused_lowp_grouped_mm() -> bool:
-    """Whether SM120+ frozen NVFP4/MXFP8 expert GEMMs dispatch small/uncached calls through fused on-chip Triton."""
+    """Whether SM90+ frozen NVFP4/MXFP8 expert GEMMs dispatch small/uncached calls through fused on-chip kernels."""
     return env_flag("HALO_FUSED_LOWP_GROUPED_MM", True)
 
 
@@ -247,3 +247,13 @@ def sm120_triton_grouped_mm() -> bool:
 def fast_text_preparation() -> bool:
     """Whether raw-text preparation uses zero-IPC multithreaded Rust batch tokenization and in-memory Arrow packing."""
     return env_flag("HALO_FAST_TEXT_PREPARATION", True)
+
+
+def moe_local_permute() -> bool:
+    """Whether frozen MoE banks reorder within-rank experts by router co-activation similarity on load."""
+    return env_flag("HALO_MOE_LOCAL_PERMUTE", True)
+
+
+def auto_liger_backbone() -> bool:
+    """Whether CUDA model loads auto-apply Liger backbone kernels (RMSNorm/RoPE/SwiGLU) when ``use_liger_kernel`` is off."""
+    return env_flag("HALO_AUTO_LIGER_BACKBONE", True)

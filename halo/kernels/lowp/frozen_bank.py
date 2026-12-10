@@ -25,6 +25,7 @@ from halo.kernels.lowp.dequant_triton import (
     supports_fused_dequant,
     supports_fused_lowp_grouped_mm,
 )
+from halo.kernels.lowp.nvfp4_tc_gemm import warm_nvfp4_tc_gemm
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
@@ -55,7 +56,7 @@ _LOOP_CACHE_MIN_FREE_BYTES = 28 * (1024**3)
 @dataclass(frozen=True)
 class FrozenExpertBank:
     """``data``: ``[E, N, K/2]`` uint8 nibbles (NVFP4) or ``[E, N, K]`` e4m3 (MXFP8); ``scales``: one per block along
-    ``K``; ``global_scale``: NVFP4's fp32 per-expert scale ``[E]``."""
+    ``K``; ``global_scale``: NVFP4's fp32 per-expert ``[E]`` or per-expert-group ``[E, G]`` scale."""
 
     quant_format: QuantFormat
     data: torch.Tensor
@@ -66,12 +67,25 @@ class FrozenExpertBank:
         if self.quant_format not in ("nvfp4", "mxfp8"):
             raise ValueError(f"frozen expert banks hold nvfp4 or mxfp8, got {self.quant_format!r}")
         expected_scales = (*self.data.shape[:-1], self.in_features // FORMAT_BLOCK_SIZE[self.quant_format])
-        expected_global = (self.num_experts,) if self.quant_format == "nvfp4" else None
         actual_global = None if self.global_scale is None else tuple(self.global_scale.shape)
-        if tuple(self.scales.shape) != expected_scales or actual_global != expected_global:
+        if self.quant_format == "nvfp4":
+            global_ok = actual_global is not None and (
+                actual_global == (self.num_experts,)
+                or (
+                    len(actual_global) == 2
+                    and actual_global[0] == self.num_experts
+                    and actual_global[1] >= 1
+                    and self.out_features % actual_global[1] == 0
+                )
+            )
+            expected_global_desc = f"({self.num_experts},) or ({self.num_experts}, G)"
+        else:
+            global_ok = actual_global is None
+            expected_global_desc = "None"
+        if tuple(self.scales.shape) != expected_scales or not global_ok:
             raise ValueError(
                 f"{self.quant_format} bank of data {list(self.data.shape)} needs scales {list(expected_scales)} and "
-                f"global scale {expected_global}, got {list(self.scales.shape)} and {actual_global}"
+                f"global scale {expected_global_desc}, got {list(self.scales.shape)} and {actual_global}"
             )
 
     @property
@@ -132,6 +146,14 @@ class FrozenExpertBank:
         with torch.profiler.record_function(f"frozen_bank.dequantize[{self.quant_format}]"):
             for lo in range(start, end, _DEQUANT_EXPERT_CHUNK):
                 hi = min(lo + _DEQUANT_EXPERT_CHUNK, end)
+                g_chunk = None
+                if self.global_scale is not None:
+                    gs = self.global_scale[lo:hi]
+                    if gs.ndim == 2:
+                        rows_per_scale = self.out_features // gs.shape[1]
+                        g_chunk = gs.repeat_interleave(rows_per_scale, dim=1).unsqueeze(-1)
+                    else:
+                        g_chunk = gs.view(-1, 1, 1)
                 chunk = BlockScaledTensor(
                     data=self.data[lo:hi],
                     scales=self.scales[lo:hi],
@@ -139,23 +161,25 @@ class FrozenExpertBank:
                     axis=-1,
                     packed=packed,
                     pow2_scale=not packed,
-                    global_scale=None if self.global_scale is None else self.global_scale[lo:hi].view(-1, 1, 1),
+                    global_scale=g_chunk,
                 )
                 out[lo - start : hi - start] = dequantize(chunk)
         return out
 
 
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
-    """Launch the fused dequant (and SM120+ on-chip lowp grouped_mm) on one expert of each format and ``K`` among
-    ``banks``, so first use never JITs mid-step."""
+    """Launch the fused dequant (and SM90+ on-chip lowp grouped_mm + CUDA NVFP4 helper) on one expert of each format
+    and ``K`` among ``banks``, so first use never JITs mid-step."""
     warmed = set()
     warmed_lowp = set()
+    warmed_cuda_nvfp4 = False
     for bank in banks:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
             bank.dequantize_linear(0, 1)
-        lowp_var = (bank.quant_format, bank.in_features, bank.out_features)
+        num_g = 1 if (bank.global_scale is None or bank.global_scale.ndim == 1) else int(bank.global_scale.shape[1])
+        lowp_var = (bank.quant_format, bank.in_features, bank.out_features, num_g)
         if (
             fused_lowp_grouped_mm()
             and lowp_var not in warmed_lowp
@@ -163,10 +187,13 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
         ):
             warmed_lowp.add(lowp_var)
             dev = bank.data.device
+            if bank.quant_format == "nvfp4" and not warmed_cuda_nvfp4:
+                warmed_cuda_nvfp4 = True
+                warm_nvfp4_tc_gemm(dev)
             d1 = bank.data[:1]
             s1 = bank.scales[:1]
             g1 = None if bank.global_scale is None else bank.global_scale[:1]
-            for rows in (16, 64, 160):
+            for rows in (8, 32, 64, 160):
                 offs = torch.tensor([rows], device=dev, dtype=torch.int32)
                 a = torch.zeros((rows, bank.in_features), device=dev, dtype=torch.bfloat16)
                 dy = torch.zeros((rows, bank.out_features), device=dev, dtype=torch.bfloat16)

@@ -283,6 +283,9 @@ def _as_3d_blocks(t: torch.Tensor, n_tokens: int, k_prev: int, d_dim: int) -> to
         return t
     if t.stride(-1) != 1:
         return t.contiguous().view(n_tokens, k_prev, d_dim)
+    # Zero-copy view for prefix slices ``buf[:, :, :k_prev, :]`` of a contiguous ``[B, L, K_cap, D]`` buffer.
+    if t.ndim == 4 and t.stride(0) == t.shape[1] * t.stride(1):
+        return t.as_strided((n_tokens, k_prev, d_dim), (t.stride(1), t.stride(2), 1))
     try:
         return t.view(n_tokens, k_prev, d_dim)
     except RuntimeError:
@@ -1331,12 +1334,9 @@ class _Inkling2RMSNormFn(Function):
             n_cols = xc.shape[-1]
             n_rows = xc.numel() // n_cols
             dx = torch.empty_like(xc)
-            num_progs = min(n_rows, 256)
-            dw_part = (
-                torch.empty((num_progs, n_cols), device=xc.device, dtype=torch.float32)
-                if (needs_w and wc is not None)
-                else xc
-            )
+            compute_dw = needs_w and wc is not None
+            num_progs = min(n_rows, 256) if compute_dw else n_rows
+            dw_part = torch.empty((num_progs, n_cols), device=xc.device, dtype=torch.float32) if compute_dw else xc
             block_n = triton.next_power_of_2(n_cols)
             _rms_norm_bwd_dx_kernel[(num_progs,)](
                 xc,
@@ -1349,10 +1349,10 @@ class _Inkling2RMSNormFn(Function):
                 n_rows,
                 n_cols,
                 HAS_WEIGHT=wc is not None,
-                COMPUTE_DW=(needs_w and wc is not None),
+                COMPUTE_DW=compute_dw,
                 BLOCK_N=block_n,
             )
-            dw = dw_part.sum(dim=0).to(wc.dtype) if (needs_w and wc is not None) else None
+            dw = dw_part.sum(dim=0).to(wc.dtype) if compute_dw else None
             return dx, dw, None
 
         xc, wc = ctx.saved_tensors
@@ -1378,7 +1378,7 @@ def _short_conv_k4_bwd_dx_impl(
     bsz, seq_len, dim = dyc.shape
     if HAS_TRITON and dyc.is_cuda:
         dx = torch.empty_like(dyc)
-        block_d = 128
+        block_d = 512 if dim >= 512 else 128
         _short_conv_k4_bwd_dx_kernel[(bsz * seq_len, triton.cdiv(dim, block_d))](
             dyc,
             wc,
@@ -1435,7 +1435,7 @@ class _Inkling2ShortConvK4Fn(Function):
         if HAS_TRITON and xc.is_cuda:
             bsz, seq_len, dim = xc.shape
             y = torch.empty_like(xc)
-            block_d = 128
+            block_d = 512 if dim >= 512 else 128
             _short_conv_k4_fwd_kernel[(bsz * seq_len, triton.cdiv(dim, block_d))](
                 xc,
                 wc,
@@ -1660,7 +1660,7 @@ class _Inkling2L2ClipFn(Function):
             dx = torch.empty_like(xc)
             comp_ds = needs_s and sc is not None
             ds_f32 = torch.zeros((group_rows * scale_cols,), device=xc.device, dtype=torch.float32) if comp_ds else xc
-            num_progs = min(n_rows, 256)
+            num_progs = min(n_rows, 256) if comp_ds else n_rows
             block_n = triton.next_power_of_2(n_cols)
             _l2_clip_bwd_kernel[(num_progs,)](
                 xc,
@@ -1808,7 +1808,7 @@ class _Inkling2AttnResidualFn(Function):
             rrms = torch.empty((n_tokens, k_total), device=p2d.device, dtype=torch.float32)
             block_q = triton.next_power_of_2(q_cnt)
             block_d = triton.next_power_of_2(d_dim)
-            num_warps = 16 if block_d >= 2048 else 8
+            num_warps = 16 if block_d > 4096 else 8
             stride_b_bt = b3d.stride(0) if k_prev > 0 else 0
             stride_b_k = b3d.stride(1) if k_prev > 0 else 0
             _attn_residual_fwd_kernel[(n_tokens,)](
@@ -1854,13 +1854,13 @@ class _Inkling2AttnResidualFn(Function):
             dblock = torch.empty((n_tokens, k_prev, d_dim), device=p2d.device, dtype=b3d.dtype)
             dpartial = torch.empty((n_tokens, d_dim), device=p2d.device, dtype=p2d.dtype)
             needs_q = bool(ctx.needs_input_grad[2])
-            num_progs = min(n_tokens, 256)
+            num_progs = min(n_tokens, 256) if needs_q else n_tokens
             dq_part = (
                 torch.empty((num_progs, q_cnt, d_dim), device=p2d.device, dtype=torch.float32) if needs_q else p2d
             )
             block_q = triton.next_power_of_2(q_cnt)
             block_d = triton.next_power_of_2(d_dim)
-            num_warps = 16 if block_d >= 2048 else 8
+            num_warps = 16 if block_d > 4096 else 8
             _attn_residual_bwd_kernel[(num_progs,)](
                 b3d if k_prev > 0 else p2d,
                 p2d,

@@ -1174,7 +1174,8 @@ def _triton_flash_fwd(
     if is_fp32 and dh >= 128:
         block_m, block_n, num_warps, num_stages = 32, 32, 4, 1
     else:
-        block_m, block_n, num_warps, num_stages = 64, 64, 4, 2
+        major = torch.cuda.get_device_capability(q.device)[0]
+        block_m, block_n, num_warps, num_stages = 64, 64, 4, (3 if major in (9, 10) else 2)
 
     grid = (triton.cdiv(seq_len, block_m), bsz * h_q)
     fk_arg = first_key_idx if first_key_idx is not None else q
