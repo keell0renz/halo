@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""GPU verification for Inkling-2 Terminal-Max SFT kernels and spine:
+"""GPU verification for Inkling-2 LoRA spine and SFT kernels:
 1. Document-aware + sliding-window + padded Triton FlashAttention (fwd + bwd) vs eager across B=1 packed & B=3 padded.
 2. Fused on-chip NVFP4 and MXFP8 persistent grouped_mm (fwd + bwd_dx) vs dequantize_bank_triton + grouped_mm.
 3. End-to-end Inkling2LoopForCausalLM attention-LoRA exact spine (Tier 2, Tier 0, and visit-47 -100 pruning) vs stock."""
@@ -269,7 +269,7 @@ def check_exact_lora_spine_gpu_parity() -> None:
         assert min_cos > 0.9995, f"{tag}: min_grad_cos={min_cos:.6f}"
 
 
-@gpu_test_main(exact_world_size=1, prefix="inkling2_terminal_sft", partial_state=False)
+@gpu_test_main(exact_world_size=1, prefix="inkling2_lora_spine_gpu", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
     register_inkling2_relative_flex()

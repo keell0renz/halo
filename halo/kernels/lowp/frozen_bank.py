@@ -16,7 +16,7 @@ import torch.nn as nn
 from torch.autograd import Function
 
 from halo.env import fused_lowp_grouped_mm, fused_lowp_max_routed_tokens, sm120_triton_grouped_mm
-from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads
+from halo.kernels.grouped_mm import fast_grouped_mm, grouped_mm_grads, warm_grouped_mm_kernels
 from halo.kernels.lowp.dequant_triton import (
     FUSED_DEQUANT_BLOCK,
     dequantize_bank_triton,
@@ -44,12 +44,12 @@ _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
 # Two-slot pop-on-use cache so a checkpointed layer's recompute forward hands its transposed bf16 expert banks
 # (gate_up_proj and down_proj) straight to the immediate backward without re-dequantizing them, then frees them.
 _recompute_dequant_cache: list[tuple[tuple[int, int, int, tuple[int, ...], torch.dtype], torch.Tensor]] = []
-# Looped-layer cache: banks visited multiple times within one forward pass (Inkling-2-Mini's 12 core layers x 3 passes
-# = 75% of all MoE compute) stay cached in bf16 (+22.8 GiB) while routed tokens < 12k * 8 and free VRAM > 28 GiB, and
-# evict to 0 GiB automatically on large-batch / >=16k-context steps.
+# Repeated-visit bank cache: banks visited multiple times per forward stay cached in bf16 while routed token-expert
+# pairs stay below the arithmetic-intensity ceiling and free HBM covers safety headroom; evicted automatically when
+# headroom tightens or routed token volume exceeds the cache ceiling.
 _loop_bank_cache: dict[tuple[int, int, int, tuple[int, ...], torch.dtype], torch.Tensor] = {}
 _seen_in_current_fwd: set[tuple[int, int, int, tuple[int, ...], torch.dtype]] = set()
-_LOOP_CACHE_MAX_ROUTED_TOKENS = 12288 * 8
+_LOOP_CACHE_MAX_ROUTED_TOKENS = 128 * 768
 _LOOP_CACHE_MIN_FREE_BYTES = 28 * (1024**3)
 
 
@@ -193,7 +193,8 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
             d1 = bank.data[:1]
             s1 = bank.scales[:1]
             g1 = None if bank.global_scale is None else bank.global_scale[:1]
-            for rows in (8, 32, 64, 160):
+            warm_grouped_mm_kernels(dev)
+            for rows in (8, 16, 32, 64, 160, 256):
                 offs = torch.tensor([rows], device=dev, dtype=torch.int32)
                 a = torch.zeros((rows, bank.in_features), device=dev, dtype=torch.bfloat16)
                 dy = torch.zeros((rows, bank.out_features), device=dev, dtype=torch.bfloat16)
@@ -238,8 +239,8 @@ def _bank_cache_key(bank: FrozenExpertBank, dtype: torch.dtype) -> tuple[int, in
     return (bank.data.data_ptr(), bank.data._version, bank.scales._version, tuple(bank.data.shape), dtype)
 
 
-# Skip holding 1.89 GiB of cached dequantized banks across recompute->backward once total routed pairs reach 24k * 8.
-_RECOMPUTE_CACHE_MAX_ROUTED_TOKENS = 24576 * 8
+# Skip retaining dequantized banks across recompute->backward once routed token-expert volume reaches the HBM ceiling.
+_RECOMPUTE_CACHE_MAX_ROUTED_TOKENS = 128 * 1536
 
 
 def _active_offs_if_safe(mat_a: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor | None:
@@ -253,8 +254,8 @@ def _active_offs_if_safe(mat_a: torch.Tensor, offs: torch.Tensor | None) -> torc
     return None
 
 
-# Empirically measured RTX 6000 PRO crossover where fused on-chip lowp beats uncached dequant+bf16.
-_UNCACHED_FUSED_MAX_ROUTED = {"nvfp4": 2560 * 8, "mxfp8": 5120 * 8}
+# Arithmetic-intensity ridge (routed token-expert pairs) where on-chip fused dequant+GEMM beats uncached BF16 dequant.
+_UNCACHED_FUSED_MAX_ROUTED = {"nvfp4": 128 * 160, "mxfp8": 128 * 320}
 
 
 def _can_use_fused_lowp_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, offs: torch.Tensor | None) -> bool:
@@ -311,9 +312,15 @@ def frozen_bank_mm_fwd(
     is_loop_repeat = is_cuda and key in _seen_in_current_fwd
     if is_cuda:
         avail = _available_vram(mat_a.device)
-        # Cache all 12 looped core layers (3x/step) when >=20 GiB free; also cache non-looped layers on <=4k steps
-        # when >=28 GiB free so 2k×1 and 4k×1 run zero dequants after step 1.
-        should_cache = (is_loop_repeat and avail > 20 * (1024**3)) or (m_rows <= 4096 * 8 and avail > 28 * (1024**3))
+        bank_bf16_bytes = bank.num_experts * bank.out_features * bank.in_features * 2
+        loop_headroom_bytes = 20 * (1024**3)
+        full_headroom_bytes = 28 * (1024**3)
+        # Cache repeated-visit banks when free VRAM covers safety headroom plus the BF16 bank; also cache
+        # single-visit banks below the compute-intensity ridge when ample headroom remains.
+        ridge_rows = bank.num_experts * 256
+        should_cache = (is_loop_repeat and avail > loop_headroom_bytes + bank_bf16_bytes) or (
+            m_rows <= ridge_rows and avail > full_headroom_bytes + bank_bf16_bytes
+        )
         if should_cache:
             weight_ekn = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
             _loop_bank_cache[key] = weight_ekn

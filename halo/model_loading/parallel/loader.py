@@ -15,7 +15,7 @@ from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIG
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import auto_liger_backbone, inkling2_ep1_frozen_banks
+from halo.env import inkling2_ep1_frozen_banks
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
@@ -444,23 +444,6 @@ def load_distributed_model(
             cp_size=parallelism_config.cp_size,
             pp_size=parallelism_config.pp_size,
         )
-    elif (
-        torch.cuda.is_available()
-        and auto_liger_backbone()
-        and not getattr(quantization_config, "load_in_4bit", False)
-        and not getattr(quantization_config, "load_in_8bit", False)
-    ):
-        try:
-            apply_liger_kernel(
-                _built_model_config(model_config, model_class),
-                liger_kernel_config={"cross_entropy": False, "fused_linear_cross_entropy": False},
-                needs_ep_layers=parallelism_config.needs_ep_layers,
-                tp_size=parallelism_config.tp_size,
-                cp_size=parallelism_config.cp_size,
-                pp_size=parallelism_config.pp_size,
-            )
-        except (ValueError, RuntimeError, TypeError) as exc:
-            logger.debug("Auto Liger backbone skipped: %s", exc)
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_name_or_path, trust_remote_code=trust_remote_code, revision=source.revision

@@ -1,6 +1,6 @@
 """VRAM-adaptive zero-recompute 48-visit exact LoRA spine for Inkling-2-Mini (``Inkling2LoopTextModel``).
-Caches sufficient MoE + FlashAttention statistics under a live free-VRAM budget on 1k..8k and switches to compact
-checkpointing at >=16k context while preserving exact attention-LoRA gradients across all 3 loop passes."""
+Caches sufficient MoE + FlashAttention statistics under a live free-HBM budget and switches to compact visit
+checkpointing once token volume exceeds the activation headroom threshold, preserving exact attention-LoRA gradients."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, doc_window_bounds
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
-# Sequences >= 16k run Regime B (evict BF16 bank cache + compact checkpointing) to hold <42 GiB at 32k.
+# High-token-count batches switch to Regime B (evict BF16 bank cache + compact visit checkpointing) for bounded HBM.
 _REGIME_B_MIN_TOKENS = 16384
 # Visit-47 MoE backward prunes zero-cotangent tokens when at least 15% of rows are exact zero.
 _PRUNE_MAX_ACTIVE_FRACTION = 0.85
@@ -853,7 +853,7 @@ def _backward_visit_tier0(
     trainable_params: tuple[torch.Tensor, ...],
     param_grads_f32: list[torch.Tensor | None],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Regime B (16k/32k) full-visit recompute backward keeping peak VRAM < 42 GiB."""
+    """Regime B full-visit recompute backward for bounded peak HBM on high-token-count batches."""
     dtype = d_h_out.dtype
     bsz, seq_len, _ = d_h_out.shape
     self_attn = layer.self_attn

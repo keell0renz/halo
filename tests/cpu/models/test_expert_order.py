@@ -125,6 +125,7 @@ def test_tiny_inkling2_frozen_permute_has_zero_bit_diff(quant_format: str):
         for name, param in base.named_parameters():
             if "mlp.gate.weight" in name:
                 nn.init.normal_(param, std=0.4)
+                param.requires_grad_(False)
         for name, buf in base.named_buffers():
             if "e_score_correction_bias" in name:
                 nn.init.normal_(buf, std=0.2)

@@ -123,9 +123,29 @@ def permute_frozen_bank(bank: FrozenExpertBank, perm: torch.Tensor) -> FrozenExp
     return FrozenExpertBank(bank.quant_format, data, scales, global_scale)
 
 
+def _unpermute_router_state_dict(
+    module: nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    prefix: str,
+    _local_metadata: dict[str, object],
+) -> dict[str, torch.Tensor]:
+    """Restore canonical Hub expert row order on ``state_dict()`` export."""
+    inv = getattr(module, "_inv_expert_perm", None)
+    if not isinstance(inv, torch.Tensor):
+        return state_dict
+    n_exp = int(inv.numel())
+    for attr in ("weight", "bias", "e_score_correction_bias"):
+        key = f"{prefix}{attr}"
+        tensor = state_dict.get(key)
+        if isinstance(tensor, torch.Tensor) and tensor.ndim >= 1 and tensor.shape[0] == n_exp:
+            state_dict[key] = tensor.index_select(0, inv.to(device=tensor.device, dtype=torch.long))
+    return state_dict
+
+
 @torch.no_grad()
 def permute_router_inplace(router: nn.Module, perm: torch.Tensor) -> None:
-    """Reorder ``router.weight`` (and optional ``bias`` / ``e_score_correction_bias``) in-place by ``perm``."""
+    """Reorder ``router.weight`` (and optional ``bias`` / ``e_score_correction_bias``) in-place by ``perm``,
+    recording ``_expert_perm`` / ``_inv_expert_perm`` and registering a state-dict unpermutation hook."""
     weight = getattr(router, "weight", None)
     if weight is None:
         return
@@ -140,6 +160,14 @@ def permute_router_inplace(router: nn.Module, perm: torch.Tensor) -> None:
     if score_bias is not None and score_bias.ndim >= 1 and score_bias.shape[0] == p_w.shape[0]:
         score_bias.data.copy_(score_bias.data.index_select(0, p_w.to(score_bias.device)))
 
+    inv = torch.empty_like(p_w)
+    inv[p_w] = torch.arange(p_w.numel(), device=p_w.device, dtype=torch.long)
+    router._expert_perm = p_w
+    router._inv_expert_perm = inv
+    if not getattr(router, "_expert_perm_state_dict_hooked", False):
+        router._register_state_dict_hook(_unpermute_router_state_dict)
+        router._expert_perm_state_dict_hooked = True
+
 
 def permute_ep_frozen_banks(
     router: nn.Module,
@@ -148,11 +176,11 @@ def permute_ep_frozen_banks(
     ep_size: int,
     ep_rank: int,
 ) -> tuple[dict[str, FrozenExpertBank], torch.Tensor | None]:
-    """Apply deterministic within-rank co-activation permutation to ``router`` and this rank's frozen ``banks``."""
+    """Apply deterministic within-rank co-activation permutation to frozen ``router`` and this rank's frozen ``banks``."""
     if not moe_local_permute():
         return banks, None
     weight = getattr(router, "weight", None)
-    if weight is None or weight.ndim != 2 or not banks:
+    if weight is None or weight.ndim != 2 or weight.requires_grad or not banks:
         return banks, None
 
     full_perm, local_perms = compute_ep_local_expert_permutation(

@@ -183,31 +183,6 @@ def is_accelerate_launch() -> bool:
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
 
 
-def in_engine_grpo_enabled() -> bool:
-    """Whether single-copy zero-state in-engine GRPO is active (gated by ``HALO_IN_ENGINE_GRPO``)."""
-    return env_flag("HALO_IN_ENGINE_GRPO", False)
-
-
-def in_engine_top_k_qk() -> int:
-    """Attention QK backward dial for in-engine GRPO: ``-1`` = exact all-layer QKVO (default), ``0`` = OV-only."""
-    return env_int("HALO_TOP_K_QK", -1)
-
-
-def in_engine_spec_method() -> str:
-    """Lossless speculative decoding method for in-engine rollouts: ``auto`` | ``floodgates`` | ``dspark`` | ``none``."""
-    return (env_str("HALO_SPEC_METHOD") or "auto").strip().lower()
-
-
-def in_engine_spec_k() -> int:
-    """Number of parallel draft tokens per speculative step (``0`` disables speculative decoding)."""
-    return env_non_negative_int("HALO_SPEC_K", 8)
-
-
-def in_engine_quant_expert_sr() -> bool:
-    """Whether full-parameter Philox stochastic rounding updates packed NVFP4/MXFP8 expert banks in-place."""
-    return env_flag("HALO_QUANT_EXPERT_SR", True)
-
-
 def inkling2_ep1_frozen_banks() -> bool:
     """Whether single-rank Inkling 2 PEFT attention-LoRA loads keep experts as packed NVFP4/MXFP8 banks."""
     return env_flag("HALO_INKLING2_EP1_FROZEN_BANKS", True)
@@ -252,8 +227,3 @@ def fast_text_preparation() -> bool:
 def moe_local_permute() -> bool:
     """Whether frozen MoE banks reorder within-rank experts by router co-activation similarity on load."""
     return env_flag("HALO_MOE_LOCAL_PERMUTE", True)
-
-
-def auto_liger_backbone() -> bool:
-    """Whether CUDA model loads auto-apply Liger backbone kernels (RMSNorm/RoPE/SwiGLU) when ``use_liger_kernel`` is off."""
-    return env_flag("HALO_AUTO_LIGER_BACKBONE", True)

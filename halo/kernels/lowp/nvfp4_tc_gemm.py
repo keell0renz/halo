@@ -4,13 +4,15 @@ decode for small-M register-streaming forward/backward with automatic fallback t
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import logging
-import os
 from importlib import util as _import_util
 from pathlib import Path
 from typing import Any
 
 import torch
+
+from halo.hardware import resolve_exec_cache_dir
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +42,12 @@ def warm_nvfp4_tc_gemm(device: torch.device | None = None) -> Any:
     from torch.utils.cpp_extension import load  # noqa: PLC0415
 
     arch_suffix = "a" if (major, minor) in ((9, 0), (10, 0), (10, 3), (12, 0)) else ""
-    ext_name = f"halo_nvfp4_tc_gemm_sm{major}{minor}{arch_suffix}_v2"
+    src_hash = hashlib.sha256(_CSRC_PATH.read_bytes()).hexdigest()[:10]
+    ext_name = f"halo_nvfp4_tc_gemm_sm{major}{minor}{arch_suffix}_{src_hash}"
     native_gencode = f"-gencode=arch=compute_{major}{minor}{arch_suffix},code=sm_{major}{minor}{arch_suffix}"
     ptx_fallback_gencode = "-gencode=arch=compute_90,code=compute_90"
 
-    base_cache = Path(os.environ.get("TORCH_EXTENSIONS_DIR", os.path.expanduser("~/.cache/torch_extensions")))
+    base_cache = resolve_exec_cache_dir("torch_extensions")
     build_dir = base_cache / ext_name
     build_dir.mkdir(parents=True, exist_ok=True)
     lock_path = build_dir / ".compile.lock"
@@ -72,7 +75,7 @@ def warm_nvfp4_tc_gemm(device: torch.device | None = None) -> Any:
                             name=mod_name,
                             sources=[str(_CSRC_PATH)],
                             build_directory=str(sub_dir),
-                            extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17", gencode_flag],
+                            extra_cuda_cflags=["-O3", "-std=c++17", gencode_flag],
                             verbose=False,
                         )
                         break
