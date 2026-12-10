@@ -200,7 +200,7 @@ Serve a composite with the release's flags. Both engines boot an untrained reatt
 
 ## RL weight sync
 
-Online and async GRPO are refused on both engines by the spec's `weight_sync_refusal`, off the checkpoint's config before the scripts read a dataset or load the model, and again at trainer construction. Both engines serve the release, and no online update into either is validated end to end.
+Text-only `nemotron_h` (`NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`) supports online GRPO weight sync into vLLM 0.32.0 (`--moe-backend triton --mamba-ssm-cache-dtype float32`) via `EngineLoadedBuffers(("gate.e_score_correction_bias",))` on `NEMOTRON_H` (`halo/models/moe/family_specs.py`), streaming the router's FP32 correction bias alongside every parameter group with sub-ULP incremental dirty tracking. Composite VLM (`nemotron_h_vl`) weight sync remains refused off the checkpoint's config.
 
 **What runs instead.** Train offline: serve an export ([above](#checkpoints-and-serving)), collect and score completions from it (`scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo`), and train them with `examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml`, which needs no server ([Offline GRPO](../training-methods/grpo/offline.md)).
 
