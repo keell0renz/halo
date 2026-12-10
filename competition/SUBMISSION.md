@@ -47,7 +47,7 @@ Needs `1` `RTX 6000 PRO` or any >=16-vCPU `x86_64` host inside `public.ecr.aws/w
 
 ## Limits
 
-Fast raw-text preparation applies to single-process scratch builds where `in_scratch_maps()` and `launcher_global_world_size() <= 1` hold with probe-verified Rust `gigatoken` tokenizers; multi-rank shared-cache builds, chat-templated datasets, and Python-only slow tokenizers retain the stock `coordinated_map` and `coordinated_pack` paths. Toggleable via `HALO_FAST_TEXT_PREPARATION=0`, `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_SFT_IN_ENGINE=0`, and `HALO_CO_INFERENCE_ROLLOUT=0`.
+Fast raw-text preparation applies to single-process scratch builds where `in_scratch_maps()` and `launcher_global_world_size() <= 1` hold with probe-verified Rust `gigatoken` tokenizers; multi-rank shared-cache builds, chat-templated datasets, and Python-only slow tokenizers retain the stock `coordinated_map` and `coordinated_pack` paths. Toggleable via `HALO_FAST_TEXT_PREPARATION=0`, `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_SFT_IN_ENGINE=0`, `HALO_CO_INFERENCE_ROLLOUT=0`, `HALO_AUTO_LIGER_BACKBONE=0`, `HALO_HYBRID_FLASH_SLIDING=0`, and `HALO_HEAD_SNIPER=0`.
 
 ## Acknowledgment
 

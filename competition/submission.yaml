@@ -86,8 +86,8 @@ notes: 'Measured on a 2x RTX 6000 PRO host (g7e.12xlarge, --gpus all, 16 pinned 
 limitations: Fast raw-text preparation applies to single-process scratch builds (`in_scratch_maps()` and
   `launcher_global_world_size() <= 1`) with probe-verified Rust/gigatoken tokenizers; multi-rank shared-cache builds,
   chat-templated datasets, and Python-only slow tokenizers retain the stock `coordinated_map` / `coordinated_pack` paths.
-  All fast paths are toggleable via `HALO_FAST_TEXT_PREPARATION=0`, `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_SFT_IN_ENGINE=0`, and
-  `HALO_CO_INFERENCE_ROLLOUT=0`.
+  All fast paths are toggleable via `HALO_FAST_TEXT_PREPARATION=0`, `HALO_OV_GRPO_INFERENCE_MODE=0`, `HALO_SFT_IN_ENGINE=0`,
+  `HALO_CO_INFERENCE_ROLLOUT=0`, `HALO_AUTO_LIGER_BACKBONE=0`, `HALO_HYBRID_FLASH_SLIDING=0`, and `HALO_HEAD_SNIPER=0`.
 extra:
   model: mistralai/Mistral-Small-4-119B-2603
   reference_row: mistral-small-4-data-processing-cpu16

@@ -246,3 +246,18 @@ def fast_text_preparation() -> bool:
 def sft_in_engine_enabled() -> bool:
     """Whether SFT runs 100% inference_mode forward + active-target 16k-tiled head CE + single-layer reverse pullback."""
     return env_flag("HALO_SFT_IN_ENGINE", True)
+
+
+def head_sniper_enabled() -> bool:
+    """Whether greedy ``temperature == 0`` in-engine decoding uses rank-64 SVD Cauchy-Schwarz certified ``lm_head`` argmax."""
+    return env_flag("HALO_HEAD_SNIPER", False)
+
+
+def auto_liger_backbone() -> bool:
+    """Whether CUDA loads auto-apply backbone-only Liger ops (RMSNorm, RoPE, GLU) when ``use_liger_kernel`` is off."""
+    return env_flag("HALO_AUTO_LIGER_BACKBONE", True)
+
+
+def hybrid_flash_sliding() -> bool:
+    """Whether ``sdpa_flex_sliding`` routes ``head_dim <= 256`` sliding layers to varlen FlashAttention."""
+    return env_flag("HALO_HYBRID_FLASH_SLIDING", True)
