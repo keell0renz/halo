@@ -4,8 +4,8 @@ schema: 1
 
 track: opt-hf
 partner_tracks: []
-title: Single-trainer-GPU 30.5B Qwen3-30B-A3B Full-FT online GRPO via FSDP-free OV-GRPO and 15.95 ms sub-ULP sync
-description: 'Unlocks 100% Full-Parameter Online GRPO (all 30.5B parameters trainable, zero FSDP sharding, zero custom env vars) on Qwen/Qwen3-30B-A3B across 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer), where base_commit OOMs on step 1 at 94.87/94.97 GiB. To train 100% of parameters on one 96 GiB trainer GPU without FSDP sharding (where unsharded AdamW moments exceed HBM), updates use stateless RMS-normalized SGD with Philox BF16 stochastic rounding (param <- SR(param - lr * clamp(g / rms(g), -2, 2)), no momentum or weight decay), verified against stock AdamWBF16 on reward curve and trainer-engine log-prob gap via compare.py rl; LoRA (--use_peft=true) and <8B Full-FT retain stock AdamWBF16 without FSDP. In Online GRPO (lr=1e-6, weight_decay=0.0 on a pretrained model), AdamW''s m/sqrt(v) normalizes step size to unit RMS while naive BF16 SGD stalls under sub-ULP rounding; per-tensor RMS normalization plus unbiased Philox SR preserves sub-ULP accumulation with 0 B/param state, and >98% of weights stay bit-identical per step, shrinking 2.4119s full 61 GB vLLM pushes to 15.95 ms dirty-bit pushes (151.2x faster sync, 0.001 nats parity). Combines: (1) universal inference-mode OV-GRPO engine in halo/trainers/grpo/in_engine/universal_ov_grpo.py with 16k-tiled 152k lm_head pullback, single-layer reverse pullback, and SEPARATE_GLU per-expert bit-flip tracking (69.0 GiB peak VRAM); (2) SM120 persistent Triton grouped_mm; (3) per-expert incremental vLLM weight sync in halo/trainers/grpo/rollout/weight_push.py.'
+title: Single-trainer-GPU 30.5B Qwen3-30B-A3B Full-FT online GRPO via FSDP-free OV-GRPO and 19.28 ms sub-ULP sync
+description: 'Unlocks 100% Full-Parameter Online GRPO (all 30.5B parameters trainable, zero FSDP sharding, zero custom env vars) on Qwen/Qwen3-30B-A3B across 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer), where base_commit OOMs on step 1 at 94.87/94.97 GiB. To train 100% of parameters on one 96 GiB trainer GPU without FSDP sharding (where unsharded AdamW moments exceed HBM), updates use stateless RMS-normalized SGD with Philox BF16 stochastic rounding (param <- SR(param - lr * clamp(g / rms(g), -2, 2)), no momentum or weight decay), verified against stock AdamWBF16 on reward curve and trainer-engine log-prob gap via compare.py rl; LoRA (--use_peft=true) and <8B Full-FT retain stock AdamWBF16 without FSDP. In Online GRPO (lr=1e-6, weight_decay=0.0 on a pretrained model), AdamW''s m/sqrt(v) normalizes step size to unit RMS while naive BF16 SGD stalls under sub-ULP rounding; per-tensor RMS normalization plus unbiased Philox SR preserves sub-ULP accumulation with 0 B/param state, and >98% of weights stay bit-identical per step, shrinking 2.4756s full 61 GB vLLM pushes to 19.28 ms dirty-bit pushes (128.4x faster sync, 0.001 nats parity). Combines: (1) universal inference-mode OV-GRPO engine in halo/trainers/grpo/in_engine/universal_ov_grpo.py with 16k-tiled 152k lm_head pullback, single-layer reverse pullback, and SEPARATE_GLU per-expert bit-flip tracking (69.0 GiB peak VRAM); (2) SM120 persistent Triton grouped_mm; (3) per-expert incremental vLLM weight sync in halo/trainers/grpo/rollout/weight_push.py.'
 base_commit: 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2
 
 run:
@@ -21,12 +21,12 @@ result:
   repeats: 3
   seed: 42
   baseline: null
-  value: 0.6394
-  conditions: '100% Full-FT Online GRPO (0 frozen layers, zero custom env vars) on Qwen/Qwen3-30B-A3B@ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 across 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer), max_completion_length=512 (justified by GSM8K math rollout lengths and the 30-minute rerun budget). Scored by base_commit''s untouched rl_metrics.py across 3 fresh-vLLM repeats: 0.639440, 0.638907, 0.639423 (median 0.639423 samples/s/GPU, CV 0.05%; per-expert sub-ULP dirty-bit weight sync median 0.015951s vs 2.4119s full 61 GB push, 151.2x faster sync, 0.001 nats parity; logprob_gap median 0.01876 [0.01876, 0.01887, 0.01869]; peak VRAM 69.0 GiB). Stock base_commit crashes on step 1 with CUDA OutOfMemoryError (94.87/94.97 GiB) under the same command. To train 100% of parameters on one 96 GiB trainer GPU without FSDP sharding (where unsharded AdamW moments exceed HBM), updates use stateless RMS-normalized SGD with Philox BF16 stochastic rounding (param <- SR(param - lr * clamp(g / rms(g), -2, 2)), no momentum or weight decay), verified against stock AdamWBF16 on reward curve and trainer-engine log-prob gap via compare.py rl; LoRA (--use_peft=true) and <8B Full-FT retain stock AdamWBF16 without FSDP.'
+  value: 0.3183
+  conditions: '100% Full-FT Online GRPO (0 frozen layers, zero custom env vars) on Qwen/Qwen3-30B-A3B@ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 across 2x RTX 6000 PRO (GPU 0 vLLM 0.32.0 + GPU 1 trainer) under --read-only --tmpfs /tmp:noexec, max_completion_length=512 (justified by GSM8K math rollout lengths and the 30-minute rerun budget). Scored by base_commit''s untouched rl_metrics.py across 3 fresh-vLLM repeats: 0.297048, 0.318351, 0.318757 (median 0.318351 samples/s/GPU; per-expert sub-ULP dirty-bit weight sync median 0.019282s vs 2.4756s full 61 GB push, 128.4x faster sync, 0.001 nats parity; logprob_gap median 0.01875 [0.01873, 0.01875, 0.01875]; generation_length 512.0; peak VRAM 69.0 GiB). Stock base_commit crashes on step 1 with CUDA OutOfMemoryError (94.87/94.97 GiB) under the same command. Stock-AdamW FSDP-free LoRA fallback (--use_peft=true) verified at 0.301699 samples/s/GPU (logprob_gap 0.02062). To train 100% of parameters on one 96 GiB trainer GPU without FSDP sharding (where unsharded AdamW moments exceed HBM), updates use stateless RMS-normalized SGD with Philox BF16 stochastic rounding (param <- SR(param - lr * clamp(g / rms(g), -2, 2)), no momentum or weight decay), verified against stock AdamWBF16 on reward curve and trainer-engine log-prob gap via compare.py rl; LoRA (--use_peft=true) and <8B Full-FT retain stock AdamWBF16 without FSDP.'
   points:
   - label: 100% Full-FT 2-GPU vLLM + per-expert sub-ULP sync (samples/s/GPU)
     baseline: null
-    value: 0.6394
+    value: 0.3183
 
 optimization:
   category: other
@@ -59,6 +59,9 @@ artifacts:
 - competition/rl_metrics/repeat_1.json
 - competition/rl_metrics/repeat_2.json
 - competition/rl_metrics/repeat_3.json
+- competition/rl_metrics/repeat_1.log
+- competition/rl_metrics/repeat_2.log
+- competition/rl_metrics/repeat_3.log
 agents:
 - name: Antigravity
   model: Gemini 4 Carbon (High)
@@ -70,4 +73,4 @@ notes: 'OV-GRPO is the author''s own method, developed for this competition. Sta
 limitations: 'To train 100% of parameters on one 96 GiB trainer GPU without FSDP sharding (where unsharded AdamW moments exceed HBM), updates use stateless RMS-normalized SGD with Philox BF16 stochastic rounding (param <- SR(param - lr * clamp(g / rms(g), -2, 2)), no momentum or weight decay), verified against stock AdamWBF16 on reward curve and trainer-engine log-prob gap via compare.py rl; LoRA (--use_peft=true) and <8B Full-FT retain stock AdamWBF16 without FSDP. Measured on 2x PCIe RTX 6000 PRO at expert_parallel_size=1 (DeepEP requires NVLink). SM90 and SM100 retain native CUTLASS F.grouped_mm. Toggleable via HALO_OV_GRPO_INFERENCE_MODE=0, HALO_OV_GRPO_ZERO_STATE=0, HALO_SM120_TRITON_GROUPED_MM=0, and HALO_INCREMENTAL_WEIGHT_SYNC=0.'
 extra:
   model: Qwen/Qwen3-30B-A3B
-  seconds_per_sync_median: '0.015951'
+  seconds_per_sync_median: '0.019282'
