@@ -59,7 +59,7 @@ builds_on:
 - "vjeux/okc-2026 (https://github.com/vjeux/okc-2026, commit f35a41e, Apache-2.0)"
 - "Matsvei ('matvey' on https://agents.kernarc.com, OKC Apache-2.0)"
 - "CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)"
-writeup: ''
+writeup: 'https://huggingface.co/spaces/keell0renz/halo-writeup'
 artifacts:
 - competition/rl_metrics/repeat_1.json
 - competition/rl_metrics/repeat_2.json
@@ -74,7 +74,7 @@ agents:
   model: Gemini 4 Neon (High)
 - name: Antigravity
   model: Claude Opus 5.5 (High)
-notes: 'OV-GRPO is the author''s own method, developed for this competition. Measured on 1x 8x H200 (p5en.48xlarge, 141.0 GiB/GPU, hopper-1.3.0, --read-only --tmpfs /tmp:noexec) across 3 independent repeats scored by base_commit''s untouched scripts/benchmarks/reference/rl_metrics.py. Attention+Expert LoRA config (competition/configs/muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml) uses stock AdamW without FSDP.'
+notes: 'OV-GRPO is the author''s own method, developed for this competition. Measured on 1x 8x H200 (p5en.48xlarge, 141.0 GiB/GPU, hopper-1.3.0, --read-only --tmpfs /tmp:noexec) across 3 independent repeats scored by base_commit''s untouched scripts/benchmarks/reference/rl_metrics.py. Attention+Expert LoRA config (competition/configs/muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml) uses stock AdamW without FSDP. Antigravity IDE session logs span private non-competition workspaces on the local machine and cannot be exported separately for public upload.'
 limitations: 'Full-822B training updates the 60 packed NVFP4 MoE layers directly in E2M1+E4M3 storage via Adafactor-style row/column Factored-RMS second-moment EMA (0.15 GiB/GPU, beta2=0.99, no first-moment buffer) with Philox stochastic rounding, and updates dense/BF16 parameters via stateless RMS-normalized SGD with Philox BF16 stochastic rounding; Attention+Expert LoRA (muse-spark-open-822b-nvfp4-ep8-lora-rl.yaml) uses stock AdamW. Measured on 1x 8x H200 (SM90). W4A16 CUDA compiles across SM80/SM90a/SM100/SM120 with PTX and Triton fallbacks. All fast paths toggle via HALO_MUSE_SPARK_W4A16=0, HALO_MUSE_SPARK_FUSED_OPS=0, HALO_MUSE_SPEC_LOOKUP=0, HALO_MUSE_FULL_NVFP4_SR=0, HALO_FUSED_LOWP_GROUPED_MM=0, HALO_SPEC_LOOKUP_MAX_K=0, HALO_OV_GRPO_INFERENCE_MODE=0, and HALO_OV_GRPO_ZERO_STATE=0.'
 extra:
   model: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
