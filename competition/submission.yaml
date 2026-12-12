@@ -54,7 +54,7 @@ partner:
 final_review: false
 trajectories: []
 builds_on: []
-writeup: ''
+writeup: 'https://huggingface.co/spaces/keell0renz/halo-writeup'
 artifacts:
 - competition/rl_metrics/repeat_1.json
 - competition/rl_metrics/repeat_2.json
@@ -69,7 +69,7 @@ agents:
   model: Gemini 4 Neon (High)
 - name: Antigravity
   model: Claude Opus 5.5 (High)
-notes: 'OV-GRPO is the author''s own method, developed for this competition. Start vLLM on GPU 0 before run.command: docker run -d --name vllm-server --gpus all --ipc=host --network host -e CUDA_VISIBLE_DEVICES=0 -e VLLM_SERVER_DEV_MODE=1 -e VLLM_ENFORCE_STRICT_TOOL_CALLING=0 -e NCCL_IB_DISABLE=1 -e NCCL_NET=Socket -e NCCL_P2P_LEVEL=NVL -e "NCCL_SOCKET_IFNAME=^docker,veth" -v "$HALO_SCRATCH/hf":/root/.cache/huggingface -v "$PWD/jinja-templates":/jinja-templates:ro halo:vllm-0.32.0 Qwen/Qwen3-30B-A3B --revision ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --port 8000 --tensor-parallel-size 1 --gpu-memory-utilization 0.85 --dtype auto --weight-transfer-config ''{"backend": "nccl"}'' --moe-backend triton --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching. Stock-AdamW FSDP-free LoRA fallback: append --use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj to run.command.'
+notes: 'OV-GRPO is the author''s own method, developed for this competition. Start vLLM on GPU 0 before run.command: docker run -d --name vllm-server --gpus all --ipc=host --network host -e CUDA_VISIBLE_DEVICES=0 -e VLLM_SERVER_DEV_MODE=1 -e VLLM_ENFORCE_STRICT_TOOL_CALLING=0 -e NCCL_IB_DISABLE=1 -e NCCL_NET=Socket -e NCCL_P2P_LEVEL=NVL -e "NCCL_SOCKET_IFNAME=^docker,veth" -v "$HALO_SCRATCH/hf":/root/.cache/huggingface -v "$PWD/jinja-templates":/jinja-templates:ro halo:vllm-0.32.0 Qwen/Qwen3-30B-A3B --revision ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 --port 8000 --tensor-parallel-size 1 --gpu-memory-utilization 0.85 --dtype auto --weight-transfer-config ''{"backend": "nccl"}'' --moe-backend triton --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching. Stock-AdamW FSDP-free LoRA fallback: append --use_peft=true --lora_r=16 --lora_alpha=32 --lora_target_modules=q_proj,k_proj,v_proj,o_proj to run.command. Antigravity IDE session logs span private non-competition workspaces on the local machine and cannot be exported separately for public upload.'
 limitations: 'To train 100% of parameters on one 96 GiB trainer GPU without FSDP sharding (where unsharded AdamW moments exceed HBM), updates use stateless RMS-normalized SGD with Philox BF16 stochastic rounding (param <- SR(param - lr * clamp(g / rms(g), -2, 2)), no momentum or weight decay), verified against stock AdamWBF16 on reward curve and trainer-engine log-prob gap via compare.py rl; LoRA (--use_peft=true) and <8B Full-FT retain stock AdamWBF16 without FSDP. Measured on 2x PCIe RTX 6000 PRO at expert_parallel_size=1 (DeepEP requires NVLink). SM90 and SM100 retain native CUTLASS F.grouped_mm. Toggleable via HALO_OV_GRPO_INFERENCE_MODE=0, HALO_OV_GRPO_ZERO_STATE=0, HALO_SM120_TRITON_GROUPED_MM=0, and HALO_INCREMENTAL_WEIGHT_SYNC=0.'
 extra:
   model: Qwen/Qwen3-30B-A3B
