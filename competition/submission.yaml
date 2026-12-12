@@ -89,7 +89,7 @@ final_review: false
 trajectories: []
 builds_on:
   - "CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)"
-writeup: ""
+writeup: "https://huggingface.co/spaces/keell0renz/halo-writeup"
 artifacts:
   - "competition/result.json"
 agents:
@@ -99,7 +99,7 @@ agents:
     model: Gemini 4 Neon (High)
   - name: Antigravity
     model: Claude Opus 5.5 (High)
-notes: "Official 12-point compare.py run (competition/result.json) on 1x RTX 6000 PRO under --read-only --tmpfs /tmp:noexec: 1471.2 -> 3622.8 tokens/s/GPU (2.4625x, +146.25%) across shared 1k-8k points while unlocking seq 16k (2883.9 at 30.8 GiB) and seq 32k (2746.7 at 42.4 GiB) where base_commit OOMs, passing all 7 checks on every repeat. Uses stock Halo AdamW optimizer. Cross-SKU SM90 1x H200 verification (compare.py measure --point 4096x1): 5614.5 tokens/s/GPU (0.73 s/step, 85.82 GiB, 0 fallback warnings)."
+notes: "Official 12-point compare.py run (competition/result.json) on 1x RTX 6000 PRO under --read-only --tmpfs /tmp:noexec: 1471.2 -> 3622.8 tokens/s/GPU (2.4625x, +146.25%) across shared 1k-8k points while unlocking seq 16k (2883.9 at 30.8 GiB) and seq 32k (2746.7 at 42.4 GiB) where base_commit OOMs, passing all 7 checks on every repeat. Uses stock Halo AdamW optimizer. Cross-SKU SM90 1x H200 verification (compare.py measure --point 4096x1): 5614.5 tokens/s/GPU (0.73 s/step, 85.82 GiB, 0 fallback warnings). Antigravity IDE session logs span private non-competition workspaces on the local machine and cannot be exported separately for public upload."
 limitations: "Caching dequantized BF16 frozen expert banks raises peak allocated memory on seq 2k, batch 1 (58.0 -> 71.5 GiB) and seq 4k, batch 1 (66.7 -> 74.4 GiB) while staying comfortably within 96 GiB HBM and evicting automatically at 16k (30.8 GiB) and 32k (42.4 GiB). Fused on-chip NVFP4/MXFP8 Triton and CUDA grouped_mm paths require compute capability >= 9.0 (verified on SM120a RTX 6000 PRO and SM90 H200); older GPUs fall back to BF16 dequantization. Persistent SM120 Triton grouped_mm targets compute capability >= 12.0 while SM90 and SM100 use native cuBLAS/CUTLASS grouped_mm. Every path toggles via HALO_INKLING2_EXACT_LOOP_SPINE=0, HALO_INKLING2_FLASH_ATTN=0, HALO_FUSED_LOWP_GROUPED_MM=0, and HALO_MOE_LOCAL_PERMUTE=0. Multi-node EP>=2 was not tested on PCIe RTX 6000 PRO."
 extra:
   model: "thinkingmachines/Inkling-2-Mini"
