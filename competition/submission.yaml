@@ -85,7 +85,7 @@ partner:
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "CG/lab warpgrid (https://github.com/cglab-public/warpgrid, Apache-2.0)"
